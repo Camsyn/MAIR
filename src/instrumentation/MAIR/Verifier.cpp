@@ -668,9 +668,12 @@ void MAIRVerifier::verifyChildEdge(const ProgramPoint &From,
         "child edge is missing from destination parent list", From);
   Check(Edge.isPostDom() || !Edge.getIteratedCycle(),
         "dominance edge iterates a cycle", From);
-  if (const ProgramPointEdge *Mirror = To.findParent(From, Edge.getKind()))
+  if (const ProgramPointEdge *Mirror = To.findParent(From, Edge.getKind())) {
     Check(Mirror->getIteratedCycle() == Edge.getIteratedCycle(),
           "edge and its mirror iterate different cycles", From);
+    Check(Mirror->getBarrierKind() == Edge.getBarrierKind(),
+          "edge and its mirror have different barriers", From);
+  }
 }
 
 void MAIRVerifier::verifyParentEdge(const ProgramPoint &To,

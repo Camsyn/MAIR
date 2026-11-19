@@ -806,9 +806,12 @@ bool offersContraction(const MAIRGraph &G) {
       continue;
     for (const ProgramPointEdge &Edge : PP1.children()) {
       const ProgramPoint &PP2 = Edge.getNode();
-      if (!Edge.isDom() || &PP1 == &PP2 || llvm::isa<LoopProgramPoint>(PP2) ||
-          !PP1.hasCompatibleMergeSemantics(PP2) ||
-          !PP2.hasChild(PP1, PPEdgeKind::PostDom))
+      if (!Edge.isDom() || Edge.getBarrierKind() != BarrierKind::None ||
+          &PP1 == &PP2 || llvm::isa<LoopProgramPoint>(PP2) ||
+          !PP1.hasCompatibleMergeSemantics(PP2))
+        continue;
+      const ProgramPointEdge *PostDom = PP2.findChild(PP1, PPEdgeKind::PostDom);
+      if (!PostDom || PostDom->getBarrierKind() != BarrierKind::None)
         continue;
       if (PP1.getBasicBlock() == PP2.getBasicBlock() ||
           G.getLoopInfo().getLoopFor(PP1.getBasicBlock()) ==

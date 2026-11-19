@@ -278,7 +278,8 @@ bool Observation::isInvariantIn(const Cycle &C) const {
 }
 
 bool ProgramPointEdge::isOpenTo(const Observation &Obs) const {
-  return !Iterated || Obs.isInvariantIn(*Iterated);
+  return Obs.getMemoryObject().canCross(Barrier) &&
+         (!Iterated || Obs.isInvariantIn(*Iterated));
 }
 
 ObservationCoverage Observation::covers(const Observation &Other,

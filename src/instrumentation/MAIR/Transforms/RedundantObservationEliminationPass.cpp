@@ -324,7 +324,7 @@ unsigned narrowPartialOverlaps(MAIRGraph &G) {
   auto Order = dominatedFirst(G);
   for (ProgramPoint *PP : reverse(Order)) {
     Observation *Witness = nullptr;
-    const ProgramPoint *Parent = nullptr;
+    const ProgramPointEdge *Parent = nullptr;
     for (const ProgramPointEdge &Edge : PP->parents()) {
       if (!Edge.isDom())
         continue;
@@ -332,10 +332,13 @@ unsigned narrowPartialOverlaps(MAIRGraph &G) {
         Parent = nullptr;
         break;
       }
-      Parent = &Edge.getNode();
+      Parent = &Edge;
     }
-    if (Parent)
-      Witness = Out.lookup(Parent);
+    if (Parent) {
+      Witness = Out.lookup(&Parent->getNode());
+      if (Witness && !Parent->isOpenTo(*Witness))
+        Witness = nullptr;
+    }
     if (PP->empty() && !PP->isLoopProgramPoint()) {
       if (Witness)
         Out[PP] = Witness;

@@ -62,7 +62,7 @@ bool collectNeighborBlocks(const BasicBlock &BB, MotionDirection Direction,
 
 bool findCommonObservations(ArrayRef<ProgramPoint *> NeighborPPs,
                             ProgramPoint &Target,
-                            ArrayRef<const ProgramPointEdge *> CycleEdges,
+                            ArrayRef<const ProgramPointEdge *> RestrictedEdges,
                             SmallVectorImpl<Observation *> &Matches) {
   assert(!NeighborPPs.empty() &&
          "common motion requires neighbor program points");
@@ -70,7 +70,7 @@ bool findCommonObservations(ArrayRef<ProgramPoint *> NeighborPPs,
     if (!Candidate.isMovable() || !Candidate.isContiguous())
       continue;
     // The copies are equivalent, so one of them answers for all.
-    if (any_of(CycleEdges, [&](const ProgramPointEdge *Edge) {
+    if (any_of(RestrictedEdges, [&](const ProgramPointEdge *Edge) {
           return !Edge->isOpenTo(Candidate);
         }))
       continue;
@@ -151,20 +151,20 @@ bool moveOneCommonObservation(MAIRGraph &G, const BasicBlock &BB,
   // Sinking around a backedge would evaluate the address with the values of
   // the next iteration, so an edge that iterates a cycle takes only
   // observations that are invariant in it.
-  SmallVector<const ProgramPointEdge *, 4> CycleEdges;
+  SmallVector<const ProgramPointEdge *, 4> RestrictedEdges;
   for (ProgramPoint *Neighbor : NeighborPPs) {
     if (Neighbor == &Target || !Neighbor->hasAlwaysGuard())
       return false;
     const ProgramPointEdge *Edge = Neighbor->findParent(Target, Kind);
     if (!Edge)
       return false;
-    if (Edge->getIteratedCycle())
-      CycleEdges.push_back(Edge);
+    if (Edge->getIteratedCycle() || Edge->getBarrierKind() != BarrierKind::None)
+      RestrictedEdges.push_back(Edge);
   }
 
   // 4. Find one observation common to every neighbor program point.
   SmallVector<Observation *, 4> Matches;
-  if (!findCommonObservations(NeighborPPs, Target, CycleEdges, Matches))
+  if (!findCommonObservations(NeighborPPs, Target, RestrictedEdges, Matches))
     return false;
 
   // 5. Move the common observations to Target. The fixed-point loop restarts

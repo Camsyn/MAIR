@@ -1,9 +1,7 @@
-; Which calls are ASan barriers. A call is not a barrier when it can neither
-; synchronize nor free memory (nosync and nofree); a later check then stands in
-; for an earlier access only if the call also returns (willreturn and
-; nounwind). SanitizerCoverage callbacks are not barriers either. Every other
-; call that may write memory is, including the sanitizer interface: the
-; container annotations change the shadow.
+; A nosync nofree call confined to argument memory preserves ASan's shadow.
+; A later check then stands in for an earlier access only if the call also
+; returns (willreturn and nounwind). SanitizerCoverage callbacks preserve
+; shadow, while the container annotations change it.
 ;
 ; A loop whose iterations make the call is checked once after its exit only if
 ; the call is no barrier in either direction.
@@ -13,8 +11,8 @@ target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:
 target triple = "x86_64-unknown-linux-gnu"
 
 declare void @ext()
-declare void @nosync_nofree_willreturn() nosync nofree willreturn nounwind
-declare void @nosync_nofree() nosync nofree nounwind
+declare void @nosync_nofree_willreturn(ptr) nosync nofree willreturn nounwind memory(argmem: readwrite)
+declare void @nosync_nofree(ptr) nosync nofree nounwind memory(argmem: readwrite)
 declare void @nosync_willreturn() nosync willreturn nounwind
 declare void @__sanitizer_cov_trace_cmp8(i64, i64)
 declare void @__sanitizer_annotate_contiguous_container(ptr, ptr, ptr, ptr)
@@ -35,7 +33,7 @@ loop:
   %addr = getelementptr inbounds i64, ptr %p, i64 %i
   %v = load i64, ptr %addr, align 8
   %s.next = add i64 %s, %v
-  call void @nosync_nofree_willreturn()
+  call void @nosync_nofree_willreturn(ptr %p)
   %i.next = add nuw nsw i64 %i, 1
   %done = icmp eq i64 %i.next, %n
   br i1 %done, label %exit, label %loop
@@ -77,7 +75,7 @@ define i64 @loop_nosync_nofree(ptr %p, i64 %n) #0 {
 ; CHECK-LABEL: define {{.*}} @loop_nosync_nofree(
 ; CHECK-NOT: call void @__asan_loadN(
 ; CHECK: call void @__asan_report_load8(
-; CHECK: call void @nosync_nofree()
+; CHECK: call void @nosync_nofree(
 ; CHECK-NOT: call void @__asan_loadN(
 ; CHECK: {{^}$}}
 entry:
@@ -90,7 +88,7 @@ loop:
   %addr = getelementptr inbounds i64, ptr %p, i64 %i
   %v = load i64, ptr %addr, align 8
   %s.next = add i64 %s, %v
-  call void @nosync_nofree()
+  call void @nosync_nofree(ptr %p)
   %i.next = add nuw nsw i64 %i, 1
   %done = icmp eq i64 %i.next, %n
   br i1 %done, label %exit, label %loop
@@ -100,7 +98,7 @@ exit:
   ret i64 %r
 }
 
-; The call may free memory, which TSan marks as freed.
+; The call may free memory, which ASan poisons.
 define i64 @loop_nosync_willreturn(ptr %p, i64 %n) #0 {
 ; CHECK-LABEL: define {{.*}} @loop_nosync_willreturn(
 ; CHECK-NOT: call void @__asan_loadN(
@@ -190,12 +188,12 @@ define i64 @forward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @forward_nosync_nofree(
 ; CHECK: call void @__asan_report_load8(
 ; CHECK-NOT: call void @__asan_report_load
-; CHECK: call void @nosync_nofree()
+; CHECK: call void @nosync_nofree(
 ; CHECK-NOT: call void @__asan_report_load
 ; CHECK: ret i64
 entry:
   %a = load i64, ptr %p, align 8
-  call void @nosync_nofree()
+  call void @nosync_nofree(ptr %p)
   %b = load i64, ptr %p, align 8
   %r = add i64 %a, %b
   ret i64 %r
@@ -206,13 +204,13 @@ entry:
 define i64 @backward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @backward_nosync_nofree(
 ; CHECK: call void @__asan_report_load4(
-; CHECK: call void @nosync_nofree()
+; CHECK: call void @nosync_nofree(
 ; CHECK: call void @__asan_report_load8(
 ; CHECK: ret i64
 entry:
   %hi = getelementptr inbounds i8, ptr %p, i64 4
   %a = load i32, ptr %hi, align 4
-  call void @nosync_nofree()
+  call void @nosync_nofree(ptr %p)
   %b = load i64, ptr %p, align 8
   %a.ext = zext i32 %a to i64
   %r = add i64 %a.ext, %b
@@ -229,7 +227,7 @@ define i64 @backward_nosync_nofree_willreturn(ptr %p) #0 {
 entry:
   %hi = getelementptr inbounds i8, ptr %p, i64 4
   %a = load i32, ptr %hi, align 4
-  call void @nosync_nofree_willreturn()
+  call void @nosync_nofree_willreturn(ptr %p)
   %b = load i64, ptr %p, align 8
   %a.ext = zext i32 %a to i64
   %r = add i64 %a.ext, %b

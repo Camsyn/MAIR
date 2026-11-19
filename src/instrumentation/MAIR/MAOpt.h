@@ -38,7 +38,9 @@ collectModeledSources(const MAIRGraph &Graph) {
 ///
 /// The barrier policy is a type because it is part of graph construction, not
 /// a run-time optimization choice.
-template <class BarrierTrait = DefaultBarrierTrait> class MAOpt {
+template <class BarrierTrait = DefaultBarrierTrait,
+          class LocalBarrierTrait = DefaultBarrierTrait>
+class MAOpt {
 public:
   MAOpt(llvm::Function &F, llvm::FunctionAnalysisManager &FAM,
         llvm::PassInstrumentationCallbacks *PIC, bool KeepFullDebug,
@@ -54,7 +56,8 @@ public:
     assert(!Graph && "MAOpt graph has already been built");
     ModifiedIR = normalizeMAIRLoops(F, FAM);
     Graph = std::make_unique<MAIRGraph>(
-        MAIRGraph::template build<BarrierTrait>(F, FAM, Config));
+        MAIRGraph::template build<BarrierTrait, LocalBarrierTrait>(F, FAM,
+                                                                   Config));
     return *Graph;
   }
 

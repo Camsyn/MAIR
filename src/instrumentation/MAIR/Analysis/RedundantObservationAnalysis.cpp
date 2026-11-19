@@ -36,7 +36,8 @@ bool RedundantObservationInfo::isCovered(
   // at a constant distance through other values (SE) may not be, so it must
   // not be closed in a cycle that Obs is open in.
   const uint64_t Closed = closedCycles(Obs);
-  const Reachability &Reach = ByClosedCycles.find(Closed)->second;
+  const bool BlockSync = HasSyncEdges && Obs.getMemoryObject().mayBeCaptured();
+  const Reachability &Reach = ByClosedCycles[BlockSync].find(Closed)->second;
   const unsigned Component = Reach.ComponentOf[PointIndex.find(Target)->second];
   const SparseBitVector<> &Sources = Reach.ReachingSources[Component];
   if (Sources.empty())
@@ -154,6 +155,7 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
   struct EnabledEdge {
     unsigned From, To;
     uint64_t Closed;
+    bool Sync;
   };
   SmallVector<EnabledEdge, 32> Edges;
   BitVector IsSource(NumPoints);
@@ -163,7 +165,8 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
     if (PP.hasAlwaysGuard() && !PP.empty())
       IsSource.set(Index);
     for (const ProgramPointEdge &Edge : PP.children()) {
-      if (!canPropagate(G, PP, Edge))
+      if (Edge.getBarrierKind() == BarrierKind::Always ||
+          !canPropagate(G, PP, Edge))
         continue;
       uint64_t Closed = 0;
       if (const Cycle *Iterated = Edge.getIteratedCycle()) {
@@ -176,20 +179,22 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
         }
         Closed = uint64_t(1) << CycleIndex;
       }
+      bool Sync = Edge.getBarrierKind() == BarrierKind::Sync;
+      Result.HasSyncEdges |= Sync;
       Edges.push_back(
-          {Index, Result.PointIndex.lookup(&Edge.getNode()), Closed});
+          {Index, Result.PointIndex.lookup(&Edge.getNode()), Closed, Sync});
     }
     ++Index;
   }
 
-  auto Compute = [&](uint64_t Closed) {
+  auto Compute = [&](uint64_t Closed, bool BlockSync) {
     RedundantObservationInfo::Reachability Reach;
     // The extra node precedes every program point in the reversed graph, so
     // one traversal from it visits all of them.
     std::vector<ReachNode> Nodes(NumPoints + 1);
     ReachNode &Root = Nodes[NumPoints];
     for (const EnabledEdge &Edge : Edges)
-      if (!(Edge.Closed & Closed))
+      if (!(Edge.Closed & Closed) && !(Edge.Sync && BlockSync))
         Nodes[Edge.To].Preds.push_back(&Nodes[Edge.From]);
     for (unsigned Point = 0; Point < NumPoints; ++Point)
       Root.Preds.push_back(&Nodes[Point]);
@@ -234,8 +239,11 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
   for (const ProgramPoint &PP : G)
     for (const Observation &Obs : PP) {
       const uint64_t Closed = Result.closedCycles(Obs);
-      if (!Result.ByClosedCycles.contains(Closed))
-        Result.ByClosedCycles.try_emplace(Closed, Compute(Closed));
+      const bool BlockSync =
+          Result.HasSyncEdges && Obs.getMemoryObject().mayBeCaptured();
+      auto &Cache = Result.ByClosedCycles[BlockSync];
+      if (!Cache.contains(Closed))
+        Cache.try_emplace(Closed, Compute(Closed, BlockSync));
     }
   return Result;
 }

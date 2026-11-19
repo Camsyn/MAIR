@@ -286,8 +286,7 @@ ProgramPoint *MAIRLoopInfo::getPreheaderExit(const Loop &L) const {
 const BasicBlock *MAIRLoopInfo::getMotionSource(const ProgramPoint &PP,
                                                 const Loop &L) const {
   if (!isAvailable() || PP.getParent() != Graph || Graph->getLoop() != &L ||
-      !PP.hasAlwaysGuard() || !PP.getSite().isAnchored() ||
-      Graph->hasForwardBarrier() || Graph->hasBackwardBarrier())
+      !PP.hasAlwaysGuard() || !PP.getSite().isAnchored())
     return nullptr;
   const BasicBlock *Source = PP.getBasicBlock();
   return Source && L.contains(Source) ? Source : nullptr;

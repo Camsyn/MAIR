@@ -33,6 +33,7 @@
 
 #include "MAIR/MAIRBarrierAnalysis.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -129,6 +130,7 @@ class MAIROptimizationConfig {
   bool IgnoreAtomic = false;
   bool DistinguishVolatile = false;
   bool AllowRelocation = true;
+  bool ObjectsMayBeCaptured = false;
 
   explicit MAIROptimizationConfig(uint8_t ReadLevel, uint8_t WriteLevel,
                                   uint8_t ReadWriteLevel, bool IgnoreAtomic,
@@ -148,6 +150,8 @@ public:
   forThreadSanitizer(bool DistinguishVolatile = false);
 
   bool distinguishesVolatile() const { return DistinguishVolatile; }
+  void setObjectsMayBeCaptured(bool Assume) { ObjectsMayBeCaptured = Assume; }
+  bool assumesObjectsMayBeCaptured() const { return ObjectsMayBeCaptured; }
   uint8_t getLevel(AccessKind Kind) const;
   void initializeObservation(Observation &Obs) const;
 
@@ -191,6 +195,7 @@ private:
 /// every sanitizer. A single instruction that may not return, such as a call
 /// that may exit or throw, is not assumed away: barrier traits handle it.
 enum class PPEdgeKind : uint8_t { Dom, PostDom };
+enum class BarrierKind : uint8_t { None, Sync, Always };
 
 /// The spelling of an edge kind in dumps and diagnostics.
 StringRef getEdgeKindName(PPEdgeKind Kind);
@@ -596,19 +601,22 @@ class ProgramPointEdge {
 
   ProgramPoint *Node = nullptr;
   PPEdgeKind Kind = PPEdgeKind::Dom;
+  BarrierKind Barrier = BarrierKind::None;
   const llvm::Cycle *Iterated = nullptr;
 
 public:
   ProgramPointEdge() = default;
   ProgramPointEdge(ProgramPoint &N, PPEdgeKind K,
-                   const llvm::Cycle *IteratedCycle = nullptr)
-      : Node(&N), Kind(K), Iterated(IteratedCycle) {}
+                   const llvm::Cycle *IteratedCycle = nullptr,
+                   BarrierKind Barrier = BarrierKind::None)
+      : Node(&N), Kind(K), Barrier(Barrier), Iterated(IteratedCycle) {}
 
   ProgramPoint &getNode() const {
     assert(Node && "MAIR program point edge has no endpoint");
     return *Node;
   }
   PPEdgeKind getKind() const { return Kind; }
+  BarrierKind getBarrierKind() const { return Barrier; }
   bool isDom() const { return Kind == PPEdgeKind::Dom; }
   bool isPostDom() const { return Kind == PPEdgeKind::PostDom; }
   /// The outermost cycle of which another iteration may start between the
@@ -618,7 +626,7 @@ public:
   /// cycle may be related along the edge. See iteratedCycleBetween() in
   /// MAIRGraphBuilder.cpp for the example and the reasoning.
   const llvm::Cycle *getIteratedCycle() const { return Iterated; }
-  /// Whether \p Obs denotes the same bytes at both ends.
+  /// Whether the cycle and barrier on this edge allow relating \p Obs.
   bool isOpenTo(const Observation &Obs) const;
 };
 
@@ -701,6 +709,7 @@ class MemoryObject {
   const Value *Base = nullptr;
   unsigned ID = 0;
   unsigned NumUses = 0;
+  bool MayBeCaptured;
   MemoryUse *UseList = nullptr;
 
 public:
@@ -710,7 +719,8 @@ public:
   using const_user_iterator =
       mapped_iterator<const_use_iterator, MemoryUseToUser>;
 
-  MemoryObject(const Value &B, unsigned ID) : Base(&B), ID(ID) {}
+  MemoryObject(const Value &B, unsigned ID, bool MayBeCaptured)
+      : Base(&B), ID(ID), MayBeCaptured(MayBeCaptured) {}
   ~MemoryObject() {
     assert(use_empty() && "destroying a MAIR memory object with uses");
   }
@@ -724,6 +734,11 @@ public:
   /// Creation order within the graph. Passes that need an order over memory
   /// objects use this rather than addresses, which vary between runs.
   unsigned getID() const { return ID; }
+  bool mayBeCaptured() const { return MayBeCaptured; }
+  bool canCross(BarrierKind Barrier) const {
+    return Barrier == BarrierKind::None ||
+           (Barrier == BarrierKind::Sync && !MayBeCaptured);
+  }
   bool use_empty() const { return UseList == nullptr; }
   unsigned getNumUses() const { return NumUses; }
 
@@ -1123,8 +1138,8 @@ private:
   SmallVector<std::unique_ptr<MAIRGraph>, 2> ChildGraphs;
   LoopProgramPoint *LoopPreheader = nullptr;
   SmallVector<LoopProgramPoint *, 2> LoopExits;
-  bool ForwardBarrier = false;
-  bool BackwardBarrier = false;
+  BarrierKind ForwardBarrier = BarrierKind::None;
+  BarrierKind BackwardBarrier = BarrierKind::None;
   DenseMap<const BasicBlock *, ProgramPoint *> BBEntryRepresentatives;
   DenseMap<const BasicBlock *, ProgramPoint *> BBExitRepresentatives;
   ProgramPointListType ProgramPoints;
@@ -1164,8 +1179,14 @@ public:
   LoopProgramPoint *getLoopPreheader() { return LoopPreheader; }
   const LoopProgramPoint *getLoopPreheader() const { return LoopPreheader; }
   ArrayRef<LoopProgramPoint *> getLoopExits() const { return LoopExits; }
-  bool hasForwardBarrier() const { return ForwardBarrier; }
-  bool hasBackwardBarrier() const { return BackwardBarrier; }
+  bool hasForwardBarrier() const { return ForwardBarrier != BarrierKind::None; }
+  bool hasBackwardBarrier() const {
+    return BackwardBarrier != BarrierKind::None;
+  }
+  bool blocksLoopMotion(const Observation &Obs) const {
+    return !Obs.getMemoryObject().canCross(
+        std::max(ForwardBarrier, BackwardBarrier));
+  }
   bool containsBlock(const BasicBlock &BB) const;
   const MAIROptimizationConfig &getOptimizationConfig() const {
     return OptimizationConfig;
@@ -1207,27 +1228,29 @@ public:
   ///
   /// The graph borrows the exact FAM results. They must remain valid, and the
   /// underlying LLVM IR must not change, throughout the graph's live lifetime.
-  template <class BarrierTrait = DefaultBarrierTrait>
+  template <class BarrierTrait = DefaultBarrierTrait,
+            class LocalBarrierTrait = DefaultBarrierTrait>
   static MAIRGraph
   build(Function &F, FunctionAnalysisManager &FAM,
         MAIROptimizationConfig Config = MAIROptimizationConfig::generic()) {
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
     auto &PDT = FAM.getResult<PostDominatorTreeAnalysis>(F);
     auto &LI = FAM.getResult<llvm::LoopAnalysis>(F);
-    MAIRBarrierAnalysis<BarrierTrait> BarrierAnalysis;
-    return build(F, DT, PDT, LI, BarrierAnalysis, Config);
+    return buildWithBarriers<BarrierTrait, LocalBarrierTrait>(F, DT, PDT, LI,
+                                                              Config);
   }
 
   /// Build a MAIR graph that takes ownership of caller-provided analyses.
   ///
   /// Passing analyses by rvalue makes the graph lifetime explicit. Callers
   /// that retain analysis ownership should use the FAM overload above.
-  template <class BarrierTrait = DefaultBarrierTrait>
+  template <class BarrierTrait = DefaultBarrierTrait,
+            class LocalBarrierTrait = DefaultBarrierTrait>
   static MAIRGraph
   build(Function &F, DominatorTree &&DT, PostDominatorTree &&PDT, LoopInfo &&LI,
         MAIROptimizationConfig Config = MAIROptimizationConfig::generic()) {
-    MAIRBarrierAnalysis<BarrierTrait> BarrierAnalysis;
-    MAIRGraph Graph = build(F, DT, PDT, LI, BarrierAnalysis, Config);
+    MAIRGraph Graph = buildWithBarriers<BarrierTrait, LocalBarrierTrait>(
+        F, DT, PDT, LI, Config);
     Graph.Analyses.takeOwnership(std::move(DT), std::move(PDT), std::move(LI));
     return Graph;
   }
@@ -1281,7 +1304,8 @@ public:
   void replaceProgramPoint(ProgramPoint &From, ProgramPoint &Into);
 
   void addEdge(ProgramPoint &From, ProgramPoint &To, PPEdgeKind Kind,
-               const llvm::Cycle *Iterated = nullptr);
+               const llvm::Cycle *Iterated = nullptr,
+               BarrierKind Barrier = BarrierKind::None);
   void removeEdge(ProgramPoint &From, ProgramPoint &To, PPEdgeKind Kind);
   bool hasEdge(const ProgramPoint &From, const ProgramPoint &To,
                PPEdgeKind Kind) const;
@@ -1325,15 +1349,26 @@ private:
                             ArrayRef<MAIRScalarExpr> Operands);
   void contractProgramPoint(ProgramPoint &Into, ProgramPoint &From);
 
-  /// Construct the raw MAIR graph once dominance and barrier analyses are
-  /// fixed.
-  ///
-  /// Creates BB-entry, memory-instruction, and BB-exit program points, then
-  /// adds intra-block and dominance/post-dominance edges gated by \p
-  /// BarrierAnalysis.
+  template <class BarrierTrait, class LocalBarrierTrait>
+  static MAIRGraph buildWithBarriers(Function &F, const DominatorTree &DT,
+                                     const PostDominatorTree &PDT,
+                                     const LoopInfo &LI,
+                                     MAIROptimizationConfig Config) {
+    MAIRBarrierAnalysis<BarrierTrait> AllObjects;
+    if constexpr (std::is_same_v<LocalBarrierTrait, DefaultBarrierTrait>) {
+      return build(F, DT, PDT, LI, AllObjects, nullptr, Config);
+    } else {
+      MAIRBarrierAnalysis<LocalBarrierTrait> LocalObjects;
+      return build(F, DT, PDT, LI, AllObjects, &LocalObjects, Config);
+    }
+  }
+
+  /// Build both directions of each relation. Local barriers must also be
+  /// barriers in the all-object policy.
   static MAIRGraph build(Function &F, const DominatorTree &DT,
                          const PostDominatorTree &PDT, const LoopInfo &LI,
                          MAIRBarrierAnalysisCore &BarrierAnalysis,
+                         MAIRBarrierAnalysisCore *LocalBarrierAnalysis,
                          MAIROptimizationConfig Config);
 
   static ProgramPointListType MAIRGraph::*getSublistAccess(ProgramPoint *) {

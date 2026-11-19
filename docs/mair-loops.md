@@ -101,7 +101,7 @@ sanitizer 编译还会多一行 `select`，在优化之后统计 lowering 去向
 
 统计汇总按函数首次出现的顺序遍历各函数的 pass visits，以 pass 标签首次出现的位置决定行顺序；不是全局事件时间顺序。汇总阶段一次累计，保持 ordinal、字段顺序及只含 `in` 的行，全零行不打印。
 
-循环 barrier 摘要来自构图时的 LLVM 指令，并包含子循环。导出 Observation 不会抹掉摘要。当前最小规则是：提升、下沉和周期合并都要求循环中正向、反向均无 barrier。任一迭代中的 barrier 都阻止相应导出，不需要逐动态回边路径查询。这是保守条件，并未放宽既有必执行、SSA 可用性、精确计数、affine recurrence 或 guard 条件。提升到 preheader 的必执行条件是：来源块支配循环的每个 exiting block，即任何出口都只能在来源块执行之后走到（`MAIRLoopInfo::canHoistToPreheader`，`src/instrumentation/MAIR/Analysis/LoopAnalysis.cpp`，例子写在该函数的注释里）。这个条件蕴含“来源块后支配 preheader”，所以不再单独查后支配树；反过来不成立，控制流可以不经过来源块就离开内层循环，再从外层循环绕回来。没有出口的循环改为要求来源块支配每个 latch。不满足条件的访问仍可用“来源执行过”的 guard 下沉到唯一出口；多出口循环需要在每条出口边放带 guard 的副本并改写 CFG，尚未实现。ASan 允许搬动普通 Observation，检查可以落在实际访问之后，因此也和 TSan 一样沿 PostDom 边传播覆盖。前提是后面的检查一定会执行：ASan 的反向 barrier 除了正向 barrier，还包括任何不保证把控制流交给后继的指令（可能抛异常或不返回的调用；哪些调用是 barrier 见下节）。原子访问仍然不能搬。
+循环 barrier 摘要来自构图时的 LLVM 指令，并包含子循环。导出 Observation 不会抹掉摘要。当前最小规则是：提升、下沉和周期合并都要求对象可跨过循环两方向的 barrier。共享对象遇到同步就留在循环里，已证实非捕获的栈对象可以越过纯同步，不需要逐动态回边路径查询。这是保守条件，并未放宽既有必执行、SSA 可用性、精确计数、affine recurrence 或 guard 条件。提升到 preheader 的必执行条件是：来源块支配循环的每个 exiting block，即任何出口都只能在来源块执行之后走到（`MAIRLoopInfo::canHoistToPreheader`，`src/instrumentation/MAIR/Analysis/LoopAnalysis.cpp`，例子写在该函数的注释里）。这个条件蕴含“来源块后支配 preheader”，所以不再单独查后支配树；反过来不成立，控制流可以不经过来源块就离开内层循环，再从外层循环绕回来。没有出口的循环改为要求来源块支配每个 latch。不满足条件的访问仍可用“来源执行过”的 guard 下沉到唯一出口；多出口循环需要在每条出口边放带 guard 的副本并改写 CFG，尚未实现。ASan 允许搬动普通 Observation，检查可以落在实际访问之后，因此也和 TSan 一样沿 PostDom 边传播覆盖。前提是后面的检查一定会执行：ASan 的反向 barrier 除了正向 barrier，还包括任何不保证把控制流交给后继的指令（可能抛异常或不返回的调用；哪些调用是 barrier 见下节）。原子访问仍然不能搬。
 
 带“来源访问执行过”条件的下沉，以本次循环调用的 preheader 为 guard 重置位置。嵌套循环的下一次调用不会继承上一次调用的 true 状态。整树统一生成物化计划，统一 prepare/apply；完成后整树都进入 consumed 状态。
 
@@ -133,7 +133,9 @@ periodic 回退的起点若是外层循环的 AddRec，`SCEVExprConverter` 不�
 
 ## Barrier
 
-barrier 是构图时按方向断边的指令（`MAIRBarrierAnalysis`，各 sanitizer 的 trait 在 `src/instrumentation/llvm23/{Address,Thread}Sanitizer.cpp`）。正向 barrier 阻止先执行的 Observation 代表后面的访问（Dom 方向），反向 barrier 阻止后执行的代表前面的（PostDom 方向）。它同时决定 Dom/PostDom 边（`MAIRGraphBuilder.cpp`）和循环导出（上节：提升、下沉、周期合并要求循环内两个方向都没有 barrier），所以冗余删除、公共 Observation 移动和合并都受它影响。
+建图保留 Dom 和 PostDom 边，每条边独立记录两端之间最强的约束。`barrier(sync)` 允许已证实非捕获的栈对象通过。`barrier(always)` 对所有对象生效。相反方向的边分别判断，其中一条受限时仍可沿另一条合法边建立覆盖。图简化保留受限边的端点，以免同点合并丢失边界。
+
+MAIR 创建 `MemoryObject` 时通过 `findAllocaForValue` 找到栈对象，并用 `PointerMayBeCaptured` 检查基址，将返回指针也计为捕获。无法证明时按可能捕获处理。TSan 通过配置将对象统一视为可能捕获。全覆盖、部分缩窄、公共移动和循环优化都按所处理对象判断。
 
 **基准**：一条调用对本 sanitizer 的检测状态没有可观察的影响，就不算 barrier。
 
@@ -141,11 +143,11 @@ barrier 是构图时按方向断边的指令（`MAIRBarrierAnalysis`，各 sanit
 - TSan 的状态是 happens-before、shadow 和线程状态：调用不建立 happens-before，不 free 或重置 shadow，不切换 fiber，不改 ignore 状态。
 - 反向还要求调用一定返回（`isGuaranteedToTransferExecutionToSuccessor`，即 `willreturn` 且 `nounwind`）：后面的检查要代表前面的访问，就必须执行到。
 
-**规则 1（严格）**：同时带 `nosync` 和 `nofree` 的调用不是正向 barrier；一定返回时也不是反向 barrier（`TsanMAIRBarrierTrait::isTransparentCall`、`AsanMAIRBarrierTrait::mayChangeShadow`）。
+**调用属性。** TSan 使用 `nosync` 和 `nofree` 判定正向透明，反向还要求控制流可到达后继。ASan 分别检查跨线程同步、本地 shadow 改写和提前退出。
 
 - `nosync` 保证不建立 happens-before，也看不到别的线程的 free 和 poison；`nofree` 保证自己不 free（TSan 把释放的内存标成 freed，ASan 把它 poison）。分配会重置 TSan 的 shadow、unpoison ASan 的 chunk，但 LLVM 从不给 malloc、`operator new` 这类函数标 `nosync`，所以它们仍是 barrier。
 - 这两个属性的来源：intrinsic 的默认属性（`DefaultAttrsIntrinsic`，`llvm/include/llvm/IR/Intrinsics.td`）；`memory(none)` 且不是 convergent 推出 `nosync`，只读推出 `nofree`（`inferAttributesFromOthers`）；FunctionAttrs 对精确定义的推断，遇到未知调用、inline asm、非 unordered 原子或跨线程 fence 就不推。`BuildLibCalls` 不给库函数设 `nosync`。没有找到带 `nosync` 却会同步的调用；属性推断错了在 LLVM 里本就是 UB。sanitizer 的接口函数都是没有属性的外部声明，因此都是 barrier，包括 `__asan_poison_*`/`__asan_unpoison_*`、`__sanitizer_annotate_contiguous_container`、`__sanitizer_annotate_double_ended_contiguous_container`、`__sanitizer_start_switch_fiber`、`__tsan_acquire`/`__tsan_release`、`__tsan_mutex_*`、`__tsan_switch_to_fiber`、`__tsan_ignore_thread_*`、`Annotate*`。
-- TSan 原有的单侧规则不变：release 是正向 barrier，acquire 是反向 barrier。memintrinsic 本身是 Observation，两个 sanitizer 都不把它当 barrier。ASan 仍只看可能写内存的调用：只读调用不能 free，也不能改 shadow。
+- TSan 对 release 标记正向，对 acquire 标记反向。ASan 对 acquire 或 release 双向标记同步，包括 fence 和可能同步的只读调用。读写内存属性不能单独排除同步。ASan 对可直接改变 shadow 的调用保留双向约束。带 `nosync nofree` 的普通调用仍可 poison 借用的指针，内存效果限于参数内存时可排除对独立 shadow 的写入。
 
 **规则 2（ASan 例外）**：ASan 自己会改写成 shadow 更新的调用，即使带 `nosync` 和 `nofree`，也仍是两个方向的 barrier：
 
@@ -159,18 +161,19 @@ TODO（研究）：lifetime 是 ASan 循环里最大的单项阻挡。只对 ASa
 **规则 3（启发式，名字白名单）**：SanitizerCoverage 在插桩点调用的回调 `__sanitizer_cov_trace_*`、`__sanitizer_cov_load*`、`__sanitizer_cov_store*`，对两个 sanitizer 在两个方向都不是 barrier，并视作一定返回（`mair::isSanitizerCoverageCallback`，`src/instrumentation/MAIR/MAIRBarrierAnalysis.cpp`）。
 
 - 依据：它们的实现（libFuzzer 的 `src/runtime/lib/fuzzer/FuzzerTracePC.cpp`，都是 `ATTRIBUTE_NO_SANITIZE_ALL`；`sanitizer_common/sanitizer_coverage_libcdep_new.cpp` 的弱定义，多数为空）只更新覆盖率表，不加锁，不 free，不碰 shadow。SanitizerCoverage 声明它们时不带任何属性，规则 1 放不过它们。sqlite3、re2 的 e2e 用 `-fsanitize=fuzzer-no-link`，sancov 在 MAIR 之前插桩，每个比较前都有一个 `__sanitizer_cov_trace_*cmp*`。循环里残留的逐次检查有 77–92% 的首个 barrier 是它们（分诊 E-loops），但多数循环里还有真实调用：放行之后，sqlite3 ASan 循环内的逐次检查只从 12125 降到 11765，整个 TU 的检查从 34231 降到 33177（`.tasks/WP1_20261117_1720/worklog.md`）。
-- 假设：用户自己实现的回调（自定义覆盖率、trace-loads/stores）同样不同步、不 free、不改 shadow，并且返回。
+- 该规则假定回调返回，且不同步、不 free、不改 shadow。自定义回调也需满足这些条件。仓内 libFuzzer 的弃用入口 `__sanitizer_cov_trace_pc`、`__sanitizer_cov_trace_pc_guard` 和 `__sanitizer_cov_trace_pc_guard_init` 会调用 `exit(1)`，因此跨这些入口做反向覆盖缺少返回保证（`src/runtime/lib/fuzzer/FuzzerTracePC.cpp`）。
 - 用白名单，不用“`__sanitizer_` 前缀加排除表”。这个前缀下有状态影响的函数很多，还会随 compiler-rt 增加：容器注解、`__sanitizer_copy_contiguous_container_annotations`、fiber 切换、`__sanitizer_syscall_pre/post_*`（TSan 里做 acquire/release 和范围访问）、`__sanitizer_unaligned_load/store*`（TSan 里记录访问）等。排除表漏掉一项会漏报，白名单漏掉一项只是少一些优化。其他 `__sanitizer_*`（包括 `__sanitizer_cov_dump` 这类非插桩点回调）、`__asan_*`、`__tsan_*`、`__ubsan_handle_*` 都仍按规则 1 判断，即都是 barrier。
 
-**规则 1 覆盖的常见 intrinsic**（只是说明，没有单独的代码路径）：`dbg.*`、`pseudoprobe`、`assume`、`sideeffect`、`prefetch`、`experimental.noalias.scope.decl`、`invariant.start/end`、`launder/strip.invariant.group`、`var/ptr.annotation`、`annotation`、`codeview.annotation`、`donothing`、`expect`、`objectsize`、`threadlocal.address`、`fake.use`、`allow.ubsan.check`、`allow.runtime.check`、`stacksave`、`va_start/va_end/va_copy`，以及算术类（`smax`、`umin`、`fma`、`bswap`、`fshl` 等；这些是 `memory(none)`，ASan 原来就不当 barrier）。不在其中的：`instrprof.*`（没有默认属性；PGO 插桩的 lowering 在 sanitizer 之前）、`trap`/`ubsantrap`（不返回）、`experimental.guard`。
+ASan 对 `assume`、`prefetch`、`stacksave` 和 `experimental.noalias.scope.decl` 显式放行本地 shadow 写入检查。纯算术和只读 intrinsic 的内存效果可排除直接写 shadow。对共享对象还要检查同步，反向覆盖还要求控制流确定到达后继。LLVM 23 为 `sideeffect`、`pseudoprobe`、`launder.invariant.group` 和部分 `va_*` 声明了保守的内存副作用。ASan 按实际属性判断，这些调用可使范围汇总留在循环内。
 
 测试：
 
 - `test/MAIR/TestCases/tsan/mair-barrier-calls.c`：smax、fma、assume、lifetime（加推断为 `nosync nofree willreturn` 的用户函数）的循环汇总成 range；外部调用的循环逐次记录；`-fsanitize=fuzzer-no-link` 下 `sum_cmp` 也汇总。
-- `test/MAIR/TestCases/{tsan,asan}/mair-barrier-attributes.ll`：属性矩阵。`nosync nofree willreturn` 和 sancov 回调放行；缺 `willreturn` 时正向放行、反向和循环被挡；缺 `nofree`、外部调用、`__tsan_release`、`__sanitizer_annotate_contiguous_container` 被挡。
+- `test/MAIR/TestCases/{tsan,asan}/mair-barrier-attributes.ll` 覆盖调用属性和 sancov 回调。透明调用带 `nosync nofree nounwind willreturn`，ASan 用例还将写入限制为 `memory(argmem: readwrite)`。去掉 `willreturn` 后，正向可通过，反向覆盖和循环汇总受限。
 - `test/MAIR/TestCases/tsan/mair-race-barrier-calls.c`：带 smax 的循环汇总后，与其中一次迭代的竞争仍报告。
 - `test/MAIR/TestCases/asan/mair-barrier-calls.c`：assume、prefetch、`nosync` 用户函数和 sancov 的循环检查一次；lifetime 循环和 VLA（`stackrestore`）循环仍逐次检查。
 - `test/MAIR/TestCases/asan/mair-barrier-runtime.c`：跨 `lifetime.end` 的 use-after-scope、跨容器注解的 container-overflow 仍报告。
+- `test/MAIR/TestCases/asan/mair-sync-handoff.c` 编译发布与消费的 C 用例，要求 `consume` 在成功的 acquire 之后检查并读取 `*p`。
 
 ## `default<O1>` 的顺序
 
@@ -221,7 +224,7 @@ e2e 的 `instrumented_mops`（MAIR 变体，oracle 全部通过；无 MAIR → �
 
 条件（全部满足才用；任一不满足就留在循环里，`-mair-stats` 记为 `rej-nocount` 或更前的原因）：
 
-- 来源每轮恰执行一次：always guard、锚定 site、直接属于该循环、支配唯一 latch、循环体内无不可归约环（与精确次数相同）；循环里正反向都没有 barrier，唯一出口后支配来源（`canSinkToExit`）。
+- 来源每轮恰执行一次：always guard、锚定 site、直接属于该循环、支配唯一 latch、循环体内无不可归约环（与精确次数相同）；对象可跨过循环正反向的全部 barrier，唯一出口后支配来源（`canSinkToExit`）。
 - 只有一个 exiting block，它直接属于该循环（不在子循环里），且只有一个出口块。
 - 来源与 exiting block 之间有支配关系。来源支配 exiting block（在退出判断之前），退出的那一轮也执行了它，次数为 `BTC + 1`，区域为 `[S, addr_last + size)`；exiting block 支配来源（在判断之后），退出的那一轮没执行它，次数为 `BTC`，区域为 `[S, addr_exit)`，0 轮时为空。两者都没有则不汇总（`rej-nocount`，测试 `mair-stats-loop-rejections.ll` 的 `no_count`）。次数都比 BTC 宽一位，与精确次数的处理相同。
 
@@ -289,7 +292,7 @@ TODO：
   - `C` 的符号已知（常量；或 SCEV 证明 `C >= 0` / `C < 0`），且 `|C| * (2^w - 1) < 2^(N-1)`，`N` 是地址索引宽度。符号值的 `|C|` 取 SCEV 值域的上界：`unsigned` 行距 `zext i32` 的上界是 `2^32 - 1`，对 `u8`、`u16` 下标都满足；`int` 行距（`sext`）符号未知，64 位行距（哪怕已知非负）乘积可能越过 `2^63`，都拒绝（`u8_signed_pitch`、`u8_wide_pitch`）。理由：满足时每个偏移 `C * j`（`0 <= j < 2^w`）都是同号、不回绕的真整数，区域的各趟沿一个方向前进、不绕过地址空间，这是 periodic 区域的使用者（ASan 的 hull 快速路径、LocationMerge 的拼接与交错、外层循环再汇总）默认的前提。地址本身即使溢出也按 `2^N` 取模一致（运行时 `__asan_*_periodic`、`__tsan_*_periodic` 都按模运算逐趟计算），所以这条是为了让下游的推理简单可靠，而不是为了地址相等。
 - 次数与足迹：源 PP 这次运行执行 `T` 次（与普通 LPOC 相同：SCEV 精确次数、出口处读出的次数或自建计数器，见“数据相关的出口”）。第 `k` 次访问的下标是 `(S + k * s) mod 2^w`。向上时 `S, S + 2^p, ...` 在第 `2^(w-p)` 次回到 `S + 2^w ≡ S` 之前一直小于 `2^w`（最大是 `S + 2^w - 2^p < 2^w`），不回绕、互不相同；之后按同样顺序重访。所以 `T` 次访问恰好访问 `{S,+,s}` 的前 `min(T, 2^(w-p))` 项，向下同理（最小是 `S - 2^w + 2^p >= 0`）。区域就是递推 `{Base + C * S, +, C * s}` 的前 `min(T, 2^(w-p))` 项，交给 `buildContiguousAggregate` 或 periodic 分支：步长是常量且等于访问大小时是连续区间，否则是 periodic 区域（向下时 stride 为负，例如从 255 倒数、4 字节元素是起点 `a + 1020`、stride `-4`）。没有空洞，也不多出字节。
 - `T` 的宽度：`T` 比 BTC 宽一位，不会回绕。`T` 的类型比 `w - p` 宽时次数是 `umin(T, 2^(w-p))`，否则 `T < 2^(w-p)`，不需要 `umin`。常量 `T` 由 SCEV 直接折叠（300 轮的 `u8` 下标为 256）。MAIR 表达式已有 `UMin`，物化 lowering 成 `llvm.umin`，不需要新的表达式种类。
-- 合法性条件与普通 LPOC 完全相同：来源每轮恰执行一次、循环无 barrier、唯一 exiting block 与出口块、出口后支配来源、`Base` 在出口可用。
+- 合法性条件与普通 LPOC 完全相同：来源每轮恰执行一次、对象可跨过循环中的 barrier、唯一 exiting block 与出口块、出口后支配来源、`Base` 在出口可用。
 - 拒绝（`rej-wrap`）：
   - 起点超出上面的范围（`a[(u8)(i + k)]` 的下标是 `{k,+,1}`，`k` 为任意值；`i += 4` 从 4 起）：回绕后访问到起点之前（向下时之后），足迹不是从首个地址开始的前缀；不能用整个 `2^w` 窗口代替（多出的字节在 ASan 下误报、在 TSan 下造成假竞争）。
   - 符号扩展：下标到 `2^(w-1)` 后变成负数，足迹在 `Base` 两侧且不连续。带 `nsw` 的递推 SCEV 已折进扩展，不会走到这里。

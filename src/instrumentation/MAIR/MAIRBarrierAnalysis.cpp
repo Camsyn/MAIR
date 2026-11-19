@@ -8,10 +8,36 @@
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/Support/AtomicOrdering.h"
 
 using namespace llvm;
 
 namespace mair {
+
+static AtomicOrdering getSuccessOrdering(const Instruction &I) {
+  if (const auto *Load = dyn_cast<LoadInst>(&I))
+    return Load->getOrdering();
+  if (const auto *Store = dyn_cast<StoreInst>(&I))
+    return Store->getOrdering();
+  if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I))
+    return RMW->getOrdering();
+  if (const auto *CmpXchg = dyn_cast<AtomicCmpXchgInst>(&I))
+    return CmpXchg->getSuccessOrdering();
+  if (const auto *Fence = dyn_cast<FenceInst>(&I))
+    return Fence->getOrdering();
+  return AtomicOrdering::NotAtomic;
+}
+
+bool isAcquireSync(const Instruction &I) {
+  if (const auto *CmpXchg = dyn_cast<AtomicCmpXchgInst>(&I))
+    return isAcquireOrStronger(CmpXchg->getMergedOrdering());
+  return isAcquireOrStronger(getSuccessOrdering(I));
+}
+
+bool isReleaseSync(const Instruction &I) {
+  return isReleaseOrStronger(getSuccessOrdering(I));
+}
 
 bool isSanitizerCoverageCallback(const CallBase &CB) {
   const Function *Callee = CB.getCalledFunction();

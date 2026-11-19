@@ -17,7 +17,8 @@ namespace mair {
 /// edges leads from it to the target. This is a may-union over paths, not a
 /// CFG intersection. A PostDom edge that iterates a cycle is open only to
 /// observations that are invariant in that cycle, so there is one relation
-/// for each set of closed cycles that occurs among the observations. Program
+/// for each set of closed cycles and synchronization restrictions that occurs
+/// among the observations. Program
 /// points in one strongly connected component are reached by the same
 /// sources, so the sets are stored per component.
 class RedundantObservationInfo {
@@ -33,7 +34,8 @@ class RedundantObservationInfo {
   /// The cycles iterated along the edges of the graph. Bit I of a mask closes
   /// the edges that iterate IteratedCycles[I].
   llvm::SmallVector<const llvm::Cycle *, 4> IteratedCycles;
-  llvm::DenseMap<uint64_t, Reachability> ByClosedCycles;
+  llvm::DenseMap<uint64_t, Reachability> ByClosedCycles[2];
+  bool HasSyncEdges = false;
 
   uint64_t closedCycles(const Observation &Obs) const;
 

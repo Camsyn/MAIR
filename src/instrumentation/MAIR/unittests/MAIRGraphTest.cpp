@@ -1079,6 +1079,19 @@ merge:
   EXPECT_FALSE(hasSuccessor(Graph, *MergeExit, *ElseExit, PPEdgeKind::PostDom));
 }
 
+void expectEdgeBarrier(const ProgramPoint &From, const ProgramPoint &To,
+                       PPEdgeKind Kind, BarrierKind Expected) {
+  SCOPED_TRACE(::testing::Message()
+               << From.getName().str() << " -> " << To.getName().str() << " ("
+               << (Kind == PPEdgeKind::Dom ? "dom" : "pdom") << ")");
+  const ProgramPointEdge *Child = From.findChild(To, Kind);
+  const ProgramPointEdge *Parent = To.findParent(From, Kind);
+  ASSERT_NE(Child, nullptr);
+  ASSERT_NE(Parent, nullptr);
+  EXPECT_EQ(Child->getBarrierKind(), Expected);
+  EXPECT_EQ(Parent->getBarrierKind(), Expected);
+}
+
 TEST(MAIRGraph, CreateFromBlocksForwardBarrierTerminatorAtDominatorExit) {
   llvm::LLVMContext Ctx;
   auto M = parseModule(R"IR(
@@ -1113,14 +1126,13 @@ merge:
   ASSERT_NE(Unwind, nullptr);
   ASSERT_NE(Merge, nullptr);
 
-  EXPECT_TRUE(hasSuccessor(Graph, *Entry, *EntryExit, PPEdgeKind::Dom));
+  expectEdgeBarrier(*Entry, *EntryExit, PPEdgeKind::Dom, BarrierKind::None);
   EXPECT_FALSE(hasSuccessor(Graph, *Entry, *Normal, PPEdgeKind::Dom));
   EXPECT_FALSE(hasSuccessor(Graph, *Entry, *Unwind, PPEdgeKind::Dom));
   EXPECT_FALSE(hasSuccessor(Graph, *Entry, *Merge, PPEdgeKind::Dom));
-  EXPECT_FALSE(hasSuccessor(Graph, *EntryExit, *Normal, PPEdgeKind::Dom));
-  EXPECT_FALSE(hasSuccessor(Graph, *EntryExit, *Unwind, PPEdgeKind::Dom));
-  EXPECT_FALSE(hasSuccessor(Graph, *EntryExit, *Merge, PPEdgeKind::Dom));
-  EXPECT_TRUE(hasSuccessor(Graph, *Merge, *EntryExit, PPEdgeKind::PostDom));
+  for (const ProgramPoint *Target : {Normal, Unwind, Merge})
+    expectEdgeBarrier(*EntryExit, *Target, PPEdgeKind::Dom, BarrierKind::Sync);
+  expectEdgeBarrier(*Merge, *EntryExit, PPEdgeKind::PostDom, BarrierKind::None);
 }
 
 TEST(MAIRGraph, CreateFromBlocksBackwardBarrierTerminatorAtPostDominatorExit) {
@@ -1154,11 +1166,10 @@ merge:
   ASSERT_NE(Right, nullptr);
   ASSERT_NE(Merge, nullptr);
 
-  EXPECT_TRUE(hasSuccessor(Graph, *EntryExit, *Entry, PPEdgeKind::PostDom));
-  EXPECT_TRUE(hasSuccessor(Graph, *EntryExit, *Left, PPEdgeKind::Dom));
-  EXPECT_TRUE(hasSuccessor(Graph, *EntryExit, *Right, PPEdgeKind::Dom));
-  EXPECT_TRUE(hasSuccessor(Graph, *EntryExit, *Merge, PPEdgeKind::Dom));
-  EXPECT_FALSE(hasSuccessor(Graph, *Merge, *EntryExit, PPEdgeKind::PostDom));
+  expectEdgeBarrier(*EntryExit, *Entry, PPEdgeKind::PostDom, BarrierKind::None);
+  for (const ProgramPoint *Target : {Left, Right, Merge})
+    expectEdgeBarrier(*EntryExit, *Target, PPEdgeKind::Dom, BarrierKind::None);
+  expectEdgeBarrier(*Merge, *EntryExit, PPEdgeKind::PostDom, BarrierKind::Sync);
 }
 
 TEST(MAIRGraph, PropagatesNestedBarrierPastManySiblingLoops) {
@@ -1275,8 +1286,8 @@ entry:
   const ProgramPoint *Store = Graph.find("pp2");
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Store, nullptr);
-  EXPECT_FALSE(hasSuccessor(Graph, *Load, *Store));
-  EXPECT_FALSE(hasSuccessor(Graph, *Store, *Load));
+  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::Sync);
+  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::Sync);
 }
 
 TEST(MAIRGraph, CreateFromOnlyBlocksBarrierCrossingInterval) {
@@ -1307,9 +1318,10 @@ entry:
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Store, nullptr);
   ASSERT_NE(Exit, nullptr);
-  EXPECT_TRUE(hasSuccessor(Graph, *Load, *Store));
-  EXPECT_TRUE(hasSuccessor(Graph, *Store, *Load));
-  EXPECT_FALSE(hasSuccessor(Graph, *Store, *Exit));
+  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::None);
+  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::None);
+  expectEdgeBarrier(*Store, *Exit, PPEdgeKind::Dom, BarrierKind::Sync);
+  expectEdgeBarrier(*Exit, *Store, PPEdgeKind::PostDom, BarrierKind::Sync);
 }
 
 TEST(MAIRGraph, CreateFromKeepsEdgesWhenBarrierTraitDoesNotMatch) {
@@ -1338,8 +1350,8 @@ entry:
   const ProgramPoint *Store = Graph.find("pp2");
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Store, nullptr);
-  EXPECT_TRUE(hasSuccessor(Graph, *Load, *Store));
-  EXPECT_TRUE(hasSuccessor(Graph, *Store, *Load));
+  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::None);
+  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::None);
 }
 
 TEST(MAIRGraph, ModelsObservationPropertiesAndMemoryIntrinsics) {
@@ -1445,10 +1457,10 @@ entry:
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Memcpy, nullptr);
   ASSERT_NE(Store, nullptr);
-  EXPECT_TRUE(hasSuccessor(Graph, *Load, *Memcpy));
-  EXPECT_TRUE(hasSuccessor(Graph, *Memcpy, *Load));
-  EXPECT_TRUE(hasSuccessor(Graph, *Memcpy, *Store));
-  EXPECT_TRUE(hasSuccessor(Graph, *Store, *Memcpy));
+  expectEdgeBarrier(*Load, *Memcpy, PPEdgeKind::Dom, BarrierKind::None);
+  expectEdgeBarrier(*Memcpy, *Load, PPEdgeKind::PostDom, BarrierKind::None);
+  expectEdgeBarrier(*Memcpy, *Store, PPEdgeKind::Dom, BarrierKind::None);
+  expectEdgeBarrier(*Store, *Memcpy, PPEdgeKind::PostDom, BarrierKind::None);
 }
 
 TEST(MAIRGraph, AtomicObservationProgramPointRemainsABarrierEndpoint) {
@@ -1474,10 +1486,10 @@ entry:
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Atomic, nullptr);
   ASSERT_NE(Store, nullptr);
-  EXPECT_TRUE(hasSuccessor(Graph, *Load, *Atomic));
-  EXPECT_TRUE(hasSuccessor(Graph, *Atomic, *Load));
-  EXPECT_FALSE(hasSuccessor(Graph, *Atomic, *Store));
-  EXPECT_FALSE(hasSuccessor(Graph, *Store, *Atomic));
+  expectEdgeBarrier(*Load, *Atomic, PPEdgeKind::Dom, BarrierKind::None);
+  expectEdgeBarrier(*Atomic, *Load, PPEdgeKind::PostDom, BarrierKind::None);
+  expectEdgeBarrier(*Atomic, *Store, PPEdgeKind::Dom, BarrierKind::Sync);
+  expectEdgeBarrier(*Store, *Atomic, PPEdgeKind::PostDom, BarrierKind::Sync);
 }
 
 TEST(MAIRGraphPass, SpecialObservationsRemainAtTheirOriginalProgramPoint) {

@@ -214,35 +214,6 @@ struct XsanThreadSanitizer : public ThreadSanitizer {
 
 #ifndef XSAN_PASS
 struct TsanMAIRBarrierTrait {
-  static bool isReleaseSync(const Instruction &I) {
-    if (const auto *LI = dyn_cast<LoadInst>(&I))
-      return isReleaseOrStronger(LI->getOrdering());
-    if (const auto *SI = dyn_cast<StoreInst>(&I))
-      return isReleaseOrStronger(SI->getOrdering());
-    if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-      return isReleaseOrStronger(RMW->getOrdering());
-    if (const auto *XCHG = dyn_cast<AtomicCmpXchgInst>(&I))
-      return isReleaseOrStronger(XCHG->getSuccessOrdering());
-    if (const auto *FI = dyn_cast<FenceInst>(&I))
-      return isReleaseOrStronger(FI->getOrdering());
-    return false;
-  }
-
-  static bool isAcquireSync(const Instruction &I) {
-    if (const auto *LI = dyn_cast<LoadInst>(&I))
-      return isAcquireOrStronger(LI->getOrdering());
-    if (const auto *SI = dyn_cast<StoreInst>(&I))
-      return isAcquireOrStronger(SI->getOrdering());
-    if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-      return isAcquireOrStronger(RMW->getOrdering());
-    if (const auto *XCHG = dyn_cast<AtomicCmpXchgInst>(&I))
-      return isAcquireOrStronger(XCHG->getSuccessOrdering()) ||
-             isAcquireOrStronger(XCHG->getFailureOrdering());
-    if (const auto *FI = dyn_cast<FenceInst>(&I))
-      return isAcquireOrStronger(FI->getOrdering());
-    return false;
-  }
-
   // Whether a call leaves what TSan records for the accesses around it
   // unchanged: it creates no happens-before edge (nosync) and frees no memory,
   // which TSan would mark as freed (nofree). Allocation, which resets the
@@ -261,12 +232,12 @@ struct TsanMAIRBarrierTrait {
   static bool isForwardBarrier(const Instruction &I) {
     const auto *CB = dyn_cast<CallBase>(&I);
     return (CB && !isTransparentCall(*CB, /*Backward=*/false)) ||
-           isReleaseSync(I);
+           mair::isReleaseSync(I);
   }
   static bool isBackwardBarrier(const Instruction &I) {
     const auto *CB = dyn_cast<CallBase>(&I);
     return (CB && !isTransparentCall(*CB, /*Backward=*/true)) ||
-           isAcquireSync(I);
+           mair::isAcquireSync(I);
   }
 };
 #endif
@@ -1236,11 +1207,11 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
   std::unique_ptr<mair::MAOpt<TsanMAIRBarrierTrait>> Opt;
 
   if (ClInstrumentMemoryAccesses && SanitizeFunction) {
+    auto Config =
+        mair::MAIROptimizationConfig::forThreadSanitizer(ClDistinguishVolatile);
+    Config.setObjectsMayBeCaptured(true);
     Opt = std::make_unique<mair::MAOpt<TsanMAIRBarrierTrait>>(
-        F, FAM, nullptr,
-        /*KeepFullDebug=*/false,
-        mair::MAIROptimizationConfig::forThreadSanitizer(
-            ClDistinguishVolatile));
+        F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
     Opt->build();
     Res |= Opt->hasModifiedIR();
 

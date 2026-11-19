@@ -133,12 +133,12 @@ const Cycle *iteratedCycleBetween(const BasicBlock &From, const BasicBlock &To,
 // ProgramPoint layout follows each LLVM basic block:
 //   BBEntry -> memory-instruction program points in source order -> BBExit.
 // Edges are then added for adjacent program points inside each block and for
-// immediate dominator/post-dominator relationships across blocks. Barrier
-// queries decide whether the corresponding forward/backward sanitizer
-// reachability edge is legal.
+// immediate dominator/post-dominator relationships across blocks. Each edge
+// records the barrier strength for its direction.
 MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
                            const PostDominatorTree &PDT, const LoopInfo &LI,
                            MAIRBarrierAnalysisCore &BA,
+                           MAIRBarrierAnalysisCore *LocalBA,
                            MAIROptimizationConfig Config) {
   verifyNaturalLoops(LI);
   MAIRGraph Graph(F, Config);
@@ -170,13 +170,24 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
       DenseMap<const BasicBlock *, SmallVector<ProgramPoint *, 4>>;
   DenseMap<MAIRGraph *, BlockPoints> OrderedPPs;
 
+  auto Classify = [&](auto HasBarrier) {
+    if (!HasBarrier(BA))
+      return BarrierKind::None;
+    return LocalBA && HasBarrier(*LocalBA) ? BarrierKind::Always
+                                           : BarrierKind::Sync;
+  };
+
   // ===========================================================
   // 1. Create program points for memory instructions and block boundaries
   // ===========================================================
   for (BasicBlock &BB : F) {
     MAIRGraph &Scope = ScopeFor(BB);
-    Scope.ForwardBarrier |= BA.hasFwdBarrier(BB);
-    Scope.BackwardBarrier |= BA.hasBwdBarrier(BB);
+    Scope.ForwardBarrier = std::max(
+        Scope.ForwardBarrier,
+        Classify([&](auto &Analysis) { return Analysis.hasFwdBarrier(BB); }));
+    Scope.BackwardBarrier = std::max(
+        Scope.BackwardBarrier,
+        Classify([&](auto &Analysis) { return Analysis.hasBwdBarrier(BB); }));
     auto &PPsInOneBB = OrderedPPs[&Scope][&BB];
     PPsInOneBB.push_back(&Scope.createBBProgramPoint(BB, true));
     for (Instruction &I : BB)
@@ -218,17 +229,21 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
         ProgramPoint &Prev = *Points[I - 1], &Next = *Points[I];
         const Instruction *PrevI = getBarrierRangeStart(Prev);
         const Instruction *NextI = getBarrierRangeEnd(Next);
-        bool FwdEndpointBarrier =
-            Prev.isMemoryInstSite() && BA.isFwdBarrier(Prev.getAnchor());
-        bool BwdEndpointBarrier =
-            Prev.isMemoryInstSite() && BA.isBwdBarrier(Prev.getAnchor());
         const bool SameSite = Prev.getSite() == Next.getSite();
-        if (SameSite || (!FwdEndpointBarrier &&
-                         !BA.hasFwdBarrierBetween(*BB, PrevI, NextI)))
-          Scope->addEdge(Prev, Next, PPEdgeKind::Dom);
-        if (SameSite || (!BwdEndpointBarrier &&
-                         !BA.hasBwdBarrierBetween(*BB, PrevI, NextI)))
-          Scope->addEdge(Next, Prev, PPEdgeKind::PostDom);
+        auto Fwd = Classify([&](auto &Analysis) {
+          return !SameSite &&
+                 ((Prev.isMemoryInstSite() &&
+                   Analysis.isFwdBarrier(Prev.getAnchor())) ||
+                  Analysis.hasFwdBarrierBetween(*BB, PrevI, NextI));
+        });
+        auto Bwd = Classify([&](auto &Analysis) {
+          return !SameSite &&
+                 ((Prev.isMemoryInstSite() &&
+                   Analysis.isBwdBarrier(Prev.getAnchor())) ||
+                  Analysis.hasBwdBarrierBetween(*BB, PrevI, NextI));
+        });
+        Scope->addEdge(Prev, Next, PPEdgeKind::Dom, nullptr, Fwd);
+        Scope->addEdge(Next, Prev, PPEdgeKind::PostDom, nullptr, Bwd);
       }
     }
   }
@@ -256,36 +271,52 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
   DenseMap<const BasicBlock *, CoveredBlocks> FwdQueries, BwdQueries;
   for (BasicBlock &BB : F) {
     if (const BasicBlock *IDom = GetIDomInScope(DT, BB))
-      if (!BA.isFwdBarrier(*IDom->getTerminator()))
-        FwdQueries[IDom].push_back(&BB);
+      FwdQueries[IDom].push_back(&BB);
     if (const BasicBlock *IPDom = GetIDomInScope(PDT, BB))
-      if (!BA.isBwdBarrier(*BB.getTerminator()))
-        BwdQueries[IPDom].push_back(&BB);
+      BwdQueries[IPDom].push_back(&BB);
   }
-  // The witness of each covered block that no barrier separates from it.
-  DenseMap<const BasicBlock *, const BasicBlock *> DomWitness, PostDomWitness;
-  for (auto &[IDom, Blocks] : FwdQueries) {
-    BitVector Barred = BA.hasFwdBarrierPaths(*IDom, Blocks);
-    for (auto [I, BB] : enumerate(Blocks))
-      if (!Barred[I])
-        DomWitness[BB] = IDom;
-  }
-  for (auto &[IPDom, Blocks] : BwdQueries) {
-    BitVector Barred = BA.hasBwdBarrierPaths(Blocks, *IPDom);
-    for (auto [I, BB] : enumerate(Blocks))
-      if (!Barred[I])
-        PostDomWitness[BB] = IPDom;
-  }
+  using Witness = std::pair<const BasicBlock *, BarrierKind>;
+  auto ClassifyWitnesses = [&](const auto &Queries, bool Forward) {
+    DenseMap<const BasicBlock *, Witness> Result;
+    for (const auto &[Block, Covered] : Queries) {
+      auto Paths = [&](MAIRBarrierAnalysisCore &Analysis) {
+        if (Forward && Analysis.isFwdBarrier(*Block->getTerminator()))
+          return BitVector(Covered.size(), true);
+        if (Forward)
+          return Analysis.hasFwdBarrierPaths(*Block, Covered);
+        BitVector Barred = Analysis.hasBwdBarrierPaths(Covered, *Block);
+        for (auto [Index, BB] : enumerate(Covered))
+          if (Analysis.isBwdBarrier(*BB->getTerminator()))
+            Barred.set(Index);
+        return Barred;
+      };
+      BitVector Barred = Paths(BA);
+      BitVector LocalBarred;
+      if (LocalBA && Barred.any())
+        LocalBarred = Paths(*LocalBA);
+      for (auto [Index, BB] : enumerate(Covered)) {
+        auto Barrier = BarrierKind::None;
+        if (Barred[Index])
+          Barrier = !LocalBarred.empty() && LocalBarred[Index]
+                        ? BarrierKind::Always
+                        : BarrierKind::Sync;
+        Result[BB] = {Block, Barrier};
+      }
+    }
+    return Result;
+  };
+  auto DomWitness = ClassifyWitnesses(FwdQueries, true);
+  auto PostDomWitness = ClassifyWitnesses(BwdQueries, false);
   for (BasicBlock &BB : F) {
     MAIRGraph &Scope = ScopeFor(BB);
     BlockPoints &ScopePPs = OrderedPPs[&Scope];
-    if (const BasicBlock *IDom = DomWitness.lookup(&BB))
+    if (auto [IDom, Barrier] = DomWitness.lookup(&BB); IDom)
       Scope.addEdge(*ScopePPs[IDom].back(), *ScopePPs[&BB].front(),
-                    PPEdgeKind::Dom);
-    if (const BasicBlock *IPDom = PostDomWitness.lookup(&BB))
+                    PPEdgeKind::Dom, nullptr, Barrier);
+    if (auto [IPDom, Barrier] = PostDomWitness.lookup(&BB); IPDom)
       Scope.addEdge(*ScopePPs[IPDom].front(), *ScopePPs[&BB].back(),
                     PPEdgeKind::PostDom,
-                    iteratedCycleBetween(BB, *IPDom, Cycles));
+                    iteratedCycleBetween(BB, *IPDom, Cycles), Barrier);
   }
 
   return Graph;

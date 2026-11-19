@@ -1318,45 +1318,55 @@ struct AsanToInstrument {
 };
 
 #ifndef XSAN_PASS
-struct AsanMAIRBarrierTrait {
-  // Whether a call may change the shadow a check reads. Only a call that may
-  // write memory can, and not one that neither synchronizes, which could make
-  // another thread's free or poisoning visible (nosync), nor frees memory
-  // itself (nofree). Allocation, which unpoisons the new block, is never
-  // nosync in LLVM. The exceptions are the calls ASan itself turns into shadow
-  // updates: lifetime markers (use-after-scope poisoning) and stackrestore
-  // (__asan_allocas_unpoison). Container annotations and the poisoning
-  // interface are external calls without such attributes. See "Barrier" in
-  // docs/mair-loops.md.
-  static bool mayChangeShadow(const CallBase &CB) {
-    if (isa<AnyMemIntrinsic>(CB) || !CB.mayWriteToMemory() ||
-        mair::isSanitizerCoverageCallback(CB))
+struct AsanLocalBarrierTrait {
+  static bool isForwardBarrier(const Instruction &I) {
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB || isa<AnyMemIntrinsic>(CB) ||
+        mair::isSanitizerCoverageCallback(*CB))
       return false;
-    if (const auto *II = dyn_cast<IntrinsicInst>(&CB))
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::lifetime_start:
-      case Intrinsic::lifetime_end:
-      case Intrinsic::stackrestore:
-        return true;
-      default:
-        break;
-      }
-    return !CB.hasFnAttr(Attribute::NoSync) || !CB.hasFnAttr(Attribute::NoFree);
+    switch (CB->getIntrinsicID()) {
+    case Intrinsic::lifetime_start:
+    case Intrinsic::lifetime_end:
+    case Intrinsic::stackrestore:
+      return true;
+    case Intrinsic::assume:
+    case Intrinsic::prefetch:
+    case Intrinsic::stacksave:
+    case Intrinsic::experimental_noalias_scope_decl:
+      return false;
+    default:
+      break;
+    }
+    if (!CB->mayWriteToMemory())
+      return false;
+    // A callee can poison a borrowed object without freeing or capturing it.
+    // A nofree call confined to argument memory cannot write its ASan shadow.
+    return !CB->hasFnAttr(Attribute::NoFree) || !CB->onlyAccessesArgMemory();
+  }
+
+  static bool isBackwardBarrier(const Instruction &I) {
+    const auto *CB = dyn_cast<CallBase>(&I);
+    return isForwardBarrier(I) ||
+           (!(CB && mair::isSanitizerCoverageCallback(*CB)) &&
+            !isGuaranteedToTransferExecutionToSuccessor(&I));
+  }
+};
+
+struct AsanMAIRBarrierTrait {
+  static bool maySynchronize(const Instruction &I) {
+    if (const auto *CB = dyn_cast<CallBase>(&I))
+      return !isa<AnyMemIntrinsic>(CB) &&
+             !mair::isSanitizerCoverageCallback(*CB) &&
+             !CB->hasFnAttr(Attribute::NoSync);
+    return mair::isAcquireSync(I) || mair::isReleaseSync(I);
   }
 
   static bool isForwardBarrier(const Instruction &I) {
-    const auto *CB = dyn_cast<CallBase>(&I);
-    return CB && mayChangeShadow(*CB);
+    return AsanLocalBarrierTrait::isForwardBarrier(I) || maySynchronize(I);
   }
-  // A later check stands in for an earlier access only if it is certain to
-  // run, so an instruction that may throw or never return ends that reach.
-  // SanitizerCoverage callbacks return.
+
   static bool isBackwardBarrier(const Instruction &I) {
-    if (isForwardBarrier(I))
-      return true;
-    const auto *CB = dyn_cast<CallBase>(&I);
-    return !(CB && mair::isSanitizerCoverageCallback(*CB)) &&
-           !isGuaranteedToTransferExecutionToSuccessor(&I);
+    return AsanLocalBarrierTrait::isBackwardBarrier(I) || maySynchronize(I);
   }
 };
 
@@ -4504,8 +4514,8 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
             return std::nullopt;
           return SizeOffset.Size.getZExtValue();
         });
-  mair::MAOpt<AsanMAIRBarrierTrait> Opt(F, FAM, nullptr,
-                                        /*KeepFullDebug=*/false, Config);
+  mair::MAOpt<AsanMAIRBarrierTrait, AsanLocalBarrierTrait> Opt(
+      F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
   Opt.build();
   FunctionModified |= Opt.hasModifiedIR();
 

@@ -804,7 +804,8 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
   const Value *Base = Location   ? Location->getBase()
                       : Periodic ? Periodic->getBase()
                                  : nullptr;
-  if (!Obs.isMovable() || !Base || Obs.getInstructions().empty())
+  if (!Obs.isMovable() || !Base || Obs.getInstructions().empty() ||
+      G.blocksLoopMotion(Obs))
     return std::nullopt;
   // A region an inner loop summarized: a range whose size is an expression,
   // or a periodic region. Both are folded only into a range (buildNested*).
@@ -997,7 +998,7 @@ std::optional<MAIRStatField> classifyRejection(MAIRGraph &G,
     return std::nullopt;
   if (!Obs.isMovable() || !Obs.getContiguousRegion())
     return MAIRStatField::RejectOther;
-  if (G.hasForwardBarrier() || G.hasBackwardBarrier())
+  if (G.blocksLoopMotion(Obs))
     return MAIRStatField::RejectBarrier;
   ScalarEvolution &SE = Loops.getSE();
   std::optional<NarrowIndex> Narrow;

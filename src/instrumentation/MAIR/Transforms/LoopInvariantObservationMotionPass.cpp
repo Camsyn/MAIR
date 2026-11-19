@@ -78,7 +78,7 @@ std::optional<InvariantMotionPlan> findInvariantMotion(MAIRLoopInfo &Loops,
                                                        ProgramPoint &Source,
                                                        Observation &Obs,
                                                        const Loop &L) {
-  if (!Obs.isMovable())
+  if (!Obs.isMovable() || Source.getParent()->blocksLoopMotion(Obs))
     return std::nullopt;
   const AbstractAccess *Region = Obs.getContiguousRegion();
   if (!Region || !Loops.isLoopInvariant(Obs, L))
@@ -118,7 +118,7 @@ std::optional<MAIRStatField> classifyRejection(const MAIRGraph &G,
     return std::nullopt;
   if (!Obs.isMovable())
     return MAIRStatField::RejectOther;
-  if (G.hasForwardBarrier() || G.hasBackwardBarrier())
+  if (G.blocksLoopMotion(Obs))
     return MAIRStatField::RejectBarrier;
   if (!Loops.executesOncePerRelevantIteration(Source, L))
     return MAIRStatField::RejectConditional;

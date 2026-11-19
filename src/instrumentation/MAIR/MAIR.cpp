@@ -6,6 +6,8 @@
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -50,8 +52,10 @@ void mair::MAIRGraph::propagateBarrier() {
   MAIRScopeTree Tree{this};
   for (MAIRGraph *Scope : post_order(&Tree))
     for (const auto &Child : Scope->ChildGraphs) {
-      Scope->ForwardBarrier |= Child->ForwardBarrier;
-      Scope->BackwardBarrier |= Child->BackwardBarrier;
+      Scope->ForwardBarrier =
+          std::max(Scope->ForwardBarrier, Child->ForwardBarrier);
+      Scope->BackwardBarrier =
+          std::max(Scope->BackwardBarrier, Child->BackwardBarrier);
     }
 }
 
@@ -73,6 +77,9 @@ static void printEdgeList(raw_ostream &OS, ArrayRef<ProgramPointEdge> Edges) {
   for (const ProgramPointEdge &Edge : Edges) {
     OS << Separator << Edge.getNode().getName() << "("
        << getEdgeKindName(Edge.getKind());
+    if (Edge.getBarrierKind() != BarrierKind::None)
+      OS << (Edge.getBarrierKind() == BarrierKind::Sync ? " barrier(sync)"
+                                                        : " barrier(always)");
     if (const Cycle *Iterated = Edge.getIteratedCycle()) {
       OS << " iter ";
       printValueName(OS, *Iterated->getHeader());
@@ -458,9 +465,14 @@ ProgramPoint &MAIRGraph::addProgramPoint(ProgramPoint &PP) {
 MemoryObject &MAIRGraph::getOrCreateMemoryObject(const Value &Base) {
   const unsigned NextID = Resources->MemoryObjects.size();
   MemoryObject *&Object = Resources->MemoryObjects[&Base];
-  if (!Object)
+  if (!Object) {
+    bool MayBeCaptured = true;
+    if (!OptimizationConfig.assumesObjectsMayBeCaptured())
+      if (const AllocaInst *AI = findAllocaForValue(&Base))
+        MayBeCaptured = PointerMayBeCaptured(AI, /*ReturnCaptures=*/true);
     Object = new (Resources->MemoryObjectAllocator.Allocate())
-        MemoryObject(Base, NextID);
+        MemoryObject(Base, NextID, MayBeCaptured);
+  }
   return *Object;
 }
 
@@ -726,12 +738,14 @@ void MAIRGraph::contractProgramPoint(ProgramPoint &Into, ProgramPoint &From) {
   for (const ProgramPointEdge &Edge : Incoming) {
     ProgramPoint &Pred = Edge.getNode();
     if (&Pred != &Into)
-      addEdge(Pred, Into, Edge.getKind(), Edge.getIteratedCycle());
+      addEdge(Pred, Into, Edge.getKind(), Edge.getIteratedCycle(),
+              Edge.getBarrierKind());
   }
   for (const ProgramPointEdge &Edge : Outgoing) {
     ProgramPoint &Succ = Edge.getNode();
     if (&Succ != &Into)
-      addEdge(Into, Succ, Edge.getKind(), Edge.getIteratedCycle());
+      addEdge(Into, Succ, Edge.getKind(), Edge.getIteratedCycle(),
+              Edge.getBarrierKind());
   }
 
   replaceProgramPoint(From, Into);
@@ -739,7 +753,7 @@ void MAIRGraph::contractProgramPoint(ProgramPoint &Into, ProgramPoint &From) {
 }
 
 void MAIRGraph::addEdge(ProgramPoint &From, ProgramPoint &To, PPEdgeKind Kind,
-                        const Cycle *Iterated) {
+                        const Cycle *Iterated, BarrierKind Barrier) {
   assertLive("add an edge to");
   if (From.getParent() != this || To.getParent() != this)
     report_fatal_error("MAIRGraph edge endpoints must belong to this graph");
@@ -747,19 +761,20 @@ void MAIRGraph::addEdge(ProgramPoint &From, ProgramPoint &To, PPEdgeKind Kind,
          "only a post-dominance edge can cross an iteration");
   auto ChildIt = findEdge(From.Children, To, Kind);
   if (ChildIt == From.Children.end()) {
-    From.Children.push_back(ProgramPointEdge(To, Kind, Iterated));
-    To.Parents.push_back(ProgramPointEdge(From, Kind, Iterated));
+    From.Children.emplace_back(To, Kind, Iterated, Barrier);
+    To.Parents.emplace_back(From, Kind, Iterated, Barrier);
     ++NumEdges;
     return;
   }
   // The edge exists. Keep the outer of the two cycles: an observation that is
   // invariant in it is invariant in the other too.
+  auto ParentIt = findEdge(To.Parents, From, Kind);
+  assert(ParentIt != To.Parents.end() && "MAIR edge lists are not symmetric");
+  ChildIt->Barrier = ParentIt->Barrier = std::max(Barrier, ChildIt->Barrier);
   if (!Iterated || (ChildIt->Iterated && ChildIt->Iterated->contains(Iterated)))
     return;
   assert((!ChildIt->Iterated || Iterated->contains(ChildIt->Iterated)) &&
          "cycles iterated along one edge must be nested");
-  auto ParentIt = findEdge(To.Parents, From, Kind);
-  assert(ParentIt != To.Parents.end() && "MAIR edge lists are not symmetric");
   ChildIt->Iterated = Iterated;
   ParentIt->Iterated = Iterated;
 }

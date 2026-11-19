@@ -15,6 +15,7 @@ set(MAIR_GTEST_DIR ${LLVM_MAIN_SRC_DIR}/../third-party/unittest/googletest)
 if(EXISTS ${MAIR_GTEST_DIR}/src/gtest-all.cc)
   add_llvm_executable(MAIRGraphTest
     MAIRBarrierAnalysisTest.cpp
+    MAIRBarrierObjectTest.cpp
     MAIRGraphTest.cpp
     MAIRLoopHierarchyTest.cpp
     MAIRMaterializationTest.cpp
@@ -35,6 +36,7 @@ if(EXISTS ${MAIR_GTEST_DIR}/src/gtest-all.cc)
 else()
   add_unittest(MAIRUnitTests MAIRGraphTest
     MAIRBarrierAnalysisTest.cpp
+    MAIRBarrierObjectTest.cpp
     MAIRGraphTest.cpp
     MAIRLoopHierarchyTest.cpp
     MAIRMaterializationTest.cpp

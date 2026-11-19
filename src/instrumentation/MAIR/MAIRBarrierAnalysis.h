@@ -39,6 +39,9 @@ struct DefaultBarrierTrait {
 /// directions, as calls that return. See "Barrier" in docs/mair-loops.md.
 bool isSanitizerCoverageCallback(const llvm::CallBase &CB);
 
+bool isAcquireSync(const Instruction &I);
+bool isReleaseSync(const Instruction &I);
+
 class MAIRBarrierAnalysisCore {
 public:
   /// Query barriers in one basic block interval.

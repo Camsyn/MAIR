@@ -1,5 +1,5 @@
-// A call that can neither synchronize nor free memory (nosync and nofree) does
-// not change ASan's shadow, and neither do the SanitizerCoverage callbacks.
+// A nosync, nofree call confined to argument memory preserves ASan's shadow,
+// as do the SanitizerCoverage callbacks.
 // Such calls are not barriers, so a loop that makes one is still checked once
 // after its exit. Calls ASan turns into shadow updates stay barriers even
 // though they are nosync and nofree: lifetime markers (use-after-scope) and
@@ -37,7 +37,7 @@ long prefetch_loop(long *p, long n) {
 // CHECK-NOT: call void @__asan_report_load8
 // CHECK: {{^}$}}
 
-// bump is inferred nosync, nofree and willreturn.
+// bump is inferred nosync, nofree, willreturn and confined to argument memory.
 __attribute__((noinline)) static void bump(long *c) { *c += 1; }
 long nosync_call_loop(long *p, long n, long *c) {
   long s = 0;

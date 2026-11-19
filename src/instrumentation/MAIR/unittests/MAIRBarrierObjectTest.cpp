@@ -1,3 +1,4 @@
+#include "MAIR/MAOpt.h"
 #include "MAIR/Transforms/CommonObservationMotionPass.h"
 #include "MAIR/Transforms/LoopInvariantObservationMotionPass.h"
 #include "MAIR/Transforms/LoopPeriodicObservationCombinePass.h"
@@ -6,6 +7,8 @@
 #include "MAIRPassTestUtil.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/ValueSymbolTable.h"
+
+#include <utility>
 
 using namespace mair;
 
@@ -61,6 +64,57 @@ entry:
   }
 }
 
+TEST(MAIRBarrierObject, ClassifiesSelectAndLoopPhiBasesByTheirRoots) {
+  llvm::LLVMContext Ctx;
+  auto Module = parseModule(R"IR(
+@published = external global ptr
+define void @access(i1 %choose) {
+entry:
+  %local = alloca [2 x i8]
+  %other = alloca i8
+  %escaped = alloca [3 x i8]
+  %local.next = getelementptr i8, ptr %local, i64 1
+  %escaped.next = getelementptr i8, ptr %escaped, i64 1
+  %same.select = select i1 %choose, ptr %local, ptr %local.next
+  %mixed.select = select i1 %choose, ptr %local, ptr %other
+  %escaped.select = select i1 %choose, ptr %escaped, ptr %escaped.next
+  store i8 0, ptr %same.select
+  store i8 0, ptr %mixed.select
+  store i8 0, ptr %escaped.select
+  %sibling = getelementptr i8, ptr %escaped, i64 2
+  store ptr %sibling, ptr @published
+  br label %loop
+loop:
+  %last = phi i1 [ false, %entry ], [ true, %loop ]
+  %same.phi = phi ptr [ %local, %entry ], [ %next, %loop ]
+  %mixed.phi = phi ptr [ %local, %entry ], [ %other, %loop ]
+  store i8 0, ptr %same.phi
+  store i8 0, ptr %mixed.phi
+  %next = getelementptr i8, ptr %same.phi, i64 1
+  br i1 %last, label %exit, label %loop
+exit:
+  ret void
+}
+)IR",
+                            Ctx);
+  ASSERT_TRUE(Module);
+  llvm::Function &Function = *Module->getFunction("access");
+  MAIRGraph Graph = buildGraph(Function);
+  const std::pair<const char *, bool> Cases[] = {{"same.select", false},
+                                                 {"same.phi", false},
+                                                 {"mixed.select", true},
+                                                 {"mixed.phi", true},
+                                                 {"escaped.select", true}};
+  for (const auto &[Name, Expected] : Cases) {
+    SCOPED_TRACE(Name);
+    const llvm::Value *Base = Function.getValueSymbolTable()->lookup(Name);
+    ASSERT_NE(Base, nullptr);
+    const MemoryObject *Object = Graph.getMemoryObject(*Base);
+    ASSERT_NE(Object, nullptr);
+    EXPECT_EQ(Object->mayBeCaptured(), Expected);
+  }
+}
+
 void expectEdge(const ProgramPoint &From, const ProgramPoint &To,
                 PPEdgeKind Direction, BarrierKind Kind) {
   const ProgramPointEdge *Child = From.findChild(To, Direction);
@@ -69,6 +123,119 @@ void expectEdge(const ProgramPoint &From, const ProgramPoint &To,
   ASSERT_NE(Parent, nullptr);
   EXPECT_EQ(Child->getBarrierKind(), Kind);
   EXPECT_EQ(Parent->getBarrierKind(), Kind);
+}
+
+struct LifetimeBarrierTrait {
+  static bool isForwardBarrier(const llvm::Instruction &Inst) {
+    return llvm::isa<llvm::LifetimeIntrinsic>(Inst);
+  }
+  static bool isBackwardBarrier(const llvm::Instruction &Inst) {
+    return isForwardBarrier(Inst);
+  }
+};
+
+TEST(MAOpt, SingleLifetimeTraitKeepsBothPrivateStores) {
+  llvm::LLVMContext Ctx;
+  auto Module = parseModule(R"IR(
+declare void @llvm.lifetime.start.p0(ptr captures(none))
+declare void @llvm.lifetime.end.p0(ptr captures(none))
+define void @same_block() {
+entry:
+  %local = alloca i32
+  call void @llvm.lifetime.start.p0(ptr %local)
+  store i32 1, ptr %local
+  call void @llvm.lifetime.end.p0(ptr %local)
+  call void @llvm.lifetime.start.p0(ptr %local)
+  store i32 2, ptr %local
+  ret void
+}
+define void @one_arm(i1 %branch) {
+entry:
+  %local = alloca i32
+  call void @llvm.lifetime.start.p0(ptr %local)
+  store i32 1, ptr %local
+  br i1 %branch, label %restart, label %join
+restart:
+  call void @llvm.lifetime.end.p0(ptr %local)
+  call void @llvm.lifetime.start.p0(ptr %local)
+  br label %join
+join:
+  store i32 2, ptr %local
+  ret void
+}
+)IR",
+                            Ctx);
+  ASSERT_TRUE(Module);
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  for (const char *Name : {"same_block", "one_arm"}) {
+    SCOPED_TRACE(Name);
+    llvm::Function &Function = *Module->getFunction(Name);
+    MAOpt<LifetimeBarrierTrait> Opt(Function, FAM, &PIC, false);
+    MAIRGraph &Graph = Opt.build();
+    const MemoryObject *Local = Graph.getMemoryObject(Function.front().front());
+    ASSERT_NE(Local, nullptr);
+    ASSERT_FALSE(Local->mayBeCaptured());
+    ASSERT_EQ(Local->getNumUses(), 2u);
+    if (llvm::Error Err = Opt.optimize())
+      FAIL() << llvm::toString(std::move(Err));
+    EXPECT_EQ(Local->getNumUses(), 2u);
+    EXPECT_TRUE(Graph.verify());
+  }
+}
+
+TEST(MAIRBarrierObject, SingleLifetimeTraitBlocksMotionInInnerAndOuterLoops) {
+  llvm::LLVMContext Ctx;
+  auto Module = parseModule(R"IR(
+declare void @llvm.lifetime.start.p0(ptr captures(none))
+declare void @llvm.lifetime.end.p0(ptr captures(none))
+define void @nested(i1 %repeat.inner, i1 %repeat.outer) {
+entry:
+  %local = alloca i32
+  call void @llvm.lifetime.start.p0(ptr %local)
+  br label %outer
+outer:
+  store i32 1, ptr %local
+  br label %inner
+inner:
+  call void @llvm.lifetime.end.p0(ptr %local)
+  call void @llvm.lifetime.start.p0(ptr %local)
+  store i32 2, ptr %local
+  br i1 %repeat.inner, label %inner, label %latch
+latch:
+  br i1 %repeat.outer, label %outer, label %exit
+exit:
+  ret void
+}
+)IR",
+                            Ctx);
+  ASSERT_TRUE(Module);
+  llvm::Function &Function = *Module->getFunction("nested");
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  MAIRGraph Graph =
+      createGraphWithFunctionAnalyses<LifetimeBarrierTrait>(Function, FAM);
+  ASSERT_EQ(Graph.children().size(), 1u);
+  const MAIRGraph &Outer = *Graph.children().front();
+  ASSERT_EQ(Outer.children().size(), 1u);
+  const MAIRGraph &Inner = *Outer.children().front();
+  for (const MAIRGraph *Loop : {&Inner, &Outer}) {
+    auto Header = Loop->getLoop()->getHeader()->getName();
+    SCOPED_TRACE(Header.str());
+    const ProgramPoint *Store = findMemoryProgramPoint(*Loop, Header);
+    ASSERT_NE(Store, nullptr);
+    ASSERT_EQ(Store->size(), 1u);
+    EXPECT_FALSE(Store->begin()->getMemoryObject().mayBeCaptured());
+    EXPECT_TRUE(Loop->blocksLoopMotion(*Store->begin()));
+  }
+  MAIRGraphAnalysisManager AM;
+  registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+  EXPECT_TRUE(
+      runPassOnGraphTree(LoopInvariantObservationMotionPass(), Graph, AM)
+          .areAllPreserved());
+  EXPECT_TRUE(Graph.verify());
 }
 
 TEST(MAIRBarrierObject, EitherDirectionCanWitnessAcrossASingleRestrictedEdge) {
@@ -88,8 +255,11 @@ entry:
   llvm::Function &Function = *Module->getFunction("reads");
   for (bool Forward : {true, false}) {
     SCOPED_TRACE(Forward);
-    MAIRGraph Graph = Forward ? buildGraph<ForwardCallBarrierTrait>(Function)
-                              : buildGraph<BackwardCallBarrierTrait>(Function);
+    MAIRGraph Graph =
+        Forward
+            ? buildGraph<ForwardCallBarrierTrait, DefaultBarrierTrait>(Function)
+            : buildGraph<BackwardCallBarrierTrait, DefaultBarrierTrait>(
+                  Function);
     const ProgramPoint *First = findMemoryProgramPoint(Graph, "entry");
     ASSERT_NE(First, nullptr);
     ASSERT_EQ(First->size(), 1u);
@@ -100,9 +270,9 @@ entry:
     ASSERT_NE(Second, nullptr);
     ASSERT_EQ(Second->size(), 1u);
     expectEdge(*First, *Second, PPEdgeKind::Dom,
-               Forward ? BarrierKind::Sync : BarrierKind::None);
+               Forward ? BarrierKind::MayBeCaptured : BarrierKind::None);
     expectEdge(*Second, *First, PPEdgeKind::PostDom,
-               Forward ? BarrierKind::None : BarrierKind::Sync);
+               Forward ? BarrierKind::None : BarrierKind::MayBeCaptured);
     MAIRGraphAnalysisManager AM;
     ASSERT_TRUE(SimplifyGraphPass().run(Graph, AM).areAllPreserved());
     RedundantObservationEliminationPass().run(Graph, AM);
@@ -112,41 +282,60 @@ entry:
   }
 }
 
+struct FreezeBarrierTrait {
+  static bool isForwardBarrier(const llvm::Instruction &Inst) {
+    return llvm::isa<llvm::FreezeInst>(Inst);
+  }
+  static bool isBackwardBarrier(const llvm::Instruction &Inst) {
+    return isForwardBarrier(Inst);
+  }
+};
+
 TEST(MAIRBarrierObject, OneArmRestrictsBothCrossBlockWitnesses) {
   llvm::LLVMContext Ctx;
   auto Module = parseModule(R"IR(
-declare void @barrier()
-define void @diamond(ptr %shared, i1 %branch) {
+define i1 @diamond(ptr %shared, i1 %branch, i1 %value) {
 entry:
   %local = alloca i32
   %early.private = load i32, ptr %local
   %early.shared = load i32, ptr %shared
   br i1 %branch, label %restricted, label %join
 restricted:
-  call void @barrier()
+  %event = freeze i1 %value
   br label %join
 join:
+  %result = phi i1 [ false, %entry ], [ %event, %restricted ]
   %late.private = load i32, ptr %local
   %late.shared = load i32, ptr %shared
-  ret void
+  ret i1 %result
 }
 )IR",
                             Ctx);
   ASSERT_TRUE(Module);
   llvm::Function &Function = *Module->getFunction("diamond");
-  MAIRGraph Graph = buildGraph<CallBarrierTrait>(Function);
-  const ProgramPoint &Before = Graph.getBBExitRepresentative(Function.front());
-  const ProgramPoint &After = Graph.getBBEntryRepresentative(Function.back());
-  expectEdge(Before, After, PPEdgeKind::Dom, BarrierKind::Sync);
-  expectEdge(After, Before, PPEdgeKind::PostDom, BarrierKind::Sync);
-  MAIRGraphAnalysisManager AM;
-  SimplifyGraphPass().run(Graph, AM);
-  RedundantObservationEliminationPass().run(Graph, AM);
-  ASSERT_NE(Graph.getMemoryObject(Function.front().front()), nullptr);
-  ASSERT_NE(Graph.getMemoryObject(*Function.getArg(0)), nullptr);
-  EXPECT_EQ(Graph.getMemoryObject(Function.front().front())->getNumUses(), 1u);
-  EXPECT_EQ(Graph.getMemoryObject(*Function.getArg(0))->getNumUses(), 2u);
-  EXPECT_TRUE(Graph.verify());
+  for (bool SharedOnly : {false, true}) {
+    SCOPED_TRACE(SharedOnly);
+    MAIRGraph Graph =
+        SharedOnly
+            ? buildGraph<FreezeBarrierTrait, DefaultBarrierTrait>(Function)
+            : buildGraph<FreezeBarrierTrait>(Function);
+    const auto Kind =
+        SharedOnly ? BarrierKind::MayBeCaptured : BarrierKind::Always;
+    const auto &Before = Graph.getBBExitRepresentative(Function.front());
+    const auto &After = Graph.getBBEntryRepresentative(Function.back());
+    expectEdge(Before, After, PPEdgeKind::Dom, Kind);
+    expectEdge(After, Before, PPEdgeKind::PostDom, Kind);
+    MAIRGraphAnalysisManager AM;
+    SimplifyGraphPass().run(Graph, AM);
+    RedundantObservationEliminationPass().run(Graph, AM);
+    const MemoryObject *Local = Graph.getMemoryObject(Function.front().front());
+    const MemoryObject *Shared = Graph.getMemoryObject(*Function.getArg(0));
+    ASSERT_NE(Local, nullptr);
+    ASSERT_NE(Shared, nullptr);
+    EXPECT_EQ(Local->getNumUses(), SharedOnly ? 1u : 2u);
+    EXPECT_EQ(Shared->getNumUses(), 2u);
+    EXPECT_TRUE(Graph.verify());
+  }
 }
 
 struct CallOrReleaseBarrierTrait : CallBarrierTrait {
@@ -188,7 +377,7 @@ join:
   const ProgramPoint &Before = Graph.getBBExitRepresentative(Function.front());
   const ProgramPoint &After = Graph.getBBEntryRepresentative(Function.back());
   expectEdge(Before, After, PPEdgeKind::Dom, BarrierKind::Always);
-  expectEdge(After, Before, PPEdgeKind::PostDom, BarrierKind::Sync);
+  expectEdge(After, Before, PPEdgeKind::PostDom, BarrierKind::MayBeCaptured);
   MAIRGraphAnalysisManager AM;
   RedundantObservationEliminationPass().run(Graph, AM);
   EXPECT_EQ(observationCount(Graph, "entry"), 0u);
@@ -241,7 +430,8 @@ exit:
       }
       if (&Block == SecondNeighbor) {
         Graph.removeEdge(Target, Boundary, Kind);
-        Graph.addEdge(Target, Boundary, Kind, nullptr, BarrierKind::Sync);
+        Graph.addEdge(Target, Boundary, Kind, nullptr,
+                      BarrierKind::MayBeCaptured);
       }
     }
     MAIRGraphAnalysisManager AM;
@@ -280,7 +470,7 @@ exit:
     SCOPED_TRACE(AssumeCaptured);
     auto Config = MAIROptimizationConfig::forAddressSanitizer();
     Config.setObjectsMayBeCaptured(AssumeCaptured);
-    MAIRGraph Graph = buildGraph<ForwardCallBarrierTrait>(
+    MAIRGraph Graph = buildGraph<ForwardCallBarrierTrait, DefaultBarrierTrait>(
         *Module->getFunction("partial"), Config);
     MAIRGraphAnalysisManager AM;
     RedundantObservationEliminationPass(0, true).run(Graph, AM);
@@ -329,8 +519,9 @@ exit:
   llvm::PassInstrumentationCallbacks PIC;
   llvm::FunctionAnalysisManager FAM;
   registerLoopAnalyses(FAM, PIC);
+  normalizeMAIRLoops(Function, FAM);
   MAIRGraph Graph =
-      createGraphWithFunctionAnalyses<CallBarrierTrait>(Function, FAM);
+      MAIRGraph::build<CallBarrierTrait, DefaultBarrierTrait>(Function, FAM);
   MAIRGraphAnalysisManager AM;
   registerMAIRGraphAnalyses(AM, &PIC, &FAM);
   runPassOnGraphTree(LoopInvariantObservationMotionPass(), Graph, AM);

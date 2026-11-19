@@ -173,8 +173,8 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
   auto Classify = [&](auto HasBarrier) {
     if (!HasBarrier(BA))
       return BarrierKind::None;
-    return LocalBA && HasBarrier(*LocalBA) ? BarrierKind::Always
-                                           : BarrierKind::Sync;
+    return !LocalBA || HasBarrier(*LocalBA) ? BarrierKind::Always
+                                            : BarrierKind::MayBeCaptured;
   };
 
   // ===========================================================
@@ -297,9 +297,8 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
       for (auto [Index, BB] : enumerate(Covered)) {
         auto Barrier = BarrierKind::None;
         if (Barred[Index])
-          Barrier = !LocalBarred.empty() && LocalBarred[Index]
-                        ? BarrierKind::Always
-                        : BarrierKind::Sync;
+          Barrier = !LocalBA || LocalBarred[Index] ? BarrierKind::Always
+                                                   : BarrierKind::MayBeCaptured;
         Result[BB] = {Block, Barrier};
       }
     }

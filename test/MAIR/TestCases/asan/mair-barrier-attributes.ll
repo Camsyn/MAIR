@@ -1,29 +1,30 @@
-; A nosync nofree call confined to argument memory preserves ASan's shadow.
-; A later check then stands in for an earlier access only if the call also
-; returns (willreturn and nounwind). SanitizerCoverage callbacks preserve
-; shadow, while the container annotations change it.
+; The nosync nofree callees below write only through a pointer to an ordinary
+; stack slot. Those writes preserve ASan shadow. A later check can cover an
+; earlier access if the call also returns (willreturn and nounwind).
+; SanitizerCoverage callbacks preserve shadow, while container annotations
+; change it.
 ;
 ; A loop whose iterations make the call is checked once after its exit only if
 ; the call is no barrier in either direction.
-; RUN: env MAIR=1 %clang -asan -O1 -S -emit-llvm %s -o - | FileCheck %s
+; RUN: env MAIR=1 %clang -asan -O1 -S -emit-llvm %s -o - | FileCheck %s --implicit-check-not='call void @__asan_report_load' --implicit-check-not='call void @__asan_loadN('
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
 declare void @ext()
-declare void @nosync_nofree_willreturn(ptr) nosync nofree willreturn nounwind memory(argmem: readwrite)
-declare void @nosync_nofree(ptr) nosync nofree nounwind memory(argmem: readwrite)
+declare i64 @nosync_nofree_willreturn(ptr captures(none)) nosync nofree willreturn nounwind memory(argmem: readwrite)
+declare void @nosync_nofree(ptr captures(none)) nosync nofree nounwind memory(argmem: readwrite)
 declare void @nosync_willreturn() nosync willreturn nounwind
 declare void @__sanitizer_cov_trace_cmp8(i64, i64)
 declare void @__sanitizer_annotate_contiguous_container(ptr, ptr, ptr, ptr)
 
 define i64 @loop_nosync_nofree_willreturn(ptr %p, i64 %n) #0 {
 ; CHECK-LABEL: define {{.*}} @loop_nosync_nofree_willreturn(
-; CHECK-NOT: call void @__asan_report_load8
+; CHECK: load i64, ptr %addr,
+; CHECK: call i64 @nosync_nofree_willreturn(
 ; CHECK: call void @__asan_loadN(
-; CHECK-NOT: call void @__asan_report_load8
-; CHECK: {{^}$}}
 entry:
+  %slot = alloca i8
   %guard = icmp sgt i64 %n, 0
   br i1 %guard, label %loop, label %exit
 
@@ -32,8 +33,9 @@ loop:
   %s = phi i64 [ 0, %entry ], [ %s.next, %loop ]
   %addr = getelementptr inbounds i64, ptr %p, i64 %i
   %v = load i64, ptr %addr, align 8
-  %s.next = add i64 %s, %v
-  call void @nosync_nofree_willreturn(ptr %p)
+  %value = call i64 @nosync_nofree_willreturn(ptr %slot)
+  %sum = add i64 %s, %v
+  %s.next = add i64 %sum, %value
   %i.next = add nuw nsw i64 %i, 1
   %done = icmp eq i64 %i.next, %n
   br i1 %done, label %exit, label %loop
@@ -73,12 +75,11 @@ exit:
 ; iteration: the loop is not summarized.
 define i64 @loop_nosync_nofree(ptr %p, i64 %n) #0 {
 ; CHECK-LABEL: define {{.*}} @loop_nosync_nofree(
-; CHECK-NOT: call void @__asan_loadN(
 ; CHECK: call void @__asan_report_load8(
+; CHECK: load i64, ptr %addr,
 ; CHECK: call void @nosync_nofree(
-; CHECK-NOT: call void @__asan_loadN(
-; CHECK: {{^}$}}
 entry:
+  %slot = alloca i8
   %guard = icmp sgt i64 %n, 0
   br i1 %guard, label %loop, label %exit
 
@@ -88,7 +89,7 @@ loop:
   %addr = getelementptr inbounds i64, ptr %p, i64 %i
   %v = load i64, ptr %addr, align 8
   %s.next = add i64 %s, %v
-  call void @nosync_nofree(ptr %p)
+  call void @nosync_nofree(ptr %slot)
   %i.next = add nuw nsw i64 %i, 1
   %done = icmp eq i64 %i.next, %n
   br i1 %done, label %exit, label %loop
@@ -183,18 +184,19 @@ exit:
 }
 
 ; Straight-line code: a call that may not return still lets an earlier check
-; stand in for a later access of the same bytes.
+; stand in for a later access of the same bytes. Volatile retains both loads.
 define i64 @forward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @forward_nosync_nofree(
 ; CHECK: call void @__asan_report_load8(
-; CHECK-NOT: call void @__asan_report_load
+; CHECK: load volatile i64, ptr %p,
 ; CHECK: call void @nosync_nofree(
-; CHECK-NOT: call void @__asan_report_load
+; CHECK: load volatile i64, ptr %p,
 ; CHECK: ret i64
 entry:
-  %a = load i64, ptr %p, align 8
-  call void @nosync_nofree(ptr %p)
-  %b = load i64, ptr %p, align 8
+  %slot = alloca i8
+  %a = load volatile i64, ptr %p, align 8
+  call void @nosync_nofree(ptr %slot)
+  %b = load volatile i64, ptr %p, align 8
   %r = add i64 %a, %b
   ret i64 %r
 }
@@ -204,14 +206,17 @@ entry:
 define i64 @backward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @backward_nosync_nofree(
 ; CHECK: call void @__asan_report_load4(
+; CHECK: load volatile i32, ptr %hi,
 ; CHECK: call void @nosync_nofree(
 ; CHECK: call void @__asan_report_load8(
+; CHECK: load volatile i64, ptr %p,
 ; CHECK: ret i64
 entry:
+  %slot = alloca i8
   %hi = getelementptr inbounds i8, ptr %p, i64 4
-  %a = load i32, ptr %hi, align 4
-  call void @nosync_nofree(ptr %p)
-  %b = load i64, ptr %p, align 8
+  %a = load volatile i32, ptr %hi, align 4
+  call void @nosync_nofree(ptr %slot)
+  %b = load volatile i64, ptr %p, align 8
   %a.ext = zext i32 %a to i64
   %r = add i64 %a.ext, %b
   ret i64 %r
@@ -220,17 +225,20 @@ entry:
 ; It can when the call returns.
 define i64 @backward_nosync_nofree_willreturn(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @backward_nosync_nofree_willreturn(
-; CHECK-NOT: call void @__asan_report_load4(
+; CHECK: load volatile i32, ptr %hi,
+; CHECK: call i64 @nosync_nofree_willreturn(
 ; CHECK: call void @__asan_report_load8(
-; CHECK-NOT: call void @__asan_report_load4(
+; CHECK: load volatile i64, ptr %p,
 ; CHECK: ret i64
 entry:
+  %slot = alloca i8
   %hi = getelementptr inbounds i8, ptr %p, i64 4
-  %a = load i32, ptr %hi, align 4
-  call void @nosync_nofree_willreturn(ptr %p)
-  %b = load i64, ptr %p, align 8
+  %a = load volatile i32, ptr %hi, align 4
+  %value = call i64 @nosync_nofree_willreturn(ptr %slot)
+  %b = load volatile i64, ptr %p, align 8
   %a.ext = zext i32 %a to i64
-  %r = add i64 %a.ext, %b
+  %sum = add i64 %a.ext, %b
+  %r = add i64 %sum, %value
   ret i64 %r
 }
 

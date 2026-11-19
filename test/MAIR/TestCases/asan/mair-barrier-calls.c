@@ -1,5 +1,5 @@
-// A nosync, nofree call confined to argument memory preserves ASan's shadow,
-// as do the SanitizerCoverage callbacks.
+// A nosync, nofree call writing only through a known stack argument preserves
+// ASan's shadow, as do the SanitizerCoverage callbacks.
 // Such calls are not barriers, so a loop that makes one is still checked once
 // after its exit. Calls ASan turns into shadow updates stay barriers even
 // though they are nosync and nofree: lifetime markers (use-after-scope) and
@@ -48,6 +48,21 @@ long nosync_call_loop(long *p, long n, long *c) {
   return s;
 }
 // CHECK-LABEL: define {{.*}} @nosync_call_loop(
+// CHECK-NOT: call void @__asan_loadN(
+// CHECK: call void @__asan_report_load8(
+// CHECK: call {{.*}}@bump(
+// CHECK-NOT: call void @__asan_loadN(
+// CHECK: {{^}$}}
+
+long nosync_stack_arg_loop(long *p, long n) {
+  long sum = 0, count = 0;
+  for (long i = 0; i < n; i++) {
+    sum += p[i];
+    bump(&count);
+  }
+  return sum + count;
+}
+// CHECK-LABEL: define {{.*}} @nosync_stack_arg_loop(
 // CHECK-NOT: call void @__asan_report_load8
 // CHECK: call void @__asan_loadN(
 // CHECK-NOT: call void @__asan_report_load8

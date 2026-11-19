@@ -1,4 +1,4 @@
-; RUN: env MAIR=1 %clang -asan -O1 -mllvm -asan-opt=false -mllvm -asan-instrumentation-with-call-threshold=0 -S -emit-llvm %s -o - | FileCheck %s
+; RUN: env MAIR=1 %clang -asan -O1 -mllvm -asan-opt=false -mllvm -asan-instrumentation-with-call-threshold=0 -S -emit-llvm %s -o - | FileCheck %s --implicit-check-not='call void @__asan_load4('
 
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -7,6 +7,7 @@ declare void @fill(ptr captures(none)) nosync nofree nounwind willreturn memory(
 declare void @may_poison(ptr captures(none)) nosync nofree nounwind willreturn
 declare i32 @wait() memory(read) nounwind willreturn
 declare void @may_exit() nosync memory(none) nounwind
+declare i32 @update_arg(ptr captures(none)) nosync nounwind willreturn memory(argmem: readwrite)
 
 ; The same storage can have a different shadow after a handoff. Publishing
 ; the alloca makes both checks necessary on opposite sides of the release.
@@ -104,4 +105,62 @@ define i64 @local_may_exit(i64 %index) sanitize_address {
   %ext = zext i32 %first to i64
   %sum = add i64 %second, %ext
   ret i64 %sum
+}
+
+; A nofree call can write shadow through an unknown argument even when the
+; observed array stays private. The second fill keeps both data loads live.
+define i32 @local_shadow_argument(ptr %shadow, i64 %index) sanitize_address {
+; CHECK-LABEL: define {{.*}} @local_shadow_argument(
+; CHECK: call void @__asan_load4(
+; CHECK: load i32, ptr %ptr,
+; CHECK: call void @fill(ptr %shadow)
+; CHECK: call void @__asan_load4(
+; CHECK: load i32, ptr %ptr,
+  %buf = alloca [8 x i32], align 16
+  %ptr = getelementptr [8 x i32], ptr %buf, i64 0, i64 %index
+  call void @fill(ptr %buf)
+  %first = load i32, ptr %ptr, align 4
+  call void @fill(ptr %shadow)
+  call void @fill(ptr %buf)
+  %second = load i32, ptr %ptr, align 4
+  %sum = add i32 %first, %second
+  ret i32 %sum
+}
+
+; The only writable argument is the ordinary stack slot being checked.
+; The call may change its contents while preserving the slot and its shadow.
+define i32 @local_argmem_call(i64 %index) sanitize_address {
+; CHECK-LABEL: define {{.*}} @local_argmem_call(
+; CHECK: call void @__asan_load4(
+; CHECK: load i32, ptr %ptr,
+; CHECK: call i32 @update_arg(
+; CHECK: load i32, ptr %ptr,
+; CHECK: ret i32
+  %slot = alloca [8 x i32], align 16
+  %ptr = getelementptr [8 x i32], ptr %slot, i64 0, i64 %index
+  call void @fill(ptr %slot)
+  %first = load i32, ptr %ptr, align 4
+  %value = call i32 @update_arg(ptr %slot)
+  %second = load i32, ptr %ptr, align 4
+  %sum = add i32 %first, %second
+  %result = add i32 %sum, %value
+  ret i32 %result
+}
+
+; The same call lacks nofree, so the shared pointer keeps both checks.
+; Volatile keeps both data loads when the call writes to a separate slot.
+define i32 @shared_argmem_call(ptr %ptr) sanitize_address {
+; CHECK-LABEL: define {{.*}} @shared_argmem_call(
+; CHECK: call void @__asan_load4(
+; CHECK: load volatile i32, ptr %ptr,
+; CHECK: call i32 @update_arg(
+; CHECK: call void @__asan_load4(
+; CHECK: load volatile i32, ptr %ptr,
+  %slot = alloca [8 x i32], align 16
+  %first = load volatile i32, ptr %ptr, align 4
+  %value = call i32 @update_arg(ptr %slot)
+  %second = load volatile i32, ptr %ptr, align 4
+  %sum = add i32 %first, %second
+  %result = add i32 %sum, %value
+  ret i32 %result
 }

@@ -5,6 +5,7 @@
 #include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -78,8 +79,9 @@ static void printEdgeList(raw_ostream &OS, ArrayRef<ProgramPointEdge> Edges) {
     OS << Separator << Edge.getNode().getName() << "("
        << getEdgeKindName(Edge.getKind());
     if (Edge.getBarrierKind() != BarrierKind::None)
-      OS << (Edge.getBarrierKind() == BarrierKind::Sync ? " barrier(sync)"
-                                                        : " barrier(always)");
+      OS << (Edge.getBarrierKind() == BarrierKind::MayBeCaptured
+                 ? " barrier(may-be-captured)"
+                 : " barrier(always)");
     if (const Cycle *Iterated = Edge.getIteratedCycle()) {
       OS << " iter ";
       printValueName(OS, *Iterated->getHeader());
@@ -462,17 +464,47 @@ ProgramPoint &MAIRGraph::addProgramPoint(ProgramPoint &PP) {
   return PP;
 }
 
+static const AllocaInst *findCaptureBase(const Value *Base) {
+  SmallSetVector<const Value *, 8> Sources;
+  Sources.insert(getUnderlyingObject(Base));
+  const AllocaInst *Root = nullptr;
+  unsigned RemainingInputs = 16;
+  for (unsigned Index = 0; Index < Sources.size(); ++Index) {
+    const Value *Source = Sources[Index];
+    if (const auto *AI = dyn_cast<AllocaInst>(Source)) {
+      if (Root && Root != AI)
+        return nullptr;
+      Root = AI;
+      continue;
+    }
+    if (!isa<PHINode, SelectInst>(Source))
+      return nullptr;
+    const auto &Merge = cast<Instruction>(*Source);
+    unsigned FirstPointer = isa<SelectInst>(Merge) ? 1 : 0;
+    unsigned NumInputs = Merge.getNumOperands() - FirstPointer;
+    if (NumInputs > RemainingInputs)
+      return nullptr;
+    RemainingInputs -= NumInputs;
+    for (const Value *Input : drop_begin(Merge.operands(), FirstPointer))
+      Sources.insert(getUnderlyingObject(Input));
+  }
+  return Root;
+}
+
+bool MemoryObject::mayBeCaptured() const {
+  if (!MayBeCaptured) {
+    const auto *AI = findCaptureBase(Base);
+    MayBeCaptured = !AI || PointerMayBeCaptured(AI, /*ReturnCaptures=*/true);
+  }
+  return *MayBeCaptured;
+}
+
 MemoryObject &MAIRGraph::getOrCreateMemoryObject(const Value &Base) {
   const unsigned NextID = Resources->MemoryObjects.size();
   MemoryObject *&Object = Resources->MemoryObjects[&Base];
-  if (!Object) {
-    bool MayBeCaptured = true;
-    if (!OptimizationConfig.assumesObjectsMayBeCaptured())
-      if (const AllocaInst *AI = findAllocaForValue(&Base))
-        MayBeCaptured = PointerMayBeCaptured(AI, /*ReturnCaptures=*/true);
-    Object = new (Resources->MemoryObjectAllocator.Allocate())
-        MemoryObject(Base, NextID, MayBeCaptured);
-  }
+  if (!Object)
+    Object = new (Resources->MemoryObjectAllocator.Allocate()) MemoryObject(
+        Base, NextID, OptimizationConfig.assumesObjectsMayBeCaptured());
   return *Object;
 }
 

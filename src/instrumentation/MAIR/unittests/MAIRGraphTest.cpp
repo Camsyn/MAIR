@@ -1131,7 +1131,8 @@ merge:
   EXPECT_FALSE(hasSuccessor(Graph, *Entry, *Unwind, PPEdgeKind::Dom));
   EXPECT_FALSE(hasSuccessor(Graph, *Entry, *Merge, PPEdgeKind::Dom));
   for (const ProgramPoint *Target : {Normal, Unwind, Merge})
-    expectEdgeBarrier(*EntryExit, *Target, PPEdgeKind::Dom, BarrierKind::Sync);
+    expectEdgeBarrier(*EntryExit, *Target, PPEdgeKind::Dom,
+                      BarrierKind::Always);
   expectEdgeBarrier(*Merge, *EntryExit, PPEdgeKind::PostDom, BarrierKind::None);
 }
 
@@ -1169,7 +1170,8 @@ merge:
   expectEdgeBarrier(*EntryExit, *Entry, PPEdgeKind::PostDom, BarrierKind::None);
   for (const ProgramPoint *Target : {Left, Right, Merge})
     expectEdgeBarrier(*EntryExit, *Target, PPEdgeKind::Dom, BarrierKind::None);
-  expectEdgeBarrier(*Merge, *EntryExit, PPEdgeKind::PostDom, BarrierKind::Sync);
+  expectEdgeBarrier(*Merge, *EntryExit, PPEdgeKind::PostDom,
+                    BarrierKind::Always);
 }
 
 TEST(MAIRGraph, PropagatesNestedBarrierPastManySiblingLoops) {
@@ -1286,8 +1288,8 @@ entry:
   const ProgramPoint *Store = Graph.find("pp2");
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Store, nullptr);
-  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::Sync);
-  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::Sync);
+  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::Always);
+  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::Always);
 }
 
 TEST(MAIRGraph, CreateFromOnlyBlocksBarrierCrossingInterval) {
@@ -1320,8 +1322,8 @@ entry:
   ASSERT_NE(Exit, nullptr);
   expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::None);
   expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::None);
-  expectEdgeBarrier(*Store, *Exit, PPEdgeKind::Dom, BarrierKind::Sync);
-  expectEdgeBarrier(*Exit, *Store, PPEdgeKind::PostDom, BarrierKind::Sync);
+  expectEdgeBarrier(*Store, *Exit, PPEdgeKind::Dom, BarrierKind::Always);
+  expectEdgeBarrier(*Exit, *Store, PPEdgeKind::PostDom, BarrierKind::Always);
 }
 
 TEST(MAIRGraph, CreateFromKeepsEdgesWhenBarrierTraitDoesNotMatch) {
@@ -1488,8 +1490,8 @@ entry:
   ASSERT_NE(Store, nullptr);
   expectEdgeBarrier(*Load, *Atomic, PPEdgeKind::Dom, BarrierKind::None);
   expectEdgeBarrier(*Atomic, *Load, PPEdgeKind::PostDom, BarrierKind::None);
-  expectEdgeBarrier(*Atomic, *Store, PPEdgeKind::Dom, BarrierKind::Sync);
-  expectEdgeBarrier(*Store, *Atomic, PPEdgeKind::PostDom, BarrierKind::Sync);
+  expectEdgeBarrier(*Atomic, *Store, PPEdgeKind::Dom, BarrierKind::Always);
+  expectEdgeBarrier(*Store, *Atomic, PPEdgeKind::PostDom, BarrierKind::Always);
 }
 
 TEST(MAIRGraphPass, SpecialObservationsRemainAtTheirOriginalProgramPoint) {

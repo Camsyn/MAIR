@@ -27,7 +27,7 @@ inline std::unique_ptr<llvm::Module> parseModule(llvm::StringRef IR,
 }
 
 /// Build a graph that owns its analyses, after normalizing the loops of \p F.
-template <class BarrierTrait = mair::DefaultBarrierTrait>
+template <class... BarrierTraits>
 mair::MAIRGraph buildGraph(llvm::Function &F,
                            mair::MAIROptimizationConfig Config =
                                mair::MAIROptimizationConfig::generic()) {
@@ -42,8 +42,8 @@ mair::MAIRGraph buildGraph(llvm::Function &F,
   llvm::DominatorTree DT(F);
   llvm::PostDominatorTree PDT(F);
   llvm::LoopInfo LI(DT);
-  return mair::MAIRGraph::build<BarrierTrait>(F, std::move(DT), std::move(PDT),
-                                              std::move(LI), Config);
+  return mair::MAIRGraph::build<BarrierTraits...>(
+      F, std::move(DT), std::move(PDT), std::move(LI), Config);
 }
 
 inline unsigned observationCount(const mair::MAIRGraph &Graph,

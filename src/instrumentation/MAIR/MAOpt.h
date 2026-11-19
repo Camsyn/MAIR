@@ -39,7 +39,7 @@ collectModeledSources(const MAIRGraph &Graph) {
 /// The barrier policy is a type because it is part of graph construction, not
 /// a run-time optimization choice.
 template <class BarrierTrait = DefaultBarrierTrait,
-          class LocalBarrierTrait = DefaultBarrierTrait>
+          class LocalBarrierTrait = BarrierTrait>
 class MAOpt {
 public:
   MAOpt(llvm::Function &F, llvm::FunctionAnalysisManager &FAM,

@@ -1318,12 +1318,17 @@ struct AsanToInstrument {
 };
 
 #ifndef XSAN_PASS
-struct AsanLocalBarrierTrait {
+template <bool PrivateObject> struct AsanMAIRBarrierTrait {
   static bool isForwardBarrier(const Instruction &I) {
     const auto *CB = dyn_cast<CallBase>(&I);
-    if (!CB || isa<AnyMemIntrinsic>(CB) ||
-        mair::isSanitizerCoverageCallback(*CB))
+    if (!CB)
+      return !PrivateObject &&
+             (mair::isAcquireSync(I) || mair::isReleaseSync(I));
+    if (isa<AnyMemIntrinsic>(CB) || mair::isSanitizerCoverageCallback(*CB))
       return false;
+    if (CB->hasInAllocaArgument() ||
+        (!PrivateObject && !CB->hasFnAttr(Attribute::NoSync)))
+      return true;
     switch (CB->getIntrinsicID()) {
     case Intrinsic::lifetime_start:
     case Intrinsic::lifetime_end:
@@ -1339,9 +1344,21 @@ struct AsanLocalBarrierTrait {
     }
     if (!CB->mayWriteToMemory())
       return false;
-    // A callee can poison a borrowed object without freeing or capturing it.
-    // A nofree call confined to argument memory cannot write its ASan shadow.
-    return !CB->hasFnAttr(Attribute::NoFree) || !CB->onlyAccessesArgMemory();
+    if (!CB->onlyAccessesArgMemory() ||
+        (!PrivateObject && !CB->hasFnAttr(Attribute::NoFree)))
+      return true;
+    for (auto [Index, Operand] : enumerate(CB->data_ops())) {
+      Type *Ty = Operand->getType();
+      if (Ty->isIntOrIntVectorTy() || Ty->isFPOrFPVectorTy() ||
+          CB->onlyReadsMemory(Index))
+        continue;
+      const auto *AI = Ty->isPointerTy()
+                           ? dyn_cast<AllocaInst>(getUnderlyingObject(Operand))
+                           : nullptr;
+      if (!AI || AI->isUsedWithInAlloca())
+        return true;
+    }
+    return false;
   }
 
   static bool isBackwardBarrier(const Instruction &I) {
@@ -1349,24 +1366,6 @@ struct AsanLocalBarrierTrait {
     return isForwardBarrier(I) ||
            (!(CB && mair::isSanitizerCoverageCallback(*CB)) &&
             !isGuaranteedToTransferExecutionToSuccessor(&I));
-  }
-};
-
-struct AsanMAIRBarrierTrait {
-  static bool maySynchronize(const Instruction &I) {
-    if (const auto *CB = dyn_cast<CallBase>(&I))
-      return !isa<AnyMemIntrinsic>(CB) &&
-             !mair::isSanitizerCoverageCallback(*CB) &&
-             !CB->hasFnAttr(Attribute::NoSync);
-    return mair::isAcquireSync(I) || mair::isReleaseSync(I);
-  }
-
-  static bool isForwardBarrier(const Instruction &I) {
-    return AsanLocalBarrierTrait::isForwardBarrier(I) || maySynchronize(I);
-  }
-
-  static bool isBackwardBarrier(const Instruction &I) {
-    return AsanLocalBarrierTrait::isBackwardBarrier(I) || maySynchronize(I);
   }
 };
 
@@ -4514,7 +4513,7 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
             return std::nullopt;
           return SizeOffset.Size.getZExtValue();
         });
-  mair::MAOpt<AsanMAIRBarrierTrait, AsanLocalBarrierTrait> Opt(
+  mair::MAOpt<AsanMAIRBarrierTrait<false>, AsanMAIRBarrierTrait<true>> Opt(
       F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
   Opt.build();
   FunctionModified |= Opt.hasModifiedIR();

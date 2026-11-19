@@ -195,7 +195,7 @@ private:
 /// every sanitizer. A single instruction that may not return, such as a call
 /// that may exit or throw, is not assumed away: barrier traits handle it.
 enum class PPEdgeKind : uint8_t { Dom, PostDom };
-enum class BarrierKind : uint8_t { None, Sync, Always };
+enum class BarrierKind : uint8_t { None, MayBeCaptured, Always };
 
 /// The spelling of an edge kind in dumps and diagnostics.
 StringRef getEdgeKindName(PPEdgeKind Kind);
@@ -709,7 +709,7 @@ class MemoryObject {
   const Value *Base = nullptr;
   unsigned ID = 0;
   unsigned NumUses = 0;
-  bool MayBeCaptured;
+  mutable std::optional<bool> MayBeCaptured;
   MemoryUse *UseList = nullptr;
 
 public:
@@ -719,8 +719,11 @@ public:
   using const_user_iterator =
       mapped_iterator<const_use_iterator, MemoryUseToUser>;
 
-  MemoryObject(const Value &B, unsigned ID, bool MayBeCaptured)
-      : Base(&B), ID(ID), MayBeCaptured(MayBeCaptured) {}
+  MemoryObject(const Value &B, unsigned ID, bool AssumeCaptured)
+      : Base(&B), ID(ID) {
+    if (AssumeCaptured)
+      MayBeCaptured = true;
+  }
   ~MemoryObject() {
     assert(use_empty() && "destroying a MAIR memory object with uses");
   }
@@ -734,10 +737,10 @@ public:
   /// Creation order within the graph. Passes that need an order over memory
   /// objects use this rather than addresses, which vary between runs.
   unsigned getID() const { return ID; }
-  bool mayBeCaptured() const { return MayBeCaptured; }
+  bool mayBeCaptured() const;
   bool canCross(BarrierKind Barrier) const {
     return Barrier == BarrierKind::None ||
-           (Barrier == BarrierKind::Sync && !MayBeCaptured);
+           (Barrier == BarrierKind::MayBeCaptured && !mayBeCaptured());
   }
   bool use_empty() const { return UseList == nullptr; }
   unsigned getNumUses() const { return NumUses; }
@@ -1229,7 +1232,7 @@ public:
   /// The graph borrows the exact FAM results. They must remain valid, and the
   /// underlying LLVM IR must not change, throughout the graph's live lifetime.
   template <class BarrierTrait = DefaultBarrierTrait,
-            class LocalBarrierTrait = DefaultBarrierTrait>
+            class LocalBarrierTrait = BarrierTrait>
   static MAIRGraph
   build(Function &F, FunctionAnalysisManager &FAM,
         MAIROptimizationConfig Config = MAIROptimizationConfig::generic()) {
@@ -1245,7 +1248,7 @@ public:
   /// Passing analyses by rvalue makes the graph lifetime explicit. Callers
   /// that retain analysis ownership should use the FAM overload above.
   template <class BarrierTrait = DefaultBarrierTrait,
-            class LocalBarrierTrait = DefaultBarrierTrait>
+            class LocalBarrierTrait = BarrierTrait>
   static MAIRGraph
   build(Function &F, DominatorTree &&DT, PostDominatorTree &&PDT, LoopInfo &&LI,
         MAIROptimizationConfig Config = MAIROptimizationConfig::generic()) {
@@ -1355,7 +1358,7 @@ private:
                                      const LoopInfo &LI,
                                      MAIROptimizationConfig Config) {
     MAIRBarrierAnalysis<BarrierTrait> AllObjects;
-    if constexpr (std::is_same_v<LocalBarrierTrait, DefaultBarrierTrait>) {
+    if constexpr (std::is_same_v<LocalBarrierTrait, BarrierTrait>) {
       return build(F, DT, PDT, LI, AllObjects, nullptr, Config);
     } else {
       MAIRBarrierAnalysis<LocalBarrierTrait> LocalObjects;
@@ -1364,7 +1367,8 @@ private:
   }
 
   /// Build both directions of each relation. Local barriers must also be
-  /// barriers in the all-object policy.
+  /// barriers in the all-object policy. A null local analysis uses that same
+  /// policy for every object.
   static MAIRGraph build(Function &F, const DominatorTree &DT,
                          const PostDominatorTree &PDT, const LoopInfo &LI,
                          MAIRBarrierAnalysisCore &BarrierAnalysis,

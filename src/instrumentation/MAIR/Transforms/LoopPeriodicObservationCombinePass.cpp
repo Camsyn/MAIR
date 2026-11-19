@@ -7,7 +7,6 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
-#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
@@ -120,17 +119,14 @@ representStartOffset(const SCEV *Start, const Value *ExpectedBase,
   if (std::optional<uint64_t> Offset = matchStartOffset(Start, ExpectedBase))
     return AbstractValue::constant(*Offset);
   const Value *StartPtr = findValueForSCEV(Start, Obs, SE, Loops, Site);
-  if (!StartPtr || !ExpectedBase)
+  if (!StartPtr || !StartPtr->getType()->isPointerTy() || !ExpectedBase)
     return std::nullopt;
 
-  if (const Value *Index = getByteOffsetIndex(*StartPtr, *ExpectedBase,
-                                              Site.getAnchor().getDataLayout()))
-    if (Index->getType()->isIntegerTy() &&
-        Loops.isValueAvailableAt(*Index, Site))
-      return AbstractValue::symbol(*Index);
-  if (StartPtr->getType()->isPointerTy() &&
-      getUnderlyingObject(StartPtr) == ExpectedBase)
-    return AbstractValue::symbol(*StartPtr);
+  AbstractAccess StartAccess = AbstractAccess::fromPointerAndSize(
+      *StartPtr, AbstractValue(), Site.getAnchor().getDataLayout());
+  if (StartAccess.getBase() == ExpectedBase &&
+      Loops.isValueAvailableAt(StartAccess.getOffset(), Site))
+    return StartAccess.getOffset();
   return std::nullopt;
 }
 

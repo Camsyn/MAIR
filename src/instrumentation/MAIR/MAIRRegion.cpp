@@ -11,6 +11,7 @@
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -183,14 +184,47 @@ bool isValueAvailableAt(const AbstractValue &V, const Instruction &At,
   return V.isSymbol() && isValueAvailableAt(*V.getSymbol(), At, DT);
 }
 
+namespace {
+const Value *getBaseWithinAddressSpace(const Value *Ptr, const DataLayout &DL,
+                                       APInt *ConstantOffset = nullptr) {
+  SmallPtrSet<const Value *, 4> Visited;
+  while (!isa<AddrSpaceCastOperator>(Ptr) && Visited.insert(Ptr).second) {
+    const Value *Next = getUnderlyingObject(Ptr, /*MaxLookup=*/1);
+    if (Next == Ptr)
+      break;
+    if (ConstantOffset) {
+      if (const auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
+        APInt Delta(ConstantOffset->getBitWidth(), 0);
+        if (!GEP->accumulateConstantOffset(DL, Delta))
+          break;
+        *ConstantOffset += Delta;
+      } else if (const auto *Call = dyn_cast<CallBase>(Ptr)) {
+        if (Call->getReturnedArgOperand() != Next)
+          break;
+      } else if (!isa<BitCastOperator, GlobalAlias>(Ptr)) {
+        break;
+      }
+    }
+    Ptr = Next;
+    if (!ConstantOffset && Visited.size() == MaxLookupSearchDepth)
+      break;
+  }
+  return Ptr;
+}
+} // namespace
+
 const Value *getByteOffsetIndex(const Value &Ptr, const Value &Base,
                                 const DataLayout &DL) {
   const auto *GEP = dyn_cast<GEPOperator>(&Ptr);
-  if (!GEP || GEP->getNumIndices() != 1 ||
-      GEP->getPointerOperand()->stripPointerCasts() != &Base)
+  if (!GEP || GEP->getNumIndices() != 1)
     return nullptr;
   TypeSize Stride = DL.getTypeAllocSize(GEP->getSourceElementType());
   if (!Stride.isFixed() || Stride.getFixedValue() != 1)
+    return nullptr;
+  APInt Offset(DL.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
+  if (getBaseWithinAddressSpace(GEP->getPointerOperand(), DL, &Offset) !=
+          &Base ||
+      !Offset.isZero())
     return nullptr;
   return GEP->getOperand(1);
 }
@@ -199,11 +233,8 @@ namespace {
 AbstractAccess accessAtPointer(const Value &Ptr, AbstractValue Size,
                                const DataLayout &DL) {
   APInt Offset(DL.getIndexTypeSizeInBits(Ptr.getType()), 0);
-  const Value *Stripped = Ptr.stripAndAccumulateConstantOffsets(
-      DL, Offset, /*AllowNonInbounds=*/true);
-  const Value *Underlying = getUnderlyingObject(&Ptr);
-  if (!Underlying)
-    Underlying = &Ptr;
+  const Value *Stripped = getBaseWithinAddressSpace(&Ptr, DL, &Offset);
+  const Value *Underlying = getBaseWithinAddressSpace(Stripped, DL);
 
   std::optional<uint64_t> ConcreteOffset = getNonNegativeU64(Offset);
   if (Stripped == Underlying && ConcreteOffset)
@@ -213,14 +244,8 @@ AbstractAccess accessAtPointer(const Value &Ptr, AbstractValue Size,
   // gep i8 p, %i has byte offset %i. The GEP itself is not the offset: %i and
   // %i+1 are symbolic byte offsets of the same object.
   if (const Value *Index = getByteOffsetIndex(Ptr, *Underlying, DL)) {
-    if (const auto *ConstIndex = dyn_cast<ConstantInt>(Index)) {
-      if (std::optional<uint64_t> IndexOffset =
-              getNonNegativeU64(ConstIndex->getValue()))
-        return AbstractAccess(Underlying, AbstractValue::constant(*IndexOffset),
-                              Size);
-    } else if (Index->getType()->isIntegerTy()) {
+    if (Index->getType()->isIntegerTy() && !isa<ConstantInt>(Index))
       return AbstractAccess(Underlying, AbstractValue::symbol(*Index), Size);
-    }
   }
 
   if (Underlying != &Ptr)
@@ -374,10 +399,7 @@ std::optional<int64_t> constantAddressDelta(const AbstractAccess &A,
     const Value *Pointer = Start.getSymbol();
     if (Pointer->getType() != Access.getBase()->getType())
       return std::nullopt;
-    const Value *Stripped = Pointer->stripAndAccumulateConstantOffsets(
-        *DL, Offset, /*AllowNonInbounds=*/true);
-    if (Stripped->getType() != Pointer->getType())
-      return std::nullopt;
+    const Value *Stripped = getBaseWithinAddressSpace(Pointer, *DL, &Offset);
     AbstractAccess Anchor =
         AbstractAccess::fromPointerAndSize(*Stripped, Access.getSize(), *DL);
     if (Anchor.getBase() != Access.getBase())

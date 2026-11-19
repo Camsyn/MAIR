@@ -113,6 +113,8 @@ MAOpt 的调用者通过 `allProgramPoints()` 读取当前图，不维护额外�
 
 内层范围起点复用已有 LLVM Value 时，要求 SCEV 相等、目标位置可用、类型匹配。**obs 的优化不受 poison 与否影响**（老板决定，2026-11-17）：即使候选指针值是 poison，native ASan 也照样检查这个指针，所以 MAIR 可以拿它表示被合并的区间。因此候选指令带 poison flag（`nsw`/`nuw`/`inbounds` 等）、需要丢弃这些 flag 才能等于起点 SCEV 时照样接受；优化阶段不修改原 LLVM IR，flag 原样保留。`ScalarEvolution::canReuseInstruction` 仍然调用，但只用来拒绝算出的值可能与 SCEV 不同的候选，例如 `or disjoint`（操作数有公共位时它不是加法，丢掉 flag 也不等于 SCEV 的加法），丢弃列表不再检查（`canReuseValue`，`src/instrumentation/MAIR/Transforms/LoopPeriodicObservationCombinePass.cpp`）。这取代了 `.archive/review_loop_ranges_20261110_1447/review.md` 中 F3 的保守结论（"需要丢 flag 则拒绝候选"）；F4 要求的 `isSCEVable` 与类型过滤保留。`loop-start-reuse.ll` 覆盖带 poison flag 的候选被复用、`or disjoint` 候选被拒绝、非 SCEV 类型。
 
+内层扫描汇总的 `backedges(%inner)` 读取内层表头的计数器。使用点须受表头支配，包含该表头的循环不能把含此计数的长度视作不变量。
+
 符号 trip count 加符号起点时同样生成连续区间 `[base + start, + count * size)`（以前只接受常量起点，符号起点退成 periodic）。单元测试 `PreservesRangeBoundarySelection` 的 "symbolic count symbolic start"、`test/MAIR/TestCases/asan/mair-loop-range.c` 的 VEC 前缀覆盖。
 
 periodic 回退的起点若是外层循环的 AddRec，`SCEVExprConverter` 不能转换。此时先找一个算出该 SCEV 的 IR 值作叶子（`findValueForSCEV`），找不到再用访问 GEP 的指针操作数加一段可转换的差值表示（如 `%col + 4`，循环展开后的 `B[k+1][j]` 就是 `%col + 4n`）（`representPeriodicStart`）。
@@ -125,7 +127,7 @@ periodic 回退的起点若是外层循环的 AddRec，`SCEVExprConverter` 不�
 - **periodic 区域**：起点 `s(j)`、stride S、access size a、trips T。父层每次把起点推进 a，且父层的 Count 个迭代恰好填满一个 stride（`Count * a == S`）时，第 k 轮的 Count 段在 `[s(0) + k * S, + S)` 内首尾相接，各轮之间也首尾相接，并集是 `[s(0), + T * Count * a)`。例：`B[k][j]` 的列（start `B + 4j`、stride 4n、size 4、n 轮），j 每次前进 4、n * 4 = 4n。条件不满足（只取前 m 列、隔列读取等）时保留原 periodic 区域，不合成外包区间；二维或更一般的 periodic 形式尚未实现。
 - 步长与大小按指针索引宽度取模比较：地址本来就按这个宽度回绕，第 i + 1 段的起点恰好是第 i 段的终点，当且仅当两者在这个宽度下相等。总长度按无符号乘积在足够宽的整数类型里计算，不会回绕（`getUnsignedProduct`）；总长度为常量时直接写成常量大小。
 - 区间从第一段的起点开始，继承内层区域的对齐（`docs/mair-region-alignment.md`）。
-- 不变外提也接受长度为表达式的区间：表达式里的 LLVM 值都在循环中不变即为不变，都在目标处可用即可移动（`MAIRLoopInfo::isLoopInvariant`、`isRegionAvailableAt`）。矩阵乘法中 B 的整块区域与 i 无关，由此提到 i 循环之前。
+- 不变外提也接受长度为表达式的区间。表达式中的 LLVM 值必须在循环中不变，`backedges` 的表头必须在该循环之外。外提还要求这些依赖在目标处可用（`MAIRLoopInfo::isLoopInvariant`、`isRegionAvailableAt`）。矩阵乘法中 B 的整块区域与 i 无关，由此提到 i 循环之前。
 
 例：`C = A * B`（`test/MAIR/TestCases/loop-matmul.ll`）在 `default<O1>` 后只剩 3 个 observation：C 的区间写，A、B 的区间读，常量 N 与符号 n 都一样。负例见 `test/MAIR/TestCases/loop-nested-symbolic.ll`（行间有 pitch、行长随外层变化、只取部分列、隔列）。sanitizer 侧：`test/MAIR/TestCases/{asan,tsan}/mair-matmul.c`（每个函数恰好 3 个区间回调，无逐元素回调），`asan/mair-matmul-oob.c`（C 最后一个元素越界仍报告），`tsan/mair-race-matmul.c`（另一线程写 A 的一个元素仍报竞争）。
 

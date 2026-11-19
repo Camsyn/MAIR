@@ -35,6 +35,8 @@ public:
                           const ProgramPointSite &Site) const;
   bool isValueAvailableAt(const AbstractValue &V,
                           const ProgramPointSite &Site) const;
+  bool isValueAvailableAt(const MAIRScalarExpr &Expr,
+                          const ProgramPointSite &Site) const;
   bool executesOncePerRelevantIteration(const ProgramPoint &PP,
                                         const llvm::Loop &L) const;
   const llvm::SCEV *getExactExecutionCountSCEV(const ProgramPoint &PP,

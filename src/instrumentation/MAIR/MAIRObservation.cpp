@@ -239,6 +239,8 @@ bool isDefinedOutside(const MAIRScalarExpr &Expr, const Cycle &C) {
     return true;
   if (Expr.getKind() == MAIRScalarExpr::Kind::LLVMValue)
     return isDefinedOutside(Expr.getLLVMValue(), C);
+  if (Expr.getKind() == MAIRScalarExpr::Kind::BackedgeCount)
+    return !C.contains(Expr.getLoopHeader());
   return llvm::all_of(Expr.operands(), [&](const MAIRScalarExpr &Operand) {
     return isDefinedOutside(Operand, C);
   });

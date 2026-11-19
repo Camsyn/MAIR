@@ -119,7 +119,7 @@ class MAIRVerifier : public MAIRVerifierSupport {
   DenseSet<const ProgramPoint *> LiveProgramPoints;
   DenseMap<EdgeKey, EdgeCounts> ChildEdgeCounts;
   DenseMap<EdgeKey, EdgeCounts> ParentEdgeCounts;
-  std::optional<DominatorTree> GuardDominance;
+  std::optional<DominatorTree> LocalDominance;
   SmallPtrSet<const void *, 16> VisitedScalarExprs;
 
 public:
@@ -128,6 +128,7 @@ public:
   bool verify(const MAIRGraph &G);
 
 private:
+  const DominatorTree &getDominance();
   void verifyProgramPoint(const ProgramPoint &PP);
   void verifyLoopHierarchy();
   void verifyLoopProgramPoint(const LoopProgramPoint &PP);
@@ -316,6 +317,7 @@ void MAIRVerifier::verifyBoundaryRepresentative(
 }
 
 void MAIRVerifier::verifyProgramPoint(const ProgramPoint &PP) {
+  VisitedScalarExprs.clear();
   if (!CheckRequired(PP.getParent() == Graph,
                      "program point parent does not match graph", PP))
     return;
@@ -379,6 +381,14 @@ void MAIRVerifier::verifyProgramPoint(const ProgramPoint &PP) {
     verifyParentEdge(PP, Edge);
 }
 
+const DominatorTree &MAIRVerifier::getDominance() {
+  if (const DominatorTree *DT = Graph->getRoot().Analyses.DT)
+    return *DT;
+  if (!LocalDominance)
+    LocalDominance.emplace(*const_cast<Function *>(Graph->getFunction()));
+  return *LocalDominance;
+}
+
 void MAIRVerifier::verifyGuard(const ProgramPoint &PP) {
   const auto *Guard = std::get_if<AnyProvenanceExecutedGuard>(&PP.getGuard());
   if (!Guard)
@@ -388,17 +398,13 @@ void MAIRVerifier::verifyGuard(const ProgramPoint &PP) {
   Check(!Provenance.empty(), "execution guard has empty provenance", PP);
   SmallPtrSet<const Instruction *, 8> Seen;
   const BasicBlock *Reset = Guard->getResetBlock();
-  const DominatorTree *DT = Graph->getRoot().Analyses.DT;
+  const DominatorTree *DT = nullptr;
   if (Reset) {
     if (!CheckRequired(Reset->getParent() == Graph->getFunction(),
                        "execution guard reset block is outside graph function",
                        PP, Reset))
       return;
-    if (!DT) {
-      if (!GuardDominance)
-        GuardDominance.emplace(*const_cast<Function *>(Graph->getFunction()));
-      DT = &*GuardDominance;
-    }
+    DT = &getDominance();
     Check(DT->dominates(Reset, PP.getBasicBlock()),
           "execution guard reset block does not dominate its site", PP, Reset);
   }
@@ -545,6 +551,11 @@ void MAIRVerifier::verifyScalarExpr(const MAIRScalarExpr &Expr,
     if (Graph->hasLoopInfo())
       Check(Graph->getLoopInfo().isLoopHeader(Header),
             "scalar backedge count does not name a loop header", Obs, PP);
+    Check(Header->getFirstInsertionPt() != Header->end(),
+          "scalar backedge count has no insertion point in its header", Obs,
+          PP);
+    Check(getDominance().dominates(Header, PP.getBasicBlock()),
+          "scalar backedge count header does not dominate its site", Obs, PP);
     break;
   }
   case Kind::Truncate:

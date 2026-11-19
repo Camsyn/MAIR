@@ -37,6 +37,19 @@ bool MAIRLoopInfo::isValueAvailableAt(const AbstractValue &V,
   return isAvailable() && mair::isValueAvailableAt(V, Site.getAnchor(), *DT);
 }
 
+bool MAIRLoopInfo::isValueAvailableAt(const MAIRScalarExpr &Expr,
+                                      const ProgramPointSite &Site) const {
+  if (!isAvailable())
+    return false;
+  if (Expr.getKind() == MAIRScalarExpr::Kind::LLVMValue)
+    return isValueAvailableAt(*Expr.getLLVMValue(), Site);
+  if (Expr.getKind() == MAIRScalarExpr::Kind::BackedgeCount)
+    return DT->dominates(Expr.getLoopHeader(), Site.getBasicBlock());
+  return llvm::all_of(Expr.operands(), [&](const MAIRScalarExpr &Operand) {
+    return isValueAvailableAt(Operand, Site);
+  });
+}
+
 bool MAIRLoopInfo::executesOncePerRelevantIteration(const ProgramPoint &PP,
                                                     const Loop &L) const {
   if (!isAvailable() || !PP.hasAlwaysGuard() || !PP.getSite().isAnchored())
@@ -228,10 +241,12 @@ bool MAIRLoopInfo::isLoopInvariant(const AbstractValue &Value,
          (Value.isSymbol() && isLoopInvariant(Value.getSymbol(), L));
 }
 
-/// Whether every LLVM value \p Expr reads is invariant in \p L.
+/// Whether every value read by \p Expr is defined outside \p L.
 static bool isExprLoopInvariant(const MAIRScalarExpr &Expr, const Loop &L) {
   if (Expr.getKind() == MAIRScalarExpr::Kind::LLVMValue)
     return L.isLoopInvariant(Expr.getLLVMValue());
+  if (Expr.getKind() == MAIRScalarExpr::Kind::BackedgeCount)
+    return !L.contains(Expr.getLoopHeader());
   return llvm::all_of(Expr.operands(), [&](const MAIRScalarExpr &Operand) {
     return isExprLoopInvariant(Operand, L);
   });

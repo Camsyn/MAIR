@@ -24,15 +24,6 @@ namespace mair {
 
 namespace {
 
-bool isExprAvailableAt(const MAIRScalarExpr &Expr, const ProgramPointSite &Site,
-                       const MAIRLoopInfo &Loops) {
-  if (Expr.getKind() == MAIRScalarExpr::Kind::LLVMValue)
-    return Loops.isValueAvailableAt(*Expr.getLLVMValue(), Site);
-  return llvm::all_of(Expr.operands(), [&](const MAIRScalarExpr &Operand) {
-    return isExprAvailableAt(Operand, Site, Loops);
-  });
-}
-
 bool isRegionAvailableAt(const AbstractAccess &Region,
                          const ProgramPointSite &Site,
                          const MAIRLoopInfo &Loops) {
@@ -40,7 +31,7 @@ bool isRegionAvailableAt(const AbstractAccess &Region,
          Loops.isValueAvailableAt(*Region.getBase(), Site) &&
          Loops.isValueAvailableAt(Region.getOffset(), Site) &&
          (Region.hasSizeExpr()
-              ? isExprAvailableAt(Region.getSizeExpr(), Site, Loops)
+              ? Loops.isValueAvailableAt(Region.getSizeExpr(), Site)
               : Loops.isValueAvailableAt(Region.getSize(), Site));
 }
 

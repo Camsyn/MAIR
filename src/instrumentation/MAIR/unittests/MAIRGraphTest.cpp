@@ -2946,6 +2946,112 @@ entry:
       << Foreign;
 }
 
+TEST(MAIRSchema, ChecksSharedBackedgeCountAtEachSite) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p, i1 %again) {
+entry:
+  br label %scan
+scan:
+  %value = load i8, ptr %p
+  br i1 %again, label %scan, label %exit
+exit:
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("f");
+  llvm::BasicBlock &Header = *std::next(F.begin());
+  llvm::IntegerType &I64 = *llvm::Type::getInt64Ty(Ctx);
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+
+  for (bool WithAnalyses : {true, false}) {
+    SCOPED_TRACE(WithAnalyses);
+    MAIRGraph Graph =
+        WithAnalyses ? createGraphWithFunctionAnalyses(F, FAM) : MAIRGraph(F);
+    MAIRScalarExpr Count = Graph.createBackedgeCountExpr(Header, I64);
+    MAIRScalarExpr One = Graph.createConstantExpr(I64, llvm::APInt(64, 1));
+    AbstractAccess Access(F.getArg(0), AbstractValue::constant(0),
+                          AbstractValue::unknown());
+    Access.setSizeExpr(
+        Graph.createBinaryExpr(MAIRScalarExpr::Kind::Add, I64, Count, One));
+    Observation Obs({&Header.front()}, Access, AccessKind::Read);
+    Graph.createBBProgramPoint(F.back(), true).addObservation(Obs);
+    ASSERT_TRUE(Graph.verify());
+    Graph.createBBProgramPoint(F.getEntryBlock(), false).addObservation(Obs);
+    EXPECT_FALSE(Graph.verify());
+    std::string Error;
+    llvm::raw_string_ostream OS(Error);
+    EXPECT_FALSE(Graph.verify(&OS));
+    EXPECT_NE(Error.find("backedge count header does not dominate its site"),
+              std::string::npos);
+  }
+}
+
+TEST(MAIRLoopAnalysis, BackedgeCountReadsItsHeader) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p, i1 %scan, i1 %repeat) {
+entry:
+  br label %outer
+outer:
+  br label %inner
+inner:
+  %value = load i8, ptr %p
+  br i1 %scan, label %inner, label %latch
+latch:
+  br i1 %repeat, label %outer, label %exit
+exit:
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("f");
+  llvm::BasicBlock &Outer = *std::next(F.begin());
+  llvm::BasicBlock &Inner = *std::next(F.begin(), 2);
+  llvm::BasicBlock &Latch = *std::next(F.begin(), 3);
+  llvm::IntegerType &I64 = *llvm::Type::getInt64Ty(Ctx);
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
+  MAIRLoopInfo Loops(Graph, FAM);
+  llvm::CycleInfo Cycles;
+  Cycles.compute(F);
+  const llvm::Loop &InnerLoop = *Graph.getLoopInfo().getLoopFor(&Inner);
+  const llvm::Loop &OuterLoop = *InnerLoop.getParentLoop();
+  ProgramPoint &InnerExit =
+      Graph.getLoopGraph(InnerLoop)->getBBExitRepresentative(Inner);
+  ProgramPoint &Site = Graph.getBBExitRepresentative(F.getEntryBlock());
+  ProgramPointEdge InnerBackedge(Site, PPEdgeKind::PostDom,
+                                 Cycles.getCycle(&Inner));
+  ProgramPointEdge OuterBackedge(Site, PPEdgeKind::PostDom,
+                                 Cycles.getCycle(&Outer));
+  for (llvm::BasicBlock *Header : {&Outer, &Inner}) {
+    SCOPED_TRACE(Header->getName().str());
+    MAIRScalarExpr Count = Graph.createBackedgeCountExpr(*Header, I64);
+    AbstractAccess Access(F.getArg(0), AbstractValue::constant(0),
+                          AbstractValue::unknown());
+    Access.setSizeExpr(Count);
+    const Observation &Obs = InnerExit.addObservation(
+        Observation({&Inner.front()}, Access, AccessKind::Read));
+    EXPECT_EQ(Loops.isLoopInvariant(Obs, InnerLoop), Header == &Outer);
+    EXPECT_FALSE(Loops.isLoopInvariant(Obs, OuterLoop));
+    EXPECT_EQ(InnerBackedge.isOpenTo(Obs), Header == &Outer);
+    EXPECT_FALSE(OuterBackedge.isOpenTo(Obs));
+    EXPECT_FALSE(Loops.isValueAvailableAt(Count, Site.getSite()));
+    EXPECT_EQ(
+        Loops.isValueAvailableAt(Count, ProgramPointSite::edge(Outer, Inner)),
+        Header == &Outer);
+    EXPECT_TRUE(
+        Loops.isValueAvailableAt(Count, ProgramPointSite::edge(Inner, Latch)));
+  }
+}
+
 TEST(MAIRSchema, VerifierRejectsForeignExpressionAndZeroStride) {
   llvm::LLVMContext Ctx;
   auto M = parseModule(R"IR(

@@ -111,7 +111,7 @@ sanitizer 编译还会多一行 `select`，在优化之后统计 lowering 去向
 
 MAOpt 的调用者通过 `allProgramPoints()` 读取当前图，不维护额外的 Observation 快照。sanitizer 在优化前记录来源集合；ASan 先按读写开关过滤，再记录来源。优化后先收齐不能由 MAIR 物化的来源，再排除存在同源冲突的候选。已处理来源是优化前集合减去原生路径来源，不能只取最终候选的来源，否则被冗余删除的检查会重新插入。call-like Observation 保持原生 lowering。
 
-内层范围起点复用已有 LLVM Value 时，要求 SCEV 相等、目标位置可用、类型匹配。**obs 的优化不受 poison 与否影响**（老板决定，2026-11-17）：即使候选指针值是 poison，native ASan 也照样检查这个指针，所以 MAIR 可以拿它表示被合并的区间。因此候选指令带 poison flag（`nsw`/`nuw`/`inbounds` 等）、需要丢弃这些 flag 才能等于起点 SCEV 时照样接受；优化阶段不修改原 LLVM IR，flag 原样保留。`ScalarEvolution::canReuseInstruction` 仍然调用，但只用来拒绝算出的值可能与 SCEV 不同的候选，例如 `or disjoint`（操作数有公共位时它不是加法，丢掉 flag 也不等于 SCEV 的加法），丢弃列表不再检查（`canReuseValue`，`src/instrumentation/MAIR/Transforms/LoopPeriodicObservationCombinePass.cpp`）。这取代了 `.archive/review_loop_ranges_20261110_1447/review.md` 中 F3 的保守结论（"需要丢 flag 则拒绝候选"）；F4 要求的 `isSCEVable` 与类型过滤保留。`loop-start-reuse.ll` 覆盖带 poison flag 的候选被复用、`or disjoint` 候选被拒绝、非 SCEV 类型。
+内层范围复用现有地址或字节偏移时，候选应在目标点可用、类型匹配、SCEV 相等，且指令候选必须通过 `canReuseInstruction`。一般候选还要求待清除标志列表为空，否则继续搜索。对于原 load/store 地址 GEP 的直接基址，若该内存访问支配目标，有定义的执行到达目标时，该基址一定不是 poison。矩阵的行指针满足这个条件。`loop-start-reuse.ll` 覆盖安全候选、独立的 poison 候选及 `or disjoint`。`loop-start-dereference.ll` 覆盖零次迭代时可绕过访问的出口，此时从原参数重建起点。
 
 内层扫描汇总的 `backedges(%inner)` 读取内层表头的计数器。使用点须受表头支配，包含该表头的循环不能把含此计数的长度视作不变量。地址分解遇到 `addrspacecast` 时以转换结果为基址，后续 GEP 的偏移按目标地址空间的索引宽度计算。
 

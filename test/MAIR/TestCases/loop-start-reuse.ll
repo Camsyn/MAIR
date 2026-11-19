@@ -2,18 +2,15 @@
 ; RUN: mair-opt -passes=lpoc -emit-llvm %s | FileCheck %s --check-prefix=FLAGS
 ; RUN: mair-opt -passes=lpoc --disable-output %s
 
-; %candidate has the SCEV of the loop start, but the nsw on %poison.sum makes
-; it poison for most %offset where the start is not. The observation checks
-; the address the program computes either way, so it reuses %candidate (as
-; native ASan would check a poison pointer). The IR keeps the flag: the
-; optimization does not change the IR.
-define void @reuse_candidate_with_poison_flag(ptr %base, i64 %offset) {
-; CHECK-LABEL: mair graph of fn @reuse_candidate_with_poison_flag {
-; CHECK:       o: read ptr %base + %candidate, 8
-; CHECK-LABEL: mair graph of fn @reuse_candidate_with_poison_flag of loop %loop {
+; At %offset = 1 the nsw add overflows, while the loop reads elements 1..4.
+; Build the periodic start from %base and %offset and preserve the original nsw.
+define void @reject_poison_candidate(ptr %base, i64 %offset) {
+; CHECK-LABEL: mair graph of fn @reject_poison_candidate {
+; CHECK:       o: read period start=(%base + (2 * %offset)), stride=2, access-size=2, trips=4
+; CHECK-LABEL: mair graph of fn @reject_poison_candidate of loop %loop {
 ; CHECK-NOT:   o:
 ; CHECK:       }
-; FLAGS-LABEL: define void @reuse_candidate_with_poison_flag(
+; FLAGS-LABEL: define void @reject_poison_candidate(
 ; FLAGS:       %poison.sum = add nsw i64 %offset, 9223372036854775807
 entry:
   %poison.sum = add nsw i64 %offset, 9223372036854775807
@@ -61,14 +58,14 @@ exit:
   ret void
 }
 
-; Poison flags do not rank candidates: the first one in the function wins.
-define void @first_candidate_despite_poison_flag(ptr %base, i64 %offset) {
-; CHECK-LABEL: mair graph of fn @first_candidate_despite_poison_flag {
-; CHECK:       o: read ptr %base + %poison.candidate, 8
-; CHECK-LABEL: mair graph of fn @first_candidate_despite_poison_flag of loop %loop {
+; Both candidates have the start SCEV. Only the second can be reused as-is.
+define void @skip_poison_for_safe_candidate(ptr %base, i64 %offset) {
+; CHECK-LABEL: mair graph of fn @skip_poison_for_safe_candidate {
+; CHECK:       o: read ptr %base + %safe.candidate, 8
+; CHECK-LABEL: mair graph of fn @skip_poison_for_safe_candidate of loop %loop {
 ; CHECK-NOT:   o:
 ; CHECK:       }
-; FLAGS-LABEL: define void @first_candidate_despite_poison_flag(
+; FLAGS-LABEL: define void @skip_poison_for_safe_candidate(
 ; FLAGS:       %poison.sum = add nsw i64 %offset, 9223372036854775807
 entry:
   %poison.sum = add nsw i64 %offset, 9223372036854775807
@@ -88,13 +85,13 @@ exit:
   ret void
 }
 
-define void @reuse_byte_offset_with_poison_flag(ptr %base, i64 %offset) {
-; CHECK-LABEL: mair graph of fn @reuse_byte_offset_with_poison_flag {
-; CHECK:       o: read ptr %base + %recovered, 4
-; CHECK-LABEL: mair graph of fn @reuse_byte_offset_with_poison_flag of loop %loop {
+define void @reject_poison_byte_offset(ptr %base, i64 %offset) {
+; CHECK-LABEL: mair graph of fn @reject_poison_byte_offset {
+; CHECK:       o: read period start=(%base + %offset), stride=1, access-size=1, trips=4
+; CHECK-LABEL: mair graph of fn @reject_poison_byte_offset of loop %loop {
 ; CHECK-NOT:   o:
 ; CHECK:       }
-; FLAGS-LABEL: define void @reuse_byte_offset_with_poison_flag(
+; FLAGS-LABEL: define void @reject_poison_byte_offset(
 ; FLAGS:       %poison.sum = add nsw i64 %offset, 9223372036854775807
 entry:
   %poison.sum = add nsw i64 %offset, 9223372036854775807

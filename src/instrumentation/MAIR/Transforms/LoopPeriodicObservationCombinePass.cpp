@@ -63,19 +63,18 @@ std::optional<uint64_t> matchStartOffset(const SCEV *Start,
 
 /// Whether \p V computes \p Expr and an observation at \p Site may use it.
 bool canReuseValue(const SCEV *Expr, const Value *V, ScalarEvolution &SE,
-                   const MAIRLoopInfo &Loops, const ProgramPointSite &Site) {
+                   const MAIRLoopInfo &Loops, const ProgramPointSite &Site,
+                   const Instruction *Dereference = nullptr) {
   if (!V || !SE.isSCEVable(V->getType()) || V->getType() != Expr->getType() ||
       !Loops.isValueAvailableAt(*V, Site) ||
       SE.getSCEV(const_cast<Value *>(V)) != Expr)
     return false;
   if (const auto *Insn = dyn_cast<Instruction>(V)) {
-    // Poison-generating flags on the candidate do not matter: the
-    // observation checks the address the program computes, poison or not
-    // (docs/mair-loops.md). canReuseInstruction still rejects candidates
-    // whose computed value may differ from Expr, such as a disjoint or.
     SmallVector<Instruction *, 4> DropPoisonGeneratingInsts;
     return SE.canReuseInstruction(Expr, const_cast<Instruction *>(Insn),
-                                  DropPoisonGeneratingInsts);
+                                  DropPoisonGeneratingInsts) &&
+           (DropPoisonGeneratingInsts.empty() ||
+            (Dereference && Loops.isValueAvailableAt(*Dereference, Site)));
   }
   return true;
 }
@@ -91,7 +90,7 @@ const Value *findValueForSCEV(const SCEV *Expr, const Observation &Obs,
   for (Instruction *I : Obs.getInstructions()) {
     const Value *Pointer = I ? llvm::getLoadStorePointerOperand(I) : nullptr;
     if (const auto *GEP = dyn_cast_or_null<GEPOperator>(Pointer))
-      if (Matches(GEP->getPointerOperand()))
+      if (canReuseValue(Expr, GEP->getPointerOperand(), SE, Loops, Site, I))
         return GEP->getPointerOperand();
     if (Matches(Pointer))
       return Pointer;

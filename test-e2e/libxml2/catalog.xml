@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog edition="spring">
+  <book id="a" pages="96"><title>Salt &amp; Pepper</title></book>
+  <book id="b" pages="144"><title>Kitchen Notes</title></book>
+</catalog>

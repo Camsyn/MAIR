@@ -4,17 +4,120 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Instruction.h"
+#include "llvm/Support/ErrorHandling.h"
 
 namespace llvm {
 class CallBase;
+class TargetLibraryInfo;
 } // namespace llvm
 
 #include <cassert>
+#include <cstdint>
+#include <initializer_list>
 #include <iterator>
+#include <variant>
 
 namespace mair {
+
+class MemoryObject;
+class AbstractAccess;
+class MaskedRegion;
+struct PeriodicRegion;
+/// A contiguous, masked, or explicitly periodic memory-access region.
+using MemoryRegion = std::variant<AbstractAccess, MaskedRegion, PeriodicRegion>;
+
+enum class BarrierKind : uint8_t { None = 0, Profile0 = 1, Always = UINT8_MAX };
+
+struct BarrierSummary {
+  BarrierKind Profiles;
+  llvm::TinyPtrVector<const llvm::Value *> LifetimeSlots;
+
+  BarrierSummary(BarrierKind Profiles = BarrierKind::None)
+      : Profiles(Profiles) {}
+  friend bool operator==(const BarrierSummary &Left,
+                         const BarrierSummary &Right) {
+    return Left.Profiles == Right.Profiles &&
+           llvm::equal(Left.LifetimeSlots, Right.LifetimeSlots);
+  }
+  friend bool operator!=(const BarrierSummary &Left,
+                         const BarrierSummary &Right) {
+    return !(Left == Right);
+  }
+  void addSlot(const llvm::Value *Slot) {
+    if (Profiles != BarrierKind::Always &&
+        !llvm::is_contained(LifetimeSlots, Slot))
+      LifetimeSlots.push_back(Slot);
+  }
+  bool blocksLifetime(const llvm::Value *Root) const {
+    return !LifetimeSlots.empty() &&
+           (!Root || llvm::is_contained(LifetimeSlots, Root));
+  }
+};
+
+inline bool barrierBlocksProfile(BarrierKind Barrier, unsigned Profile) {
+  return (static_cast<uint8_t>(Barrier) & (1u << Profile)) != 0;
+}
+
+struct BarrierProfile {
+  using Predicate = bool (*)(const llvm::Instruction &);
+  Predicate isForwardBarrier;
+  Predicate isBackwardBarrier;
+};
+
+class MAIRBarrierPolicy {
+  using Selector = unsigned (*)(const MemoryObject &, const MemoryRegion &);
+  llvm::SmallVector<BarrierProfile, 3> Profiles;
+  Selector Select = nullptr;
+  bool AssumeCaptured = false;
+  bool TrackStackLifetimes = false;
+
+public:
+  MAIRBarrierPolicy() = default;
+  MAIRBarrierPolicy(std::initializer_list<BarrierProfile> Rules,
+                    Selector Select, bool AssumeCaptured,
+                    bool TrackStackLifetimes = false)
+      : Profiles(Rules), Select(Select), AssumeCaptured(AssumeCaptured),
+        TrackStackLifetimes(TrackStackLifetimes) {
+    if (Profiles.size() > 8 || (Profiles.size() > 1 && !Select))
+      llvm::report_fatal_error("invalid MAIR barrier profile registration");
+    for (auto Profile : Profiles)
+      if (!Profile.isForwardBarrier || !Profile.isBackwardBarrier)
+        llvm::report_fatal_error("missing MAIR barrier predicate");
+  }
+  llvm::ArrayRef<BarrierProfile> profiles() const { return Profiles; }
+  bool assumesObjectsMayBeCaptured() const { return AssumeCaptured; }
+  bool tracksStackLifetimes() const { return TrackStackLifetimes; }
+  void setObjectsMayBeCaptured(bool Assume) { AssumeCaptured = Assume; }
+  unsigned select(const MemoryObject &Object,
+                  const MemoryRegion &Region) const {
+    if (Profiles.size() <= 1)
+      return 0;
+    unsigned Profile = Select(Object, Region);
+    if (Profile >= Profiles.size())
+      llvm::report_fatal_error("unregistered MAIR barrier profile");
+    return Profile;
+  }
+  BarrierKind summarize(uint8_t Mask) const {
+    return Mask && Mask == (1u << Profiles.size()) - 1
+               ? BarrierKind::Always
+               : static_cast<BarrierKind>(Mask);
+  }
+  BarrierSummary combine(const BarrierSummary &Left,
+                         const BarrierSummary &Right) const {
+    BarrierSummary Result = summarize(static_cast<uint8_t>(Left.Profiles) |
+                                      static_cast<uint8_t>(Right.Profiles));
+    if (Result.Profiles != BarrierKind::Always) {
+      Result.LifetimeSlots = Left.LifetimeSlots;
+      for (const auto *Slot : Right.LifetimeSlots)
+        Result.addSlot(Slot);
+    }
+    return Result;
+  }
+};
 
 using llvm::any_of;
 using llvm::ArrayRef;
@@ -41,6 +144,14 @@ bool isSanitizerCoverageCallback(const llvm::CallBase &CB);
 
 bool isAcquireSync(const Instruction &I);
 bool isReleaseSync(const Instruction &I);
+enum class SyncDirection { Acquire, Release, Both };
+bool maySynchronize(const Instruction &I, SyncDirection Direction);
+bool mayFreeHeap(const llvm::CallBase &Call);
+
+llvm::SmallVector<BarrierSummary> summarizeBarrierPaths(
+    const BasicBlock &Witness, ArrayRef<const BasicBlock *> Covered,
+    bool Forward, const MAIRBarrierPolicy &Policy,
+    const DenseMap<const BasicBlock *, BarrierSummary> &BlockBarriers);
 
 class MAIRBarrierAnalysisCore {
 public:
@@ -106,10 +217,14 @@ private:
 
 template <class BarrierTrait = DefaultBarrierTrait>
 class MAIRBarrierAnalysis final : public MAIRBarrierAnalysisCore {
+  BarrierTrait Trait;
+
+public:
+  explicit MAIRBarrierAnalysis(BarrierTrait Trait = {}) : Trait(Trait) {}
+
 protected:
   bool isBarrier(const Instruction &I, bool Forward) const override {
-    return Forward ? BarrierTrait::isForwardBarrier(I)
-                   : BarrierTrait::isBackwardBarrier(I);
+    return Forward ? Trait.isForwardBarrier(I) : Trait.isBackwardBarrier(I);
   }
 
   bool hasAnyBarrier(const BasicBlock &BB, bool Forward) const override {

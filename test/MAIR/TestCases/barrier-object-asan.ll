@@ -27,16 +27,15 @@ entry:
   ret i32 %sum
 }
 
-; The dynamic offset keeps the two stack accesses eligible for ASan checks.
-; The writes in fill prevent LLVM from replacing the second load by the first.
+; The offset can put the access outside the private slot. Keep both checks.
 define i32 @private_across_sync(i64 %offset) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @private_across_sync(
 ; CHECK: call void @__asan_load4(
 ; CHECK-NEXT: {{.*}}load i32,
 ; CHECK-NOT: call void @__asan_load4(
 ; CHECK: fence acquire
-; CHECK-NOT: call void @__asan_load4(
-; CHECK: {{.*}}load i32,
+; CHECK: call void @__asan_load4(
+; CHECK-NEXT: {{.*}}load i32,
 ; CHECK-NOT: call void @__asan_load4(
 ; CHECK: ret i32
 entry:

@@ -6,6 +6,7 @@
 
 #include "MAIR/MAIR.h"
 
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/ModuleSlotTracker.h"
 
@@ -35,6 +36,8 @@ struct MAIRScalarExprNode {
 };
 
 struct MAIRGraphResources {
+  std::optional<llvm::TargetLibraryInfoImpl> LibraryImpl;
+  std::optional<llvm::TargetLibraryInfo> Library;
   SpecificBumpPtrAllocator<MemoryObject> MemoryObjectAllocator;
   MAIRScalarExprOwner ScalarExprOwner;
   SpecificBumpPtrAllocator<MAIRScalarExprNode> ScalarExprAllocator;

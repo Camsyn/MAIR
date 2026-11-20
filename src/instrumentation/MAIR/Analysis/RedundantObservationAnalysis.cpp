@@ -1,6 +1,5 @@
 #include "MAIR/Analysis/RedundantObservationAnalysis.h"
 
-#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -11,12 +10,7 @@ namespace mair {
 AnalysisKey RedundantObservationAnalysis::Key;
 
 // Edges that iterate a cycle beyond this many distinct ones stay closed.
-// Masks then stay below 2^63, clear of the two largest uint64_t values, which
-// DenseMap reserves as its empty and tombstone keys.
 static constexpr unsigned MaxTrackedCycles = 63;
-static_assert((uint64_t(1) << MaxTrackedCycles) - 1 <
-                  DenseMapInfo<uint64_t>::getTombstoneKey(),
-              "every mask must be usable as a DenseMap key");
 
 uint64_t RedundantObservationInfo::closedCycles(const Observation &Obs) const {
   uint64_t Closed = 0;
@@ -26,27 +20,69 @@ uint64_t RedundantObservationInfo::closedCycles(const Observation &Obs) const {
   return Closed;
 }
 
-bool RedundantObservationInfo::isCovered(
+RedundantObservationInfo::Restrictions
+RedundantObservationInfo::restrictions(const Observation &Obs) const {
+  unsigned Profiles = RestrictedProfiles
+                          ? (1u << Obs.getBarrierProfile()) & RestrictedProfiles
+                          : 0;
+  if (MarkedSlots.empty())
+    return {Profiles, nullptr};
+  const Value *Root = Obs.getBoundedAllocationRoot();
+  if (!Root)
+    return {Profiles | LifetimeRestriction, nullptr};
+  return {Profiles, MarkedSlots.contains(Root) ? Root : nullptr};
+}
+
+bool RedundantObservationInfo::hasSlotPath(unsigned Source, unsigned Target,
+                                           uint64_t Closed, unsigned Profiles,
+                                           const Value *Slot,
+                                           const Reachability &Reach) const {
+  SmallVector<unsigned, 16> Queue{Target};
+  SmallDenseSet<unsigned, 16> Seen;
+  Seen.insert(Target);
+  for (size_t Next = 0; Next < Queue.size(); ++Next) {
+    for (const EnabledEdge &Edge : Predecessors[Queue[Next]]) {
+      if (!Edge.isOpen(Closed, Profiles) ||
+          llvm::is_contained(Edge.LifetimeSlots, Slot))
+        continue;
+      if (Edge.From == Source)
+        return true;
+      if (Seen.insert(Edge.From).second &&
+          Reach.sourcesFor(Edge.From).test(Source))
+        Queue.push_back(Edge.From);
+    }
+  }
+  return false;
+}
+
+const Observation *RedundantObservationInfo::findWitness(
     const Observation &Obs,
     const DenseSet<const Observation *> &ExcludedSources,
     ScalarEvolution *SE) const {
-  const ProgramPoint *Target = Obs.getParent();
-  // Obs is reached along the edges open to it. A witness that names the same
-  // bytes through the same values is invariant in the same cycles. A witness
-  // at a constant distance through other values (SE) may not be, so it must
-  // not be closed in a cycle that Obs is open in.
+  if (!Obs.isDeletable() || Obs.getMemoryObject().getNumUses() < 2)
+    return nullptr;
   const uint64_t Closed = closedCycles(Obs);
-  const bool Captured =
-      HasCaptureBarriers && Obs.getMemoryObject().mayBeCaptured();
-  const Reachability &Reach = ByClosedCycles[Captured].find(Closed)->second;
-  const unsigned Component = Reach.ComponentOf[PointIndex.find(Target)->second];
+  const unsigned TargetIndex = PointIndex.find(Obs.getParent())->second;
+  const Restrictions TargetRestrictions = restrictions(Obs);
+  const unsigned Profiles = TargetRestrictions.Profiles;
+  const ProgramPoint *Target = Obs.getParent();
+  const Reachability &Reach = getReachability(Closed, Profiles);
+  const unsigned Component = Reach.ComponentOf[TargetIndex];
   const SparseBitVector<> &Sources = Reach.ReachingSources[Component];
   if (Sources.empty())
-    return false;
-  auto Covers = [&](const Observation &Source) {
-    return !ExcludedSources.contains(&Source) &&
-           Source.covers(Obs, SE).isFull() &&
-           (closedCycles(Source) & ~Closed) == 0;
+    return nullptr;
+  auto Covers = [&](const Observation &Source, unsigned SourceIndex) {
+    if (ExcludedSources.contains(&Source) || !Source.covers(Obs, SE).isFull() ||
+        (closedCycles(Source) & ~Closed) != 0)
+      return false;
+    const unsigned Both = Profiles | restrictions(Source).Profiles;
+    const Reachability &Joint =
+        Both == Profiles ? Reach : getReachability(Closed, Both);
+    if (Both != Profiles && !Joint.sourcesFor(TargetIndex).test(SourceIndex))
+      return false;
+    return !TargetRestrictions.MarkedSlot || (Both & LifetimeRestriction) ||
+           hasSlotPath(SourceIndex, TargetIndex, Closed, Both,
+                       TargetRestrictions.MarkedSlot, Joint);
   };
 
   // A witness is an observation of the same memory object at a reaching
@@ -60,10 +96,10 @@ bool RedundantObservationInfo::isCovered(
       if (SourcePoint == Target)
         continue;
       for (const Observation &Source : *SourcePoint)
-        if (&Source.getMemoryObject() == &Object && Covers(Source))
-          return true;
+        if (&Source.getMemoryObject() == &Object && Covers(Source, SourceIndex))
+          return &Source;
     }
-    return false;
+    return nullptr;
   }
   // The use-list also holds observations of other scopes, which have no
   // index here.
@@ -72,10 +108,11 @@ bool RedundantObservationInfo::isCovered(
     if (SourcePoint == Target)
       continue;
     auto It = PointIndex.find(SourcePoint);
-    if (It != PointIndex.end() && Sources.test(It->second) && Covers(Source))
-      return true;
+    if (It != PointIndex.end() && Sources.test(It->second) &&
+        Covers(Source, It->second))
+      return &Source;
   }
-  return false;
+  return nullptr;
 }
 
 namespace {
@@ -151,23 +188,23 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
     Result.Points.push_back(&PP);
   }
 
-  // An edge is identified by its ends here. Closed is the bit of the cycle it
-  // iterates, if any.
-  struct EnabledEdge {
-    unsigned From, To;
-    uint64_t Closed;
-    bool CaptureBarrier;
-  };
-  SmallVector<EnabledEdge, 32> Edges;
-  BitVector IsSource(NumPoints);
+  Result.IsSource.resize(NumPoints);
+  Result.Predecessors.resize(NumPoints);
   Index = 0;
   for (const ProgramPoint &PP : G) {
     // A guarded program point may not execute, so it cannot be a witness.
     if (PP.hasAlwaysGuard() && !PP.empty())
-      IsSource.set(Index);
+      Result.IsSource.set(Index);
     for (const ProgramPointEdge &Edge : PP.children()) {
-      if (Edge.getBarrierKind() == BarrierKind::Always ||
-          !canPropagate(G, PP, Edge))
+      if (Edge.getBarrierKind() == BarrierKind::Always)
+        continue;
+      const BarrierSummary &Summary = Edge.getBarrierKind();
+      unsigned BlockedProfiles = static_cast<unsigned>(Summary.Profiles);
+      Result.MotionRestrictedProfiles |= BlockedProfiles;
+      if (!Summary.LifetimeSlots.empty())
+        Result.MotionRestrictedProfiles |=
+            RedundantObservationInfo::LifetimeRestriction;
+      if (!canPropagate(G, PP, Edge))
         continue;
       uint64_t Closed = 0;
       if (const Cycle *Iterated = Edge.getIteratedCycle()) {
@@ -180,73 +217,75 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
         }
         Closed = uint64_t(1) << CycleIndex;
       }
-      bool CaptureBarrier = Edge.getBarrierKind() == BarrierKind::MayBeCaptured;
-      Result.HasCaptureBarriers |= CaptureBarrier;
-      Edges.push_back({Index, Result.PointIndex.lookup(&Edge.getNode()), Closed,
-                       CaptureBarrier});
+      Result.RestrictedProfiles |= BlockedProfiles;
+      if (!Summary.LifetimeSlots.empty()) {
+        BlockedProfiles |= RedundantObservationInfo::LifetimeRestriction;
+        Result.MarkedSlots.insert(Summary.LifetimeSlots.begin(),
+                                  Summary.LifetimeSlots.end());
+      }
+      Result.Predecessors[Result.PointIndex.lookup(&Edge.getNode())].push_back(
+          {Index, BlockedProfiles, Closed, Summary.LifetimeSlots});
     }
     ++Index;
   }
 
-  auto Compute = [&](uint64_t Closed, bool Captured) {
-    RedundantObservationInfo::Reachability Reach;
-    // The extra node precedes every program point in the reversed graph, so
-    // one traversal from it visits all of them.
-    std::vector<ReachNode> Nodes(NumPoints + 1);
-    ReachNode &Root = Nodes[NumPoints];
-    for (const EnabledEdge &Edge : Edges)
-      if (!(Edge.Closed & Closed) && !(Edge.CaptureBarrier && Captured))
-        Nodes[Edge.To].Preds.push_back(&Nodes[Edge.From]);
-    for (unsigned Point = 0; Point < NumPoints; ++Point)
-      Root.Preds.push_back(&Nodes[Point]);
-
-    // Components of the reversed graph come out with predecessors first, so
-    // the set of every predecessor outside a component is final when read.
-    Reach.ComponentOf.assign(NumPoints, 0);
-    for (auto SCC = scc_begin(&Root); !SCC.isAtEnd(); ++SCC) {
-      if (SCC->front() == &Root)
-        continue;
-      const unsigned Component = Reach.ReachingSources.size();
-      for (const ReachNode *Node : *SCC)
-        Reach.ComponentOf[Node - Nodes.data()] = Component;
-
-      SparseBitVector<> Sources;
-      const bool HasCycle = SCC.hasCycle();
-      for (const ReachNode *Node : *SCC) {
-        const unsigned Point = Node - Nodes.data();
-        // A local observation becomes available only after its program
-        // point, so a program point reaches itself only around a cycle.
-        if (HasCycle && IsSource.test(Point))
-          Sources.set(Point);
-        for (const ReachNode *PredNode : Node->Preds) {
-          const unsigned Pred = PredNode - Nodes.data();
-          const unsigned PredComponent = Reach.ComponentOf[Pred];
-          if (PredComponent == Component)
-            continue;
-          Sources |= Reach.ReachingSources[PredComponent];
-          if (IsSource.test(Pred))
-            Sources.set(Pred);
-        }
-      }
-      unsigned NumObservations = 0;
-      for (unsigned Source : Sources)
-        NumObservations += Result.Points[Source]->size();
-      Reach.NumReachingObservations.push_back(NumObservations);
-      Reach.ReachingSources.push_back(std::move(Sources));
-    }
-    return Reach;
-  };
-
-  for (const ProgramPoint &PP : G)
-    for (const Observation &Obs : PP) {
-      const uint64_t Closed = Result.closedCycles(Obs);
-      const bool Captured =
-          Result.HasCaptureBarriers && Obs.getMemoryObject().mayBeCaptured();
-      auto &Cache = Result.ByClosedCycles[Captured];
-      if (!Cache.contains(Closed))
-        Cache.try_emplace(Closed, Compute(Closed, Captured));
-    }
   return Result;
+}
+
+const RedundantObservationInfo::Reachability &
+RedundantObservationInfo::getReachability(uint64_t Closed,
+                                          unsigned Profiles) const {
+  auto [It, Inserted] = Cache.try_emplace({Closed, Profiles});
+  Reachability &Reach = It->second;
+  if (!Inserted)
+    return Reach;
+  const unsigned NumPoints = Points.size();
+  // The extra node precedes every program point in the reversed graph, so
+  // one traversal from it visits all of them.
+  std::vector<ReachNode> Nodes(NumPoints + 1);
+  ReachNode &Root = Nodes[NumPoints];
+  for (unsigned Point = 0; Point < NumPoints; ++Point) {
+    for (const EnabledEdge &Edge : Predecessors[Point])
+      if (Edge.isOpen(Closed, Profiles))
+        Nodes[Point].Preds.push_back(&Nodes[Edge.From]);
+    Root.Preds.push_back(&Nodes[Point]);
+  }
+
+  // Components of the reversed graph come out with predecessors first, so
+  // the set of every predecessor outside a component is final when read.
+  Reach.ComponentOf.assign(NumPoints, 0);
+  for (auto SCC = scc_begin(&Root); !SCC.isAtEnd(); ++SCC) {
+    if (SCC->front() == &Root)
+      continue;
+    const unsigned Component = Reach.ReachingSources.size();
+    for (const ReachNode *Node : *SCC)
+      Reach.ComponentOf[Node - Nodes.data()] = Component;
+
+    SparseBitVector<> Sources;
+    const bool HasCycle = SCC.hasCycle();
+    for (const ReachNode *Node : *SCC) {
+      const unsigned Point = Node - Nodes.data();
+      // A local observation becomes available only after its program
+      // point, so a program point reaches itself only around a cycle.
+      if (HasCycle && IsSource.test(Point))
+        Sources.set(Point);
+      for (const ReachNode *PredNode : Node->Preds) {
+        const unsigned Pred = PredNode - Nodes.data();
+        const unsigned PredComponent = Reach.ComponentOf[Pred];
+        if (PredComponent == Component)
+          continue;
+        Sources |= Reach.ReachingSources[PredComponent];
+        if (IsSource.test(Pred))
+          Sources.set(Pred);
+      }
+    }
+    unsigned NumObservations = 0;
+    for (unsigned Source : Sources)
+      NumObservations += Points[Source]->size();
+    Reach.NumReachingObservations.push_back(NumObservations);
+    Reach.ReachingSources.push_back(std::move(Sources));
+  }
+  return Reach;
 }
 
 } // namespace mair

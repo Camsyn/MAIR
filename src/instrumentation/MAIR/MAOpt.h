@@ -15,7 +15,7 @@
 
 namespace mair {
 
-enum class ClangMAIRMode { Default, Disabled, ASanO3 };
+enum class ClangMAIRMode { Default, Disabled, O3 };
 inline thread_local ClangMAIRMode CurrentClangMAIRMode = ClangMAIRMode::Default;
 
 /// Whether sanitizer-side MAIR optimization was explicitly enabled, and is not

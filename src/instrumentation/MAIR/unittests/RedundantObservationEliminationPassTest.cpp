@@ -1,4 +1,5 @@
 #include "MAIR/Transforms/RedundantObservationEliminationPass.h"
+#include "MAIR/Analysis/RedundantObservationAnalysis.h"
 #include "MAIR/Transforms/SimplifyGraphPass.h"
 #include "MAIRPassTestUtil.h"
 
@@ -7,6 +8,207 @@
 using namespace mair;
 
 namespace {
+
+TEST(RedundantObservationAnalysis, SharesReachabilityAcrossMarkedSlots) {
+  llvm::LLVMContext Ctx;
+  std::string IR;
+  llvm::raw_string_ostream Out(IR);
+  Out << "define void @slots() {\n";
+  for (unsigned Index = 0; Index < 32; ++Index)
+    Out << "  %slot" << Index << " = alloca i32\n  load i32, ptr %slot" << Index
+        << "\n  load i32, ptr %slot" << Index << "\n";
+  Out << "  ret void\n}\n";
+  auto Module = parseModule(IR, Ctx);
+  ASSERT_TRUE(Module);
+  auto &Function = *Module->getFunction("slots");
+  auto &Block = Function.front();
+  MAIRGraph Graph(Function);
+  llvm::SmallVector<const Observation *> Targets;
+  for (auto Inst = Block.begin();
+       Inst != Block.getTerminator()->getIterator();) {
+    BarrierSummary Lifetime;
+    Lifetime.addSlot(&*Inst++);
+    auto &Source = Graph.createInstProgramPoint(Block, *Inst++);
+    auto &Target = Graph.createInstProgramPoint(Block, *Inst++);
+    Graph.addEdge(Source, Target, PPEdgeKind::Dom, nullptr, Lifetime);
+    Graph.addEdge(Target, Source, PPEdgeKind::PostDom);
+    Targets.push_back(&*Target.begin());
+  }
+  MAIRGraphAnalysisManager AM;
+  auto Info = RedundantObservationAnalysis().run(Graph, AM);
+  EXPECT_EQ(Info.getNumReachabilityTables(), 0u);
+  for (const Observation *Target : Targets)
+    EXPECT_FALSE(Info.isCovered(*Target, {}));
+  EXPECT_EQ(Info.getNumReachabilityTables(), 1u);
+}
+
+TEST(RedundantObservationAnalysis, ChecksProfileAndBothBoundsOnTheSamePath) {
+  llvm::LLVMContext Ctx;
+  auto Module = parseModule(R"IR(
+define void @routes() {
+  %slot = alloca i64
+  %other = alloca i8
+  %bounded = load i64, ptr %slot
+  %unbounded = load i128, ptr %slot
+  %target = load i32, ptr %slot
+  ret void
+}
+)IR",
+                            Ctx);
+  ASSERT_TRUE(Module);
+  auto &Function = *Module->getFunction("routes");
+  auto &Block = Function.front();
+  auto Inst = Block.begin();
+  const auto &Slot = *Inst++;
+  const auto &Other = *Inst++;
+  const auto &Bounded = *Inst++;
+  const auto &Unbounded = *Inst++;
+  const auto &Narrow = *Inst++;
+  auto Config = MAIROptimizationConfig::generic();
+  auto Never = DefaultBarrierTrait::isForwardBarrier;
+  Config.setBarrierPolicy(
+      {{{Never, Never}, {Never, Never}},
+       [](const MemoryObject &, const MemoryRegion &Region) {
+         return unsigned(
+             std::get<AbstractAccess>(Region).getSize().getConstant() == 4);
+       },
+       false});
+  for (bool Known : {true, false}) {
+    for (bool SameSlot : {true, false}) {
+      SCOPED_TRACE(::testing::Message() << Known << ", " << SameSlot);
+      MAIRGraph Graph(Function, Config);
+      auto &Source =
+          Graph.createInstProgramPoint(Block, Known ? Bounded : Unbounded);
+      auto &Target = Graph.createInstProgramPoint(Block, Narrow);
+      auto &Via = Graph.createProgramPoint(
+          ProgramPointSite::anchored(Narrow,
+                                     ProgramPoint::SiteKind::BasicBlockEntry),
+          AnyProvenanceExecutedGuard(Target.begin()->getInstructions()));
+      BarrierSummary OwnLifetime, Detour;
+      OwnLifetime.addSlot(&Slot);
+      Detour.addSlot(SameSlot ? &Slot : &Other);
+      Graph.addEdge(Via, Via, PPEdgeKind::Dom, nullptr, OwnLifetime);
+      Graph.addEdge(Source, Target, PPEdgeKind::Dom, nullptr,
+                    BarrierKind::Profile0);
+      Graph.addEdge(Source, Via, PPEdgeKind::Dom, nullptr, Detour);
+      Graph.addEdge(Via, Target, PPEdgeKind::Dom);
+      Graph.addEdge(Target, Via, PPEdgeKind::PostDom);
+      MAIRGraphAnalysisManager AM;
+      auto Info = RedundantObservationAnalysis().run(Graph, AM);
+      ASSERT_TRUE(Source.begin()->covers(*Target.begin()).isFull());
+      ASSERT_EQ(Source.begin()->getBoundedAllocationRoot(),
+                Known ? &Slot : nullptr);
+      ASSERT_EQ(Target.begin()->getBoundedAllocationRoot(), &Slot);
+      EXPECT_EQ(Info.findWitness(*Target.begin(), {}),
+                Known && !SameSlot ? &*Source.begin() : nullptr);
+      EXPECT_FALSE(Info.isCovered(*Target.begin(), {&*Source.begin()}));
+    }
+  }
+}
+
+TEST(RedundantObservationAnalysis, MarkedSlotDetourRespectsTheIteratedCycle) {
+  llvm::LLVMContext Ctx;
+  auto Module = parseModule(R"IR(
+define void @repeat(i1 %again) {
+entry:
+  br label %loop
+loop:
+  %slot = alloca i32
+  %first = load i32, ptr %slot
+  %second = load i32, ptr %slot
+  br i1 %again, label %loop, label %exit
+exit:
+  ret void
+}
+)IR",
+                            Ctx);
+  ASSERT_TRUE(Module);
+  auto &Function = *Module->getFunction("repeat");
+  auto &Loop = *std::next(Function.begin());
+  llvm::CycleInfo Cycles;
+  Cycles.compute(Function);
+  auto *Cycle = Cycles.getCycle(&Loop);
+  ASSERT_NE(Cycle, nullptr);
+  BarrierSummary Lifetime;
+  Lifetime.addSlot(&Loop.front());
+  for (bool Iterates : {false, true}) {
+    SCOPED_TRACE(Iterates);
+    MAIRGraph Graph(Function);
+    auto &Source = Graph.createInstProgramPoint(Loop, *std::next(Loop.begin()));
+    auto &Target =
+        Graph.createInstProgramPoint(Loop, *std::next(Loop.begin(), 2));
+    auto &Via = Graph.createBBProgramPoint(Loop, false);
+    Graph.addEdge(Source, Target, PPEdgeKind::Dom, nullptr, Lifetime);
+    Graph.addEdge(Source, Via, PPEdgeKind::PostDom, Iterates ? Cycle : nullptr);
+    Graph.addEdge(Via, Target, PPEdgeKind::Dom);
+    MAIRGraphAnalysisManager AM;
+    auto Info = RedundantObservationAnalysis().run(Graph, AM);
+    EXPECT_EQ(Info.findWitness(*Target.begin(), {}),
+              Iterates ? nullptr : &*Source.begin());
+  }
+}
+
+TEST(RedundantObservationEliminationPass,
+     PartialCoverageChecksBothProfilesAcrossEmptyPoints) {
+  llvm::LLVMContext Ctx;
+  auto Module = parseModule(R"IR(
+declare void @barrier()
+define void @partial(ptr %base, i1 %take) {
+entry:
+  %upper = getelementptr i8, ptr %base, i64 8
+  %witness = load i64, ptr %upper, align 8
+  br label %first
+first:
+  call void @barrier()
+  br label %second
+second:
+  fence acquire
+  br i1 %take, label %target, label %exit
+target:
+  %wide = load i128, ptr %base, align 8
+  br label %exit
+exit:
+  ret void
+}
+)IR",
+                            Ctx);
+  ASSERT_TRUE(Module);
+  const auto Never = DefaultBarrierTrait::isForwardBarrier;
+  const BarrierProfile Open{Never, Never};
+  const BarrierProfile Call{ForwardCallBarrierTrait::isForwardBarrier, Never};
+  const auto IsFence = [](const llvm::Instruction &Inst) {
+    return llvm::isa<llvm::FenceInst>(Inst);
+  };
+  const BarrierProfile Fence{IsFence, Never};
+  struct Case {
+    BarrierProfile Witness, Target;
+    bool Narrowed;
+  };
+  for (Case Trial : {Case{Open, Call, false}, Case{Open, Fence, false},
+                     Case{Call, Open, false}, Case{Open, Open, true}}) {
+    auto Config = MAIROptimizationConfig::forAddressSanitizer();
+    Config.setBarrierPolicy(
+        {{Trial.Witness, Trial.Target, Fence},
+         [](const MemoryObject &, const MemoryRegion &Region) -> unsigned {
+           const auto &Access = std::get<AbstractAccess>(Region);
+           return Access.getSize().getConstant() == 16;
+         },
+         false});
+    MAIRGraph Graph = buildGraph(*Module->getFunction("partial"), Config);
+    MAIRGraphAnalysisManager AM;
+    RedundantObservationEliminationPass(0, true).run(Graph, AM);
+    const ProgramPoint *Target = findMemoryProgramPoint(Graph, "target");
+    ASSERT_NE(Target, nullptr);
+    ASSERT_EQ(Target->size(), 1u);
+    const Observation &Obs = *Target->begin();
+    EXPECT_EQ(Obs.isPartiallyCovered(), Trial.Narrowed);
+    const AbstractAccess *Region = Obs.getContiguousRegion();
+    ASSERT_NE(Region, nullptr);
+    EXPECT_EQ(Region->getOffset().getConstant(), 0u);
+    EXPECT_EQ(Region->getSize().getConstant(), Trial.Narrowed ? 8u : 16u);
+    EXPECT_TRUE(Graph.verify());
+  }
+}
 
 TEST(RedundantObservationEliminationPass,
      RedundantEliminationKeepsNondominatingLoopExitRead) {

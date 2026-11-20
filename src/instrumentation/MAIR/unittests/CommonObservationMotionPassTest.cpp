@@ -49,6 +49,74 @@ exit:
   EXPECT_TRUE(Graph.verify());
 }
 
+unsigned AlignmentProfileQueries;
+
+MAIROptimizationConfig alignmentBarrierConfig() {
+  auto Config = MAIROptimizationConfig::generic();
+  auto Never = [](const llvm::Instruction &) { return false; };
+  Config.setBarrierPolicy(
+      {{{Never, Never}, {Never, Never}, {Never, Never}},
+       [](const MemoryObject &, const MemoryRegion &Region) {
+         ++AlignmentProfileQueries;
+         llvm::Align Alignment = std::get<AbstractAccess>(Region).getAlign();
+         return Alignment == 8 ? 0u : Alignment == 4 ? 1u : 2u;
+       },
+       /*AssumeCaptured=*/false});
+  return Config;
+}
+
+TEST(CommonObservationMotionPass, ChecksTheAlignmentOfTheRestrictedNeighbor) {
+  llvm::LLVMContext Ctx;
+  auto Module = parseModule(R"IR(
+define void @fork(ptr %base, i1 %choose) {
+entry:
+  br i1 %choose, label %left, label %right
+left:
+  %first = load i32, ptr %base, align 4
+  ret void
+right:
+  %second = load i32, ptr %base, align 8
+  ret void
+}
+)IR",
+                            Ctx);
+  ASSERT_TRUE(Module);
+  auto &Function = *Module->getFunction("fork");
+  auto Config = alignmentBarrierConfig();
+  for (BarrierKind RightBarrier :
+       {BarrierKind::None, BarrierKind::Profile0,
+        static_cast<BarrierKind>(1u << 1), static_cast<BarrierKind>(1u << 2)}) {
+    SCOPED_TRACE(static_cast<unsigned>(RightBarrier));
+    MAIRGraph Graph = buildGraph(Function, Config);
+    ASSERT_NO_FATAL_FAILURE(placeBranchReadsOnEntries(Graph, Function));
+    auto &Target = Graph.getBBExitRepresentative(Function.getEntryBlock());
+    auto &Right = Graph.getBBEntryRepresentative(Function.back());
+    Graph.addEdge(Target, Right, PPEdgeKind::Dom, nullptr, RightBarrier);
+
+    AlignmentProfileQueries = 0;
+    MAIRGraphAnalysisManager AM;
+    bool Blocked = RightBarrier == BarrierKind::Profile0 ||
+                   RightBarrier == static_cast<BarrierKind>(1u << 1);
+    EXPECT_EQ(CommonObservationMotionPass().run(Graph, AM).areAllPreserved(),
+              Blocked);
+    ASSERT_EQ(Target.size(), Blocked ? 0u : 1u);
+    EXPECT_EQ(observationCount(Graph, "left"), Blocked ? 1u : 0u);
+    EXPECT_EQ(observationCount(Graph, "right"), Blocked ? 1u : 0u);
+    if (RightBarrier == BarrierKind::None)
+      EXPECT_EQ(AlignmentProfileQueries, 0u);
+    if (!Blocked) {
+      EXPECT_EQ(Target.begin()->getContiguousRegion()->getAlign(), 4u);
+      auto &Entry = Graph.getBBEntryRepresentative(Function.getEntryBlock());
+      Graph.addEdge(Entry, Target, PPEdgeKind::Dom, nullptr,
+                    static_cast<BarrierKind>(1u << 1));
+      const auto *NextEdge = Target.findParent(Entry, PPEdgeKind::Dom);
+      ASSERT_NE(NextEdge, nullptr);
+      EXPECT_FALSE(NextEdge->isOpenTo(*Target.begin()));
+    }
+    EXPECT_TRUE(Graph.verify());
+  }
+}
+
 TEST(CommonObservationMotionPass, KeepsReadsWithUnknownWidthsOnTheirBranches) {
   llvm::LLVMContext Ctx;
   auto M = parseModule(R"IR(
@@ -167,6 +235,55 @@ void moveProgramPointObservationsTo(MAIRGraph &Graph, llvm::StringRef BlockName,
     Observation &Obs = *Source->begin();
     Target.addObservation(Obs);
     Source->erase(Obs);
+  }
+}
+
+TEST(CommonObservationMotionPass, UsesTheIndependentAlignmentAtTheSink) {
+  llvm::LLVMContext Ctx;
+  auto Module = parseModule(R"IR(
+define void @join(ptr %base, i1 %choose) {
+entry:
+  br i1 %choose, label %left, label %right
+left:
+  %first = load i32, ptr %base, align 4
+  br label %exit
+right:
+  %second = load i32, ptr %base, align 8
+  br label %exit
+exit:
+  %common = load i32, ptr %base, align 16
+  ret void
+}
+)IR",
+                            Ctx);
+  ASSERT_TRUE(Module);
+  auto &Function = *Module->getFunction("join");
+  auto &LeftBB = *std::next(Function.begin());
+  auto &RightBB = *std::next(Function.begin(), 2);
+  for (bool BlockOutput : {false, true}) {
+    SCOPED_TRACE(BlockOutput);
+    MAIRGraph Graph = buildGraph(Function, alignmentBarrierConfig());
+    auto &Left = Graph.getBBExitRepresentative(LeftBB);
+    auto &Right = Graph.getBBExitRepresentative(RightBB);
+    auto &Target = Graph.getBBEntryRepresentative(Function.back());
+    ASSERT_NO_FATAL_FAILURE(
+        moveProgramPointObservationsTo(Graph, "left", Left));
+    ASSERT_NO_FATAL_FAILURE(
+        moveProgramPointObservationsTo(Graph, "right", Right));
+    ASSERT_NO_FATAL_FAILURE(
+        moveProgramPointObservationsTo(Graph, "exit", Target));
+    Graph.addEdge(Target, Right, PPEdgeKind::PostDom, nullptr,
+                  static_cast<BarrierKind>(1u << (BlockOutput ? 2 : 1)));
+
+    MAIRGraphAnalysisManager AM;
+    EXPECT_EQ(CommonObservationMotionPass().run(Graph, AM).areAllPreserved(),
+              BlockOutput);
+    ASSERT_EQ(Target.size(), 1u);
+    EXPECT_EQ(Target.begin()->getContiguousRegion()->getAlign(), 16u);
+    EXPECT_EQ(Target.begin()->getInstructions().size(), BlockOutput ? 1u : 3u);
+    EXPECT_EQ(Left.size(), BlockOutput ? 1u : 0u);
+    EXPECT_EQ(Right.size(), BlockOutput ? 1u : 0u);
+    EXPECT_TRUE(Graph.verify());
   }
 }
 

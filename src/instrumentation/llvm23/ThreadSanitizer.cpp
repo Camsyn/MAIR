@@ -213,33 +213,43 @@ struct XsanThreadSanitizer : public ThreadSanitizer {
 };
 
 #ifndef XSAN_PASS
-struct TsanMAIRBarrierTrait {
-  // Whether a call leaves what TSan records for the accesses around it
-  // unchanged: it creates no happens-before edge (nosync) and frees no memory,
-  // which TSan would mark as freed (nofree). Allocation, which resets the
-  // shadow of the new block, is never nosync in LLVM. A later access stands in
-  // for an earlier one only if the call also returns. Fiber switches, ignores
-  // and annotations are TSan interface calls, which carry no such attributes.
+template <bool TrackFree> struct TsanMAIRBarrierTrait {
+  // Synchronization orders the surrounding accesses. Tracking free also
+  // preserves observations around a change to freed shadow. A later access
+  // stands in for an earlier one only if the call also returns. Fiber switches,
+  // ignores and annotations are TSan interface calls without such attributes.
   // Memory intrinsics are observations of their own. See "Barrier" in
   // docs/mair-loops.md.
-  static bool isTransparentCall(const CallBase &CB, bool Backward) {
-    if (isa<AnyMemIntrinsic>(CB) || mair::isSanitizerCoverageCallback(CB))
-      return true;
-    return CB.hasFnAttr(Attribute::NoSync) && CB.hasFnAttr(Attribute::NoFree) &&
-           (!Backward || isGuaranteedToTransferExecutionToSuccessor(&CB));
+  static bool isBarrier(const Instruction &I, bool Backward) {
+    if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (isa<AnyMemIntrinsic>(CB) || mair::isSanitizerCoverageCallback(*CB))
+        return false;
+      if ((TrackFree && mair::mayFreeHeap(*CB)) ||
+          (Backward && !isGuaranteedToTransferExecutionToSuccessor(CB)))
+        return true;
+    }
+    return mair::maySynchronize(I, Backward ? mair::SyncDirection::Acquire
+                                            : mair::SyncDirection::Release);
   }
 
   static bool isForwardBarrier(const Instruction &I) {
-    const auto *CB = dyn_cast<CallBase>(&I);
-    return (CB && !isTransparentCall(*CB, /*Backward=*/false)) ||
-           mair::isReleaseSync(I);
+    return isBarrier(I, /*Backward=*/false);
   }
   static bool isBackwardBarrier(const Instruction &I) {
-    const auto *CB = dyn_cast<CallBase>(&I);
-    return (CB && !isTransparentCall(*CB, /*Backward=*/true)) ||
-           mair::isAcquireSync(I);
+    return isBarrier(I, /*Backward=*/true);
   }
+
+  static constexpr mair::BarrierProfile Barriers{isForwardBarrier,
+                                                 isBackwardBarrier};
 };
+
+static unsigned selectTsanBarrierProfile(const mair::MemoryObject &Object,
+                                         const mair::MemoryRegion &Region) {
+  using Kind = mair::MemoryObject::Kind;
+  return (Object.getKind() == Kind::Stack ||
+          Object.getKind() == Kind::Global) &&
+         Object.containsRegion(Region);
+}
 #endif
 
 void insertModuleCtor(Module &M) {
@@ -1204,14 +1214,22 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
   bool SanitizeFunction = F.hasFnAttribute(Attribute::SanitizeThread);
   const DataLayout &DL = F.getParent()->getDataLayout();
   mair::MAIRObservationSelection MAIRSelection;
-  std::unique_ptr<mair::MAOpt<TsanMAIRBarrierTrait>> Opt;
+  std::unique_ptr<mair::MAOpt<>> Opt;
 
   if (ClInstrumentMemoryAccesses && SanitizeFunction) {
     auto Config =
         mair::MAIROptimizationConfig::forThreadSanitizer(ClDistinguishVolatile);
-    Config.setObjectsMayBeCaptured(true);
-    Opt = std::make_unique<mair::MAOpt<TsanMAIRBarrierTrait>>(
-        F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
+    if (mair::CurrentClangMAIRMode == mair::ClangMAIRMode::O3)
+      Config.setBarrierPolicy({{TsanMAIRBarrierTrait<false>::Barriers},
+                               nullptr,
+                               /*AssumeCaptured=*/true});
+    else
+      Config.setBarrierPolicy({{TsanMAIRBarrierTrait<true>::Barriers,
+                                TsanMAIRBarrierTrait<false>::Barriers},
+                               selectTsanBarrierProfile,
+                               /*AssumeCaptured=*/true});
+    Opt = std::make_unique<mair::MAOpt<>>(F, FAM, nullptr,
+                                          /*KeepFullDebug=*/false, Config);
     Opt->build();
     Res |= Opt->hasModifiedIR();
 

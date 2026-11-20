@@ -1,6 +1,7 @@
 #include "MAIR/MAIRBarrierAnalysis.h"
 
 #include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -37,6 +38,17 @@ bool isAcquireSync(const Instruction &I) {
 
 bool isReleaseSync(const Instruction &I) {
   return isReleaseOrStronger(getSuccessOrdering(I));
+}
+
+bool maySynchronize(const Instruction &I, SyncDirection Direction) {
+  if (const auto *Call = dyn_cast<CallBase>(&I))
+    return !Call->hasFnAttr(Attribute::NoSync);
+  return (Direction != SyncDirection::Release && isAcquireSync(I)) ||
+         (Direction != SyncDirection::Acquire && isReleaseSync(I));
+}
+
+bool mayFreeHeap(const CallBase &Call) {
+  return Call.mayWriteToMemory() && !Call.hasFnAttr(Attribute::NoFree);
 }
 
 bool isSanitizerCoverageCallback(const CallBase &CB) {
@@ -98,70 +110,123 @@ bool MAIRBarrierAnalysisCore::hasBarrierBetween(const BasicBlock &BB,
 // The graph builder asks for every block, and blocks with the same witness
 // share their searches. In a large switch, every block where cases join has
 // the switch block as its immediate dominator and lies behind most of the
-// cases, so one search per covered block is quadratic. One call instead
-// answers all covered blocks of one witness in two linear passes over the
-// region R, the blocks that reach a covered block in G - W:
-//   1. depth-first searches against the edges from all covered blocks, which
-//      treat W as visited, find R;
-//   2. a flood along the edges from the successors of the barrier blocks in R
-//      marks the blocks of R that a barrier block reaches by a nonempty path.
-// Every block of a path from a barrier to a covered block reaches that block,
-// so the flood need not leave R, and the marked covered blocks are the ones
-// with a barrier path.
-//
-// The searches need not pass a barrier block that is not covered, either. If
-// a barrier reaches a covered block C, so does the last barrier block on that
-// path before C, and the blocks in between have no barrier. So the searches
-// still find the part of the path that the flood needs. Where barriers are
-// dense, as calls are for TSan, this keeps R close to the covered blocks.
-//
-// The cost is O(|R| + edges within R) per witness instead of the sum of the
-// regions of the individual covered blocks.
+// cases, so one search per covered block is quadratic. A shared reverse walk
+// finds the region reaching any covered block in G - W. From all sites of a
+// given profile or slot we then flood their successors in this region once.
+// An Always block supplies the complete answer downstream, so it can end a
+// reverse walk unless it is itself a queried endpoint.
+template <class GetBlockBarrier>
+static SmallVector<BarrierSummary>
+collectBarrierPaths(const BasicBlock &Witness,
+                    ArrayRef<const BasicBlock *> Covered, bool Forward,
+                    const MAIRBarrierPolicy &Policy, GetBlockBarrier Get) {
+  using Blocks = SmallVector<const BasicBlock *, 4>;
+  Blocks Always;
+  SmallVector<Blocks, 8> Profiles(Policy.profiles().size());
+  SmallMapVector<const Value *, Blocks, 4> Slots;
+  SmallDenseMap<const BasicBlock *, BarrierSummary, 8> Answers;
+  df_iterator_default_set<const BasicBlock *> Region;
+  Region.insert(&Witness);
+  for (const auto *Block : Covered)
+    Answers.try_emplace(Block);
+
+  auto Search = [&](auto Range) {
+    for (auto It = Range.begin(), End = Range.end(); It != End;) {
+      const BasicBlock *Block = *It;
+      const BarrierSummary &Barrier = Get(*Block);
+      if (Barrier.Profiles == BarrierKind::Always) {
+        Always.push_back(Block);
+        if (!Answers.contains(Block)) {
+          It.skipChildren();
+          continue;
+        }
+      } else {
+        for (auto [Index, Seeds] : enumerate(Profiles))
+          if (barrierBlocksProfile(Barrier.Profiles, Index))
+            Seeds.push_back(Block);
+        for (const Value *Slot : Barrier.LifetimeSlots)
+          Slots[Slot].push_back(Block);
+      }
+      ++It;
+    }
+  };
+  for (const BasicBlock *Block : Covered) {
+    if (Forward)
+      Search(inverse_depth_first_ext(Block, Region));
+    else
+      Search(depth_first_ext(Block, Region));
+  }
+
+  SmallPtrSet<const BasicBlock *, 32> Seen;
+  Blocks Worklist;
+  auto Propagate = [&](const Blocks &Seeds, auto Record) {
+    Seen.clear();
+    auto Mark = [&](const BasicBlock *Next) {
+      if (Next == &Witness || !Region.contains(Next) ||
+          !Seen.insert(Next).second)
+        return;
+      if (auto It = Answers.find(Next); It != Answers.end())
+        Record(It->second);
+      Worklist.push_back(Next);
+    };
+    auto MarkNext = [&](const BasicBlock *Block) {
+      if (Forward)
+        for_each(successors(Block), Mark);
+      else
+        for_each(predecessors(Block), Mark);
+    };
+    for_each(Seeds, MarkNext);
+    while (!Worklist.empty())
+      MarkNext(Worklist.pop_back_val());
+  };
+  Propagate(Always,
+            [](BarrierSummary &Result) { Result = BarrierKind::Always; });
+  for (unsigned Profile = 0; Profile < Profiles.size(); ++Profile)
+    Propagate(Profiles[Profile], [&](BarrierSummary &Result) {
+      Result.Profiles = Policy.summarize(static_cast<uint8_t>(Result.Profiles) |
+                                         (1u << Profile));
+    });
+  for (const auto &Entry : Slots)
+    Propagate(Entry.second, [&](BarrierSummary &Result) {
+      if (Result.Profiles != BarrierKind::Always)
+        Result.LifetimeSlots.push_back(Entry.first);
+    });
+  SmallVector<BarrierSummary> Result;
+  for (const BasicBlock *Block : Covered)
+    Result.push_back(Answers.find(Block)->second);
+  return Result;
+}
+
+SmallVector<BarrierSummary> summarizeBarrierPaths(
+    const BasicBlock &Witness, ArrayRef<const BasicBlock *> Covered,
+    bool Forward, const MAIRBarrierPolicy &Policy,
+    const DenseMap<const BasicBlock *, BarrierSummary> &BlockBarriers) {
+  if (BlockBarriers.empty())
+    return SmallVector<BarrierSummary>(Covered.size());
+  const BarrierSummary Empty;
+  return collectBarrierPaths(
+      Witness, Covered, Forward, Policy,
+      [&](const BasicBlock &Block) -> const BarrierSummary & {
+        auto It = BlockBarriers.find(&Block);
+        return It == BlockBarriers.end() ? Empty : It->second;
+      });
+}
+
 BitVector
 MAIRBarrierAnalysisCore::hasBarrierPaths(const BasicBlock &Witness,
                                          ArrayRef<const BasicBlock *> Covered,
                                          bool Forward) {
-  SmallPtrSet<const BasicBlock *, 8> CoveredSet(llvm::from_range, Covered);
-  df_iterator_default_set<const BasicBlock *> Region;
-  Region.insert(&Witness);
-  auto Search = [&](auto Blocks) {
-    for (auto It = Blocks.begin(), End = Blocks.end(); It != End;) {
-      if (!CoveredSet.contains(*It) && isBarrierBlock(**It, Forward))
-        It.skipChildren();
-      else
-        ++It;
-    }
-  };
-  for (const BasicBlock *BB : Covered) {
-    if (Forward)
-      Search(inverse_depth_first_ext(BB, Region));
-    else
-      Search(depth_first_ext(BB, Region));
-  }
-
-  SmallPtrSet<const BasicBlock *, 32> AfterBarrier;
-  SmallVector<const BasicBlock *, 32> Worklist;
-  auto MarkNext = [&](const BasicBlock *BB) {
-    auto Mark = [&](const BasicBlock *Next) {
-      if (Next != &Witness && Region.contains(Next) &&
-          AfterBarrier.insert(Next).second)
-        Worklist.push_back(Next);
-    };
-    if (Forward)
-      for_each(successors(BB), Mark);
-    else
-      for_each(predecessors(BB), Mark);
-  };
-  for (const BasicBlock *BB : Region)
-    if (BB != &Witness && isBarrierBlock(*BB, Forward))
-      MarkNext(BB);
-  while (!Worklist.empty())
-    MarkNext(Worklist.pop_back_val());
-
+  auto Summaries =
+      collectBarrierPaths(Witness, Covered, Forward, MAIRBarrierPolicy{},
+                          [&](const BasicBlock &Block) {
+                            return BarrierSummary(isBarrierBlock(Block, Forward)
+                                                      ? BarrierKind::Always
+                                                      : BarrierKind::None);
+                          });
   BitVector Result(Covered.size());
-  for (auto [I, BB] : enumerate(Covered))
-    if (AfterBarrier.contains(BB))
-      Result.set(I);
+  for (auto [Index, Summary] : enumerate(Summaries))
+    if (Summary.Profiles == BarrierKind::Always)
+      Result.set(Index);
   return Result;
 }
 

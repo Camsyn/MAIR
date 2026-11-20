@@ -277,9 +277,30 @@ bool Observation::isInvariantIn(const Cycle &C) const {
          isDefinedOutside(Periodic->getTripCount(), C);
 }
 
+unsigned Observation::getBarrierProfile() const {
+  return getParent()
+      ->getParent()
+      ->getOptimizationConfig()
+      .getBarrierPolicy()
+      .select(getMemoryObject(), getRegion());
+}
+
+const Value *Observation::getBoundedAllocationRoot() const {
+  const MemoryObject &Object = getMemoryObject();
+  return Object.containsRegion(getRegion()) ? Object.getAllocationRoot()
+                                            : nullptr;
+}
+
+bool Observation::canCross(const BarrierSummary &Barrier) const {
+  return Barrier == BarrierKind::None ||
+         (Barrier != BarrierKind::Always &&
+          !barrierBlocksProfile(Barrier.Profiles, getBarrierProfile()) &&
+          (Barrier.LifetimeSlots.empty() ||
+           !Barrier.blocksLifetime(getBoundedAllocationRoot())));
+}
+
 bool ProgramPointEdge::isOpenTo(const Observation &Obs) const {
-  return Obs.getMemoryObject().canCross(Barrier) &&
-         (!Iterated || Obs.isInvariantIn(*Iterated));
+  return Obs.canCross(Barrier) && (!Iterated || Obs.isInvariantIn(*Iterated));
 }
 
 ObservationCoverage Observation::covers(const Observation &Other,
@@ -332,15 +353,21 @@ ObservationCoverage Observation::covers(const Observation &Other,
               : Coverage::None};
 }
 
+void Observation::retainAsCoverageWitness() {
+  if (Role == CoverageRole::Ordinary) {
+    Role = CoverageRole::Witness;
+    getParent()->invalidateSort();
+  }
+}
+
 void Observation::retainResidual(Observation &Witness,
                                  AbstractAccess Residual) {
   assert(isDeletable() && !Witness.isPartiallyCovered() &&
          Residual.getBase() == getBase());
   Region = Residual;
   Role = CoverageRole::Residual;
-  Witness.Role = CoverageRole::Witness;
+  Witness.retainAsCoverageWitness();
   getParent()->invalidateSort();
-  Witness.getParent()->invalidateSort();
 }
 
 bool Observation::mergeWith(const Observation &Other, ScalarEvolution *SE) {

@@ -80,8 +80,8 @@ bool compareForCoverage(const Observation &LHS, const Observation &RHS) {
   return LHS.getLevel() > RHS.getLevel();
 }
 
-bool hasCoveringWitness(const WitnessesByLevel &Witnesses,
-                        const ConcreteObservation &Target) {
+Observation *findCoveringWitness(const WitnessesByLevel &Witnesses,
+                                 const ConcreteObservation &Target) {
   // The sweep guarantees that every witness starts no later than Target.  The
   // furthest end at each covering level is therefore the only candidate needed.
   for (unsigned Level = Target.Obs->getLevel(); Level < Witnesses.size();
@@ -89,9 +89,9 @@ bool hasCoveringWitness(const WitnessesByLevel &Witnesses,
     const ConcreteObservation &Witness = Witnesses[Level];
     if (Witness.Obs && Witness.End >= Target.End &&
         Witness.Obs->covers(*Target.Obs).isFull())
-      return true;
+      return Witness.Obs;
   }
-  return false;
+  return nullptr;
 }
 
 void updateWitness(WitnessesByLevel &Witnesses,
@@ -107,6 +107,64 @@ unsigned eraseObservations(SmallVectorImpl<Observation *> &Observations) {
   return Observations.size();
 }
 
+class FullCoverageWitnesses {
+  const MAIRGraph &Graph;
+  unsigned RestrictedProfiles;
+  bool CheckedParents;
+  DenseMap<const MemoryObject *, bool> MixedProfiles;
+
+  void includeBarrier(const BarrierSummary &Barrier) {
+    if (Barrier != BarrierKind::Always)
+      RestrictedProfiles |= static_cast<unsigned>(Barrier.Profiles);
+    if (!Barrier.LifetimeSlots.empty())
+      RestrictedProfiles |= RedundantObservationInfo::LifetimeRestriction;
+  }
+
+public:
+  FullCoverageWitnesses(const MAIRGraph &Graph,
+                        const RedundantObservationInfo &Info)
+      : Graph(Graph), RestrictedProfiles(Info.getMotionRestrictedProfiles()) {
+    const auto &Policy = Graph.getOptimizationConfig().getBarrierPolicy();
+    CheckedParents = !Graph.getParent() || (Policy.profiles().size() <= 1 &&
+                                            !Policy.tracksStackLifetimes());
+  }
+
+  void retainIfNeeded(Observation &Witness) {
+    if (!CheckedParents) {
+      includeBarrier(Graph.getLoopMotionBarrier());
+      for (const MAIRGraph *Parent = Graph.getParent(); Parent;
+           Parent = Parent->getParent()) {
+        if (Parent->getLoop())
+          includeBarrier(Parent->getLoopMotionBarrier());
+        for (const ProgramPoint &Point : *Parent)
+          for (const ProgramPointEdge &Edge : Point.children())
+            includeBarrier(Edge.getBarrierKind());
+      }
+      CheckedParents = true;
+    }
+    if (!RestrictedProfiles)
+      return;
+    const MemoryObject &Object = Witness.getMemoryObject();
+    auto [Entry, Inserted] = MixedProfiles.try_emplace(&Object, false);
+    if (Inserted) {
+      auto EffectiveProfile = [&](const Observation &Obs) {
+        unsigned Profile = (1u << Obs.getBarrierProfile()) & RestrictedProfiles;
+        if ((RestrictedProfiles &
+             RedundantObservationInfo::LifetimeRestriction) &&
+            !Obs.getBoundedAllocationRoot())
+          Profile |= RedundantObservationInfo::LifetimeRestriction;
+        return Profile;
+      };
+      const unsigned Profile = EffectiveProfile(Witness);
+      Entry->second = any_of(Object.users(), [&](const Observation &Use) {
+        return EffectiveProfile(Use) != Profile;
+      });
+    }
+    if (Entry->second)
+      Witness.retainAsCoverageWitness();
+  }
+};
+
 /// Select the observations of [Begin, End), the observations of one memory
 /// object that have no concrete range, that another of them covers. Every
 /// pair is tried. Targets are visited last to first and witnesses first to
@@ -117,7 +175,7 @@ unsigned eraseObservations(SmallVectorImpl<Observation *> &Observations) {
 void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
                              ProgramPoint::iterator End,
                              SmallVectorImpl<Observation *> &Redundant,
-                             ScalarEvolution *SE) {
+                             ScalarEvolution *SE, FullCoverageWitnesses &Kept) {
   SmallVector<Observation *, 8> Run;
   for (auto It = Begin; It != End; ++It)
     Run.push_back(&*It);
@@ -131,13 +189,15 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
         continue;
       Deleted.insert(Target);
       Witnesses.insert(Witness);
+      Kept.retainIfNeeded(*Witness);
       Redundant.push_back(Target);
       break;
     }
   }
 }
 
-unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE) {
+unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE,
+                    FullCoverageWitnesses &Kept) {
   SmallVector<Observation *, 16> Redundant;
 
   // Phase 1 considers only observations from the same ProgramPoint.  Sorting
@@ -163,7 +223,7 @@ unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE) {
         while (End != PP.end() &&
                &End->getMemoryObject() == &Begin->getMemoryObject())
           ++End;
-        eliminateNonConcreteRun(Begin, End, Redundant, SE);
+        eliminateNonConcreteRun(Begin, End, Redundant, SE, Kept);
         Begin = End;
         continue;
       }
@@ -184,12 +244,14 @@ unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE) {
         Observation &Obs = *It;
         ConcreteObservation Candidate{&Obs, Range->End};
         const unsigned Atomicity = Obs.isAtomic();
-        bool Covered = hasCoveringWitness(AllWitnesses[Atomicity], Candidate);
-        if (!Covered && Obs.isMergeable())
-          Covered =
-              hasCoveringWitness(MergeableWitnesses[!Atomicity], Candidate);
+        Observation *Witness =
+            findCoveringWitness(AllWitnesses[Atomicity], Candidate);
+        if (!Witness && Obs.isMergeable())
+          Witness =
+              findCoveringWitness(MergeableWitnesses[!Atomicity], Candidate);
 
-        if (Covered) {
+        if (Witness) {
+          Kept.retainIfNeeded(*Witness);
           Redundant.push_back(&Obs);
           continue;
         }
@@ -242,7 +304,7 @@ SmallVector<ProgramPoint *, 32> dominatedFirst(MAIRGraph &G) {
 }
 
 unsigned doInterROE(MAIRGraph &G, const RedundantObservationInfo &Info,
-                    ScalarEvolution *SE) {
+                    ScalarEvolution *SE, FullCoverageWitnesses &Kept) {
   DenseSet<const Observation *> ExcludedSources;
   SmallVector<Observation *, 16> Redundant;
 
@@ -267,8 +329,10 @@ unsigned doInterROE(MAIRGraph &G, const RedundantObservationInfo &Info,
   // each other here, so their order does not matter.
   for (ProgramPoint *PP : dominatedFirst(G)) {
     for (Observation &Obs : *PP) {
-      if (!Info.isCovered(Obs, ExcludedSources, SE))
+      const Observation *Witness = Info.findWitness(Obs, ExcludedSources, SE);
+      if (!Witness)
         continue;
+      Kept.retainIfNeeded(*const_cast<Observation *>(Witness));
       ExcludedSources.insert(&Obs);
       Redundant.push_back(&Obs);
     }
@@ -320,10 +384,15 @@ unsigned narrowPartialOverlaps(MAIRGraph &G) {
   // Propagate only the nearest retained load through empty points on a single
   // forward Dom chain. No PostDom edges or unions at joins are witnesses.
   unsigned Narrowed = 0;
-  DenseMap<const ProgramPoint *, Observation *> Out;
+  struct WitnessPath {
+    Observation *Witness = nullptr;
+    BarrierSummary Barriers;
+  };
+  const auto &Policy = G.getOptimizationConfig().getBarrierPolicy();
+  DenseMap<const ProgramPoint *, WitnessPath> Out;
   auto Order = dominatedFirst(G);
   for (ProgramPoint *PP : reverse(Order)) {
-    Observation *Witness = nullptr;
+    WitnessPath Path;
     const ProgramPointEdge *Parent = nullptr;
     for (const ProgramPointEdge &Edge : PP->parents()) {
       if (!Edge.isDom())
@@ -335,22 +404,26 @@ unsigned narrowPartialOverlaps(MAIRGraph &G) {
       Parent = &Edge;
     }
     if (Parent) {
-      Witness = Out.lookup(&Parent->getNode());
-      if (Witness && !Parent->isOpenTo(*Witness))
-        Witness = nullptr;
+      Path = Out.lookup(&Parent->getNode());
+      if (Path.Witness && Parent->isOpenTo(*Path.Witness))
+        Path.Barriers = Policy.combine(Path.Barriers, Parent->getBarrierKind());
+      else
+        Path.Witness = nullptr;
     }
     if (PP->empty() && !PP->isLoopProgramPoint()) {
-      if (Witness)
-        Out[PP] = Witness;
+      if (Path.Witness)
+        Out[PP] = Path;
       continue;
     }
     Observation *Target = originalAlignedLoad(*PP);
     if (!Target)
       continue;
-    Out[PP] = Target;
+    Out[PP] = {Target, BarrierKind::None};
     const AbstractAccess &Access = *Target->getContiguousRegion();
+    Observation *Witness = Path.Witness;
     if (!Witness || !Target->isDeletable() ||
-        Access.getSize().getConstant() != 16)
+        Access.getSize().getConstant() != 16 ||
+        !Target->canCross(Path.Barriers))
       continue;
     auto Covered = Witness->covers(*Target);
     if (Covered.State != ObservationCoverage::Partial ||
@@ -389,13 +462,10 @@ RedundantObservationEliminationPass::run(MAIRGraph &G,
     if (Loops.isAvailable())
       SE = &Loops.getSE();
   }
-  const unsigned NumEliminatedIntra = doIntraROE(G, SE);
-
-  // Intra elimination changes the source set. Compute this pass's inter
-  // snapshot from the current graph instead of reusing a possibly cached
-  // pre-intra result; unrelated analyses remain untouched.
   RedundantObservationInfo Info = RedundantObservationAnalysis().run(G, AM);
-  const unsigned NumEliminatedInter = doInterROE(G, Info, SE);
+  FullCoverageWitnesses Kept(G, Info);
+  const unsigned NumEliminatedIntra = doIntraROE(G, SE, Kept);
+  const unsigned NumEliminatedInter = doInterROE(G, Info, SE, Kept);
   const unsigned NumNarrowed = PartialCoverage ? narrowPartialOverlaps(G) : 0;
   NumNarrowedObservations += NumNarrowed;
 

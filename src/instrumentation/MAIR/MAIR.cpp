@@ -8,6 +8,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Instruction.h"
@@ -53,10 +54,11 @@ void mair::MAIRGraph::propagateBarrier() {
   MAIRScopeTree Tree{this};
   for (MAIRGraph *Scope : post_order(&Tree))
     for (const auto &Child : Scope->ChildGraphs) {
+      const auto &Policy = Scope->OptimizationConfig.getBarrierPolicy();
       Scope->ForwardBarrier =
-          std::max(Scope->ForwardBarrier, Child->ForwardBarrier);
+          Policy.combine(Scope->ForwardBarrier, Child->ForwardBarrier);
       Scope->BackwardBarrier =
-          std::max(Scope->BackwardBarrier, Child->BackwardBarrier);
+          Policy.combine(Scope->BackwardBarrier, Child->BackwardBarrier);
     }
 }
 
@@ -78,10 +80,16 @@ static void printEdgeList(raw_ostream &OS, ArrayRef<ProgramPointEdge> Edges) {
   for (const ProgramPointEdge &Edge : Edges) {
     OS << Separator << Edge.getNode().getName() << "("
        << getEdgeKindName(Edge.getKind());
-    if (Edge.getBarrierKind() != BarrierKind::None)
-      OS << (Edge.getBarrierKind() == BarrierKind::MayBeCaptured
-                 ? " barrier(may-be-captured)"
-                 : " barrier(always)");
+    if (Edge.getBarrierKind() == BarrierKind::Always)
+      OS << " barrier(always)";
+    else if (Edge.getBarrierKind().Profiles != BarrierKind::None)
+      OS << " barrier(profiles=" << unsigned(Edge.getBarrierKind().Profiles)
+         << ")";
+    for (const Value *Slot : Edge.getBarrierKind().LifetimeSlots) {
+      OS << " lifetime(";
+      printValueName(OS, *Slot);
+      OS << ")";
+    }
     if (const Cycle *Iterated = Edge.getIteratedCycle()) {
       OS << " iter ";
       printValueName(OS, *Iterated->getHeader());
@@ -464,17 +472,19 @@ ProgramPoint &MAIRGraph::addProgramPoint(ProgramPoint &PP) {
   return PP;
 }
 
-static const AllocaInst *findCaptureBase(const Value *Base) {
+static const Value *findAllocationRoot(const Value *Base,
+                                       const TargetLibraryInfo *TLI) {
   SmallSetVector<const Value *, 8> Sources;
   Sources.insert(getUnderlyingObject(Base));
-  const AllocaInst *Root = nullptr;
+  const Value *Root = nullptr;
   unsigned RemainingInputs = 16;
   for (unsigned Index = 0; Index < Sources.size(); ++Index) {
     const Value *Source = Sources[Index];
-    if (const auto *AI = dyn_cast<AllocaInst>(Source)) {
-      if (Root && Root != AI)
+    if (isa<AllocaInst, GlobalVariable>(Source) ||
+        isAllocationFn(Source, TLI)) {
+      if (Root && Root != Source)
         return nullptr;
-      Root = AI;
+      Root = Source;
       continue;
     }
     if (!isa<PHINode, SelectInst>(Source))
@@ -491,20 +501,93 @@ static const AllocaInst *findCaptureBase(const Value *Base) {
   return Root;
 }
 
+MemoryObject::MemoryObject(const Value &B, unsigned ID, bool AssumeCaptured,
+                           const TargetLibraryInfo *TLI)
+    : Base(&B), AllocationRoot(findAllocationRoot(&B, TLI)), TLI(TLI), ID(ID) {
+  if (AssumeCaptured)
+    MayBeCaptured = true;
+}
+
+MemoryObject::Kind MemoryObject::getKind() const {
+  if (!AllocationRoot)
+    return Kind::Unknown;
+  if (isa<AllocaInst>(AllocationRoot))
+    return Kind::Stack;
+  return isa<GlobalVariable>(AllocationRoot) ? Kind::Global : Kind::Heap;
+}
+
+bool MemoryObject::containsRegion(const MemoryRegion &Region) const {
+  const auto *Access = std::get_if<AbstractAccess>(&Region);
+  if (!Access || Access->getBase() != AllocationRoot || !AllocationRoot ||
+      !Access->getOffset().isConstant() || !Access->getSize().isConstant())
+    return false;
+  uint64_t Size;
+  if (const auto *AI = dyn_cast<AllocaInst>(AllocationRoot)) {
+    const auto *Count = dyn_cast<ConstantInt>(AI->getArraySize());
+    if (AI->getAddressSpace() || AI->isUsedWithInAlloca() ||
+        AI->isSwiftError() || !Count || !Count->getValue().isIntN(64) ||
+        AI->getAllocatedType()->isScalableTy())
+      return false;
+    auto Bytes = AI->getAllocationSize(AI->getDataLayout());
+    if (!Bytes || Bytes->isScalable())
+      return false;
+    Size = Bytes->getFixedValue();
+  } else if (const auto *GV = dyn_cast<GlobalVariable>(AllocationRoot)) {
+    if (GV->getAddressSpace() || GV->isThreadLocal() || GV->hasComdat() ||
+        !GV->hasExactDefinition() || GV->getValueType()->isScalableTy())
+      return false;
+    Size = GV->getGlobalSize(GV->getDataLayout());
+  } else {
+    auto Bytes = getAllocSize(cast<CallBase>(AllocationRoot), TLI);
+    if (!Bytes || !Bytes->isIntN(64))
+      return false;
+    Size = Bytes->getZExtValue();
+  }
+  uint64_t Offset = Access->getOffset().getConstant();
+  return Offset <= Size && Access->getSize().getConstant() <= Size - Offset;
+}
+
 bool MemoryObject::mayBeCaptured() const {
   if (!MayBeCaptured) {
-    const auto *AI = findCaptureBase(Base);
-    MayBeCaptured = !AI || PointerMayBeCaptured(AI, /*ReturnCaptures=*/true);
+    bool Local =
+        getKind() == Kind::Stack ||
+        (getKind() == Kind::Heap &&
+         cast<CallBase>(AllocationRoot)->hasRetAttr(Attribute::NoAlias) &&
+         isAllocLikeFn(AllocationRoot, TLI));
+    MayBeCaptured =
+        !Local || PointerMayBeCaptured(AllocationRoot, /*ReturnCaptures=*/true);
   }
   return *MayBeCaptured;
+}
+
+bool MAIRGraph::blocksLoopMotion(const MemoryRegion &Region) {
+  const auto &Policy = OptimizationConfig.getBarrierPolicy();
+  BarrierSummary Barrier = Policy.combine(ForwardBarrier, BackwardBarrier);
+  if (Barrier == BarrierKind::None || Barrier == BarrierKind::Always)
+    return Barrier == BarrierKind::Always;
+  const Value *Base =
+      std::visit([](const auto &Access) { return Access.getBase(); }, Region);
+  const auto &Object = getOrCreateMemoryObject(*Base);
+  return barrierBlocksProfile(Barrier.Profiles,
+                              Policy.select(Object, Region)) ||
+         (!Barrier.LifetimeSlots.empty() &&
+          Barrier.blocksLifetime(Object.containsRegion(Region)
+                                     ? Object.getAllocationRoot()
+                                     : nullptr));
 }
 
 MemoryObject &MAIRGraph::getOrCreateMemoryObject(const Value &Base) {
   const unsigned NextID = Resources->MemoryObjects.size();
   MemoryObject *&Object = Resources->MemoryObjects[&Base];
-  if (!Object)
+  if (!Object) {
+    if (!Resources->Library && F) {
+      Resources->LibraryImpl.emplace(F->getParent()->getTargetTriple());
+      Resources->Library.emplace(*Resources->LibraryImpl, F);
+    }
     Object = new (Resources->MemoryObjectAllocator.Allocate()) MemoryObject(
-        Base, NextID, OptimizationConfig.assumesObjectsMayBeCaptured());
+        Base, NextID, OptimizationConfig.assumesObjectsMayBeCaptured(),
+        Resources->Library ? &*Resources->Library : nullptr);
+  }
   return *Object;
 }
 
@@ -785,7 +868,7 @@ void MAIRGraph::contractProgramPoint(ProgramPoint &Into, ProgramPoint &From) {
 }
 
 void MAIRGraph::addEdge(ProgramPoint &From, ProgramPoint &To, PPEdgeKind Kind,
-                        const Cycle *Iterated, BarrierKind Barrier) {
+                        const Cycle *Iterated, const BarrierSummary &Barrier) {
   assertLive("add an edge to");
   if (From.getParent() != this || To.getParent() != this)
     report_fatal_error("MAIRGraph edge endpoints must belong to this graph");
@@ -802,7 +885,8 @@ void MAIRGraph::addEdge(ProgramPoint &From, ProgramPoint &To, PPEdgeKind Kind,
   // invariant in it is invariant in the other too.
   auto ParentIt = findEdge(To.Parents, From, Kind);
   assert(ParentIt != To.Parents.end() && "MAIR edge lists are not symmetric");
-  ChildIt->Barrier = ParentIt->Barrier = std::max(Barrier, ChildIt->Barrier);
+  ChildIt->Barrier = ParentIt->Barrier =
+      OptimizationConfig.getBarrierPolicy().combine(Barrier, ChildIt->Barrier);
   if (!Iterated || (ChildIt->Iterated && ChildIt->Iterated->contains(Iterated)))
     return;
   assert((!ChildIt->Iterated || Iterated->contains(ChildIt->Iterated)) &&

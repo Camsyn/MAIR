@@ -581,6 +581,91 @@ exit:
   EXPECT_TRUE(Graph.verify());
 }
 
+TEST(LoopPeriodicObservationCombinePass, ChecksTheExitAggregateBarrierProfile) {
+  for (unsigned Stride : {1u, 2u}) {
+    SCOPED_TRACE(Stride);
+    llvm::LLVMContext Ctx;
+    auto M = parseModule(llvm::formatv(R"IR(
+declare void @barrier() nounwind willreturn
+define void @f(ptr %base) {{
+entry:
+  br label %header
+header:
+  %index = phi i64 [ 0, %entry ], [ %next, %header ]
+  %offset = mul i64 %index, {0}
+  %address = getelementptr i8, ptr %base, i64 %offset
+  %value = load i8, ptr %address, align 1
+  call void @barrier()
+  %next = add nuw i64 %index, 1
+  %done = icmp eq i64 %next, 4
+  br i1 %done, label %exit, label %header
+exit:
+  ret void
+}
+)IR",
+                                       Stride)
+                             .str(),
+                         Ctx);
+    ASSERT_TRUE(M);
+    llvm::Function &F = *M->getFunction("f");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    registerLoopAnalyses(FAM, PIC);
+    for (bool BlockAggregate : {false, true}) {
+      SCOPED_TRACE(BlockAggregate);
+      auto Config = MAIROptimizationConfig::generic();
+      const auto Never = DefaultBarrierTrait::isForwardBarrier;
+      const auto Call = ForwardCallBarrierTrait::isForwardBarrier;
+      Config.setBarrierPolicy(
+          {{{Never, Never}, {BlockAggregate ? Call : Never, Never}},
+           [](const MemoryObject &, const MemoryRegion &Region) -> unsigned {
+             const auto *Range = std::get_if<AbstractAccess>(&Region);
+             return !Range || Range->getSize() != AbstractValue::constant(1);
+           },
+           false});
+      MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM, Config);
+      const ProgramPoint *Source = findMemoryProgramPoint(Graph, "header");
+      ASSERT_NE(Source, nullptr);
+      ASSERT_EQ(Source->size(), 1u);
+      const llvm::Instruction *Load = Source->begin()->getInstruction();
+      ASSERT_FALSE(Source->getParent()->blocksLoopMotion(*Source->begin()));
+      MAIRGraphAnalysisManager AM;
+      registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+      auto Result =
+          runPassOnGraphTree(LoopPeriodicObservationCombinePass(), Graph, AM);
+      EXPECT_EQ(Result.areAllPreserved(), BlockAggregate);
+      ASSERT_EQ(Source->size(), BlockAggregate ? 1u : 0u);
+      const ProgramPoint *Exit = findBlockEntry(Graph, "exit");
+      ASSERT_NE(Exit, nullptr);
+      ASSERT_EQ(Exit->size(), BlockAggregate ? 0u : 1u);
+      if (BlockAggregate) {
+        EXPECT_EQ(Source->begin()->getInstruction(), Load);
+        ASSERT_NE(Source->begin()->getContiguousRegion(), nullptr);
+        EXPECT_EQ(Source->begin()->getContiguousRegion()->getSize(),
+                  AbstractValue::constant(1));
+      } else {
+        const Observation &Combined = *Exit->begin();
+        EXPECT_EQ(Combined.getInstruction(), Load);
+        EXPECT_EQ(Combined.getBarrierProfile(), 1u);
+        if (Stride == 1) {
+          ASSERT_NE(Combined.getContiguousRegion(), nullptr);
+          EXPECT_EQ(*Combined.getContiguousRegion(),
+                    AbstractAccess(F.getArg(0), AbstractValue::constant(0),
+                                   AbstractValue::constant(4)));
+        } else {
+          const PeriodicRegion *Periodic = Combined.getPeriodicRegion();
+          ASSERT_NE(Periodic, nullptr);
+          EXPECT_EQ(Periodic->getBase(), F.getArg(0));
+          EXPECT_EQ(Periodic->getAccessSize().getConstant().getZExtValue(), 1u);
+          EXPECT_EQ(Periodic->getStride().getConstant().getZExtValue(), Stride);
+          EXPECT_EQ(Periodic->getTripCount().getConstant().getZExtValue(), 4u);
+        }
+      }
+      EXPECT_TRUE(Graph.verify());
+    }
+  }
+}
+
 TEST(MAIRGraphPass, PeriodicCombineDoesNotCrossCallBarrier) {
   llvm::LLVMContext Ctx;
   auto M = parseModule(R"IR(

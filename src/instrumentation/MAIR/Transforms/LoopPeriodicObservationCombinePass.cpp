@@ -1040,6 +1040,10 @@ bool aggregateObservations(MAIRGraph &G, MAIRLoopInfo &Loops,
             MAIRStatScope::add(*Reason);
         continue;
       }
+      if (G.blocksLoopMotion(Plan->Region)) {
+        MAIRStatScope::add(MAIRStatField::RejectBarrier);
+        continue;
+      }
       commitAggregate(G, Obs, std::move(*Plan), MergeEquivalentObservations);
       Changed = true;
     }

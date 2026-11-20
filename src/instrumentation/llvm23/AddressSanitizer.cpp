@@ -1318,22 +1318,42 @@ struct AsanToInstrument {
 };
 
 #ifndef XSAN_PASS
-template <bool PrivateObject> struct AsanMAIRBarrierTrait {
+enum AsanBarrierProfile : unsigned { AsanShared, AsanNonHeap, AsanPrivateHeap };
+
+static unsigned selectAsanBarrierProfile(const mair::MemoryObject &Object,
+                                         const mair::MemoryRegion &Region) {
+  using Kind = mair::MemoryObject::Kind;
+  if (Object.containsRegion(Region)) {
+    // TODO: Account for optional libc++ container annotations. A pmr container
+    // backed by a stack or global buffer can publish changed shadow at a sync.
+    if (const auto *Global =
+            dyn_cast<GlobalVariable>(Object.getAllocationRoot()))
+      if (ClInitializers && Global->hasSanitizerMetadata() &&
+          Global->getSanitizerMetadata().IsDynInit)
+        return AsanShared;
+    if (Object.getKind() == Kind::Global || Object.getKind() == Kind::Stack)
+      return AsanNonHeap;
+    if (Object.getKind() == Kind::Heap && !Object.mayBeCaptured())
+      return AsanPrivateHeap;
+  }
+  return AsanShared;
+}
+
+template <AsanBarrierProfile Profile> struct AsanMAIRBarrierTrait {
   static bool isForwardBarrier(const Instruction &I) {
+    constexpr bool BlocksSync = Profile == AsanShared;
     const auto *CB = dyn_cast<CallBase>(&I);
-    if (!CB)
-      return !PrivateObject &&
-             (mair::isAcquireSync(I) || mair::isReleaseSync(I));
-    if (isa<AnyMemIntrinsic>(CB) || mair::isSanitizerCoverageCallback(*CB))
+    if (CB &&
+        (isa<AnyMemIntrinsic>(CB) || mair::isSanitizerCoverageCallback(*CB)))
       return false;
-    if (CB->hasInAllocaArgument() ||
-        (!PrivateObject && !CB->hasFnAttr(Attribute::NoSync)))
+    if (BlocksSync && mair::maySynchronize(I, mair::SyncDirection::Both))
       return true;
+    if (!CB)
+      return false;
     switch (CB->getIntrinsicID()) {
     case Intrinsic::lifetime_start:
     case Intrinsic::lifetime_end:
     case Intrinsic::stackrestore:
-      return true;
     case Intrinsic::assume:
     case Intrinsic::prefetch:
     case Intrinsic::stacksave:
@@ -1344,8 +1364,8 @@ template <bool PrivateObject> struct AsanMAIRBarrierTrait {
     }
     if (!CB->mayWriteToMemory())
       return false;
-    if (!CB->onlyAccessesArgMemory() ||
-        (!PrivateObject && !CB->hasFnAttr(Attribute::NoFree)))
+    if ((Profile != AsanNonHeap && mair::mayFreeHeap(*CB)) ||
+        !CB->onlyAccessesArgMemory())
       return true;
     for (auto [Index, Operand] : enumerate(CB->data_ops())) {
       Type *Ty = Operand->getType();
@@ -1367,6 +1387,9 @@ template <bool PrivateObject> struct AsanMAIRBarrierTrait {
            (!(CB && mair::isSanitizerCoverageCallback(*CB)) &&
             !isGuaranteedToTransferExecutionToSuccessor(&I));
   }
+
+  static constexpr mair::BarrierProfile Barriers{isForwardBarrier,
+                                                 isBackwardBarrier};
 };
 
 #endif
@@ -4513,8 +4536,13 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
             return std::nullopt;
           return SizeOffset.Size.getZExtValue();
         });
-  mair::MAOpt<AsanMAIRBarrierTrait<false>, AsanMAIRBarrierTrait<true>> Opt(
-      F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
+  Config.setBarrierPolicy({{AsanMAIRBarrierTrait<AsanShared>::Barriers,
+                            AsanMAIRBarrierTrait<AsanNonHeap>::Barriers,
+                            AsanMAIRBarrierTrait<AsanPrivateHeap>::Barriers},
+                           selectAsanBarrierProfile,
+                           /*AssumeCaptured=*/false,
+                           /*TrackStackLifetimes=*/true});
+  mair::MAOpt<> Opt(F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
   Opt.build();
   FunctionModified |= Opt.hasModifiedIR();
 
@@ -4601,7 +4629,7 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
   auto MAIRModeledSources = mair::collectModeledSources(Opt.getGraph());
 
   const bool AllowPartialCoverage =
-      mair::CurrentClangMAIRMode == mair::ClangMAIRMode::ASanO3 &&
+      mair::CurrentClangMAIRMode == mair::ClangMAIRMode::O3 &&
       ClMAIRStandaloneASan && !Recover && !CompileKernel &&
       TargetTriple.getArch() == Triple::x86_64 && LongSize == 64 &&
       Mapping.Scale == kDefaultShadowScale &&

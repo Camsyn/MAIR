@@ -2,11 +2,15 @@
 
 #include "MAIR/MAIRPasses.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SparseBitVector.h"
+#include "llvm/ADT/TinyPtrVector.h"
 
+#include <map>
+#include <utility>
 #include <vector>
 
 namespace mair {
@@ -17,7 +21,9 @@ namespace mair {
 /// edges leads from it to the target. This is a may-union over paths, not a
 /// CFG intersection. A PostDom edge that iterates a cycle is open only to
 /// observations that are invariant in that cycle, so there is one relation
-/// for each combination of closed cycles and object capture restrictions.
+/// for each queried combination of closed cycles and barrier profiles. An
+/// unknown allocation bound closes all lifetime edges in a shared profile.
+/// A named lifetime slot is checked on the candidate path.
 /// Program points in one strongly connected component are reached by the
 /// same sources, so the sets are stored per component.
 class RedundantObservationInfo {
@@ -26,6 +32,26 @@ class RedundantObservationInfo {
     std::vector<llvm::SparseBitVector<>> ReachingSources;
     /// Per component, the number of observations in its reaching sources.
     std::vector<unsigned> NumReachingObservations;
+
+    const llvm::SparseBitVector<> &sourcesFor(unsigned Target) const {
+      return ReachingSources[ComponentOf[Target]];
+    }
+  };
+
+  struct EnabledEdge {
+    unsigned From;
+    unsigned BlockedProfiles;
+    uint64_t ClosedCycle;
+    llvm::TinyPtrVector<const llvm::Value *> LifetimeSlots;
+
+    bool isOpen(uint64_t Closed, unsigned Profiles) const {
+      return !(ClosedCycle & Closed) && !(BlockedProfiles & Profiles);
+    }
+  };
+
+  struct Restrictions {
+    unsigned Profiles;
+    const llvm::Value *MarkedSlot;
   };
 
   llvm::DenseMap<const ProgramPoint *, unsigned> PointIndex;
@@ -33,20 +59,42 @@ class RedundantObservationInfo {
   /// The cycles iterated along the edges of the graph. Bit I of a mask closes
   /// the edges that iterate IteratedCycles[I].
   llvm::SmallVector<const llvm::Cycle *, 4> IteratedCycles;
-  llvm::DenseMap<uint64_t, Reachability> ByClosedCycles[2];
-  bool HasCaptureBarriers = false;
+  std::vector<llvm::SmallVector<EnabledEdge, 2>> Predecessors;
+  llvm::BitVector IsSource;
+  unsigned RestrictedProfiles = 0;
+  unsigned MotionRestrictedProfiles = 0;
+  llvm::DenseSet<const llvm::Value *> MarkedSlots;
+  mutable std::map<std::pair<uint64_t, unsigned>, Reachability> Cache;
 
   uint64_t closedCycles(const Observation &Obs) const;
+  Restrictions restrictions(const Observation &Obs) const;
+  const Reachability &getReachability(uint64_t Closed, unsigned Profiles) const;
+  bool hasSlotPath(unsigned Source, unsigned Target, uint64_t Closed,
+                   unsigned Profiles, const llvm::Value *Slot,
+                   const Reachability &Reach) const;
 
 public:
-  /// Whether an observation that is not in \p ExcludedSources, and whose
-  /// program point reaches the program point of \p Obs, covers \p Obs.
+  static constexpr unsigned LifetimeRestriction = 1u << 8;
+  size_t getNumReachabilityTables() const { return Cache.size(); }
+  unsigned getMotionRestrictedProfiles() const {
+    return MotionRestrictedProfiles;
+  }
+
+  /// Find a covering observation outside \p ExcludedSources whose program
+  /// point reaches that of \p Obs, or return nullptr if none exists.
   /// \p SE is passed on to Observation::covers. A witness must also be
   /// invariant in every iterated cycle that \p Obs is invariant in, so that
-  /// an edge open to \p Obs is open to the witness too.
+  /// an edge open to \p Obs is open to the witness too. The same path must
+  /// admit both observations' barrier profiles.
+  const Observation *
+  findWitness(const Observation &Obs,
+              const llvm::DenseSet<const Observation *> &ExcludedSources,
+              llvm::ScalarEvolution *SE = nullptr) const;
   bool isCovered(const Observation &Obs,
                  const llvm::DenseSet<const Observation *> &ExcludedSources,
-                 llvm::ScalarEvolution *SE = nullptr) const;
+                 llvm::ScalarEvolution *SE = nullptr) const {
+    return findWitness(Obs, ExcludedSources, SE) != nullptr;
+  }
 
 private:
   friend class RedundantObservationAnalysis;

@@ -45,13 +45,12 @@ const llvm::BasicBlock &block(const llvm::Function &F, llvm::StringRef Name) {
 // From, or To has a barrier and lies on a cycle that avoids From. Backward:
 // the same with the edges reversed, From the covered block and To the
 // witness.
+template <typename Predicate>
 bool referenceBarrierPath(const llvm::BasicBlock &From,
-                          const llvm::BasicBlock &To, bool Forward) {
+                          const llvm::BasicBlock &To, bool Forward,
+                          Predicate HasBarrier) {
   const llvm::BasicBlock &Witness = Forward ? From : To;
   const llvm::BasicBlock &Covered = Forward ? To : From;
-  auto HasBarrier = [](const llvm::BasicBlock *BB) {
-    return llvm::any_of(*BB, isBarrierCall);
-  };
   llvm::df_iterator_default_set<const llvm::BasicBlock *> Region;
   Region.insert(&Witness);
   if (Forward)
@@ -254,6 +253,9 @@ llvm::Function &generateFunction(llvm::Module &M, std::mt19937 &Rng) {
 
 TEST(MAIRBarrierAnalysis, MatchesPerPairSearchOnRandomGraphs) {
   std::mt19937 Rng(20261113);
+  auto HasBarrier = [](const llvm::BasicBlock *BB) {
+    return llvm::any_of(*BB, isBarrierCall);
+  };
   for (unsigned Round = 0; Round < 300; ++Round) {
     llvm::LLVMContext Ctx;
     llvm::Module M("random", Ctx);
@@ -272,13 +274,68 @@ TEST(MAIRBarrierAnalysis, MatchesPerPairSearchOnRandomGraphs) {
                       Witness.getName() + ", covered " + Covered->getName())
                          .str());
         EXPECT_EQ(BA.hasFwdBarrierPath(Witness, *Covered),
-                  referenceBarrierPath(Witness, *Covered, /*Forward=*/true));
+                  referenceBarrierPath(Witness, *Covered, true, HasBarrier));
         EXPECT_EQ(Fwd[I], BA.hasFwdBarrierPath(Witness, *Covered));
         EXPECT_EQ(BA.hasBwdBarrierPath(*Covered, Witness),
-                  referenceBarrierPath(*Covered, Witness, /*Forward=*/false));
+                  referenceBarrierPath(*Covered, Witness, false, HasBarrier));
         EXPECT_EQ(Bwd[I], BA.hasBwdBarrierPath(*Covered, Witness));
       }
     }
+  }
+}
+
+TEST(MAIRBarrierAnalysis, MixedProfilesAndSlotsMatchPerFactSearch) {
+  std::mt19937 Rng(20261120);
+  BarrierProfile Profile{isBarrierCall, isBarrierCall};
+  MAIRBarrierPolicy Policy(
+      {Profile, Profile},
+      [](const MemoryObject &, const MemoryRegion &) { return 0u; }, false);
+  for (unsigned Round = 0; Round < 100; ++Round) {
+    llvm::LLVMContext Ctx;
+    llvm::Module Module("mixed", Ctx);
+    auto &Function = generateFunction(Module, Rng);
+    llvm::IRBuilder<> Builder(&*Function.getEntryBlock().begin());
+    const llvm::Value *Slots[] = {Builder.CreateAlloca(Builder.getInt32Ty()),
+                                  Builder.CreateAlloca(Builder.getInt32Ty())};
+    llvm::DenseMap<const llvm::BasicBlock *, BarrierSummary> Barriers;
+    llvm::SmallVector<const llvm::BasicBlock *> Covered;
+    for (const auto &Block : Function) {
+      auto &Local = Barriers[&Block];
+      Local.Profiles = Policy.summarize(Rng() % 4);
+      for (const auto *Slot : Slots)
+        if (Rng() % 3 == 0)
+          Local.addSlot(Slot);
+      if (Rng() % 2 == 0)
+        Covered.push_back(&Block);
+    }
+    for (const auto &Witness : Function)
+      for (bool Forward : {true, false}) {
+        auto Results =
+            summarizeBarrierPaths(Witness, Covered, Forward, Policy, Barriers);
+        for (auto Pair : llvm::zip_equal(Covered, Results)) {
+          const auto *Target = std::get<0>(Pair);
+          const auto &Result = std::get<1>(Pair);
+          auto Reaches = [&](auto Predicate) {
+            return referenceBarrierPath(
+                Forward ? Witness : *Target, Forward ? *Target : Witness,
+                Forward, [&](const auto *Block) {
+                  return Predicate(Barriers.find(Block)->second);
+                });
+          };
+          for (unsigned Index = 0; Index < 2; ++Index)
+            EXPECT_EQ(barrierBlocksProfile(Result.Profiles, Index),
+                      Reaches([Index](const auto &Local) {
+                        return barrierBlocksProfile(Local.Profiles, Index);
+                      }));
+          for (const auto *Slot : Slots)
+            EXPECT_EQ(llvm::is_contained(Result.LifetimeSlots, Slot),
+                      Result.Profiles != BarrierKind::Always &&
+                          Reaches([Slot](const auto &Local) {
+                            return llvm::is_contained(Local.LifetimeSlots,
+                                                      Slot);
+                          }));
+        }
+      }
   }
 }
 

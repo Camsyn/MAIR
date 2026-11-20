@@ -2,10 +2,11 @@
 
 #include "MAIR/MAIRInternal.h"
 
-#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/CycleInfo.h"
@@ -19,6 +20,73 @@ using namespace llvm;
 namespace mair {
 
 namespace {
+class StackLifetimes {
+  DenseMap<const Instruction *, BarrierSummary> Sites;
+  DenseMap<const BasicBlock *, BarrierSummary> Blocks;
+
+public:
+  StackLifetimes(Function &F, const MAIRBarrierPolicy &Policy) {
+    if (!Policy.tracksStackLifetimes())
+      return;
+    SmallVector<const AllocaInst *> DynamicSlots;
+    for (BasicBlock &BB : F)
+      for (Instruction &Inst : BB)
+        if (const auto *Slot = dyn_cast<AllocaInst>(&Inst))
+          if (!Slot->isStaticAlloca())
+            DynamicSlots.push_back(Slot);
+    for (BasicBlock &BB : F)
+      for (Instruction &Inst : BB) {
+        const auto *Call = dyn_cast<CallBase>(&Inst);
+        if (!Call)
+          continue;
+        BarrierSummary Markers;
+        auto AddOperand = [&](const Value *Operand) {
+          if (const auto *Slot =
+                  dyn_cast<AllocaInst>(getUnderlyingObject(Operand)))
+            Markers.addSlot(Slot);
+          else if (!isa<PoisonValue>(Operand))
+            Markers = BarrierKind::Always;
+        };
+        if (isa<LifetimeIntrinsic>(Call))
+          AddOperand(Call->getArgOperand(0));
+        if (Call->getIntrinsicID() == Intrinsic::stackrestore)
+          for (const auto *Slot : DynamicSlots)
+            Markers.addSlot(Slot);
+        if (Call->hasInAllocaArgument())
+          for (unsigned Index = 0; Index < Call->arg_size(); ++Index)
+            if (Call->paramHasAttr(Index, Attribute::InAlloca))
+              AddOperand(Call->getArgOperand(Index));
+        if (Markers != BarrierKind::None) {
+          Sites.try_emplace(Call, Markers);
+          auto &Block = Blocks[&BB];
+          Block = Policy.combine(Block, Markers);
+        }
+      }
+  }
+
+  BarrierSummary inBlock(const BasicBlock &BB) const {
+    return Blocks.lookup(&BB);
+  }
+
+  BarrierSummary between(const ProgramPoint &Prev, const ProgramPoint &Next,
+                         const MAIRBarrierPolicy &Policy) const {
+    BarrierSummary Result;
+    if (!Blocks.count(Prev.getBasicBlock()) || Prev.getSite() == Next.getSite())
+      return Result;
+    auto Begin = Prev.isBasicBlockEntrySite() ? Prev.getBasicBlock()->begin()
+                                              : Prev.getAnchor().getIterator();
+    auto End = Next.getAnchor().getIterator();
+    for (const Instruction &Inst : make_range(Begin, End))
+      if (auto It = Sites.find(&Inst); It != Sites.end())
+        Result = Policy.combine(Result, It->second);
+    return Result;
+  }
+
+  BarrierSummary at(const Instruction &Inst) const {
+    return Sites.lookup(&Inst);
+  }
+};
+
 const Instruction *getBarrierRangeStart(const ProgramPoint &PP) {
   return PP.isBasicBlockEntrySite() ? nullptr : &PP.getAnchor();
 }
@@ -135,11 +203,11 @@ const Cycle *iteratedCycleBetween(const BasicBlock &From, const BasicBlock &To,
 // Edges are then added for adjacent program points inside each block and for
 // immediate dominator/post-dominator relationships across blocks. Each edge
 // records the barrier strength for its direction.
-MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
-                           const PostDominatorTree &PDT, const LoopInfo &LI,
-                           MAIRBarrierAnalysisCore &BA,
-                           MAIRBarrierAnalysisCore *LocalBA,
-                           MAIROptimizationConfig Config) {
+MAIRGraph MAIRGraph::buildWithRegisteredPolicy(Function &F,
+                                               const DominatorTree &DT,
+                                               const PostDominatorTree &PDT,
+                                               const LoopInfo &LI,
+                                               MAIROptimizationConfig Config) {
   verifyNaturalLoops(LI);
   MAIRGraph Graph(F, Config);
   Graph.Analyses.bind(DT, PDT, LI);
@@ -170,11 +238,18 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
       DenseMap<const BasicBlock *, SmallVector<ProgramPoint *, 4>>;
   DenseMap<MAIRGraph *, BlockPoints> OrderedPPs;
 
+  const auto &Policy = Config.getBarrierPolicy();
+  StackLifetimes Lifetimes(F, Policy);
+  SmallVector<MAIRBarrierAnalysis<BarrierProfile>, 3> Analyses;
+  DenseMap<const BasicBlock *, BarrierSummary> FwdBlocks, BwdBlocks;
+  for (BarrierProfile Profile : Policy.profiles())
+    Analyses.emplace_back(Profile);
   auto Classify = [&](auto HasBarrier) {
-    if (!HasBarrier(BA))
-      return BarrierKind::None;
-    return !LocalBA || HasBarrier(*LocalBA) ? BarrierKind::Always
-                                            : BarrierKind::MayBeCaptured;
+    uint8_t Mask = 0;
+    for (auto [Index, Analysis] : enumerate(Analyses))
+      if (HasBarrier(Analysis))
+        Mask |= 1u << Index;
+    return Policy.summarize(Mask);
   };
 
   // ===========================================================
@@ -182,12 +257,18 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
   // ===========================================================
   for (BasicBlock &BB : F) {
     MAIRGraph &Scope = ScopeFor(BB);
-    Scope.ForwardBarrier = std::max(
-        Scope.ForwardBarrier,
-        Classify([&](auto &Analysis) { return Analysis.hasFwdBarrier(BB); }));
-    Scope.BackwardBarrier = std::max(
-        Scope.BackwardBarrier,
-        Classify([&](auto &Analysis) { return Analysis.hasBwdBarrier(BB); }));
+    auto BlockLifetimes = Lifetimes.inBlock(BB);
+    auto CacheBlock = [&](auto &Cache, auto &ScopeBarrier, auto HasBarrier) {
+      auto Summary = Policy.combine(Classify(HasBarrier), BlockLifetimes);
+      if (Summary != BarrierKind::None) {
+        ScopeBarrier = Policy.combine(ScopeBarrier, Summary);
+        Cache.try_emplace(&BB, std::move(Summary));
+      }
+    };
+    CacheBlock(FwdBlocks, Scope.ForwardBarrier,
+               [&](auto &Analysis) { return Analysis.hasFwdBarrier(BB); });
+    CacheBlock(BwdBlocks, Scope.BackwardBarrier,
+               [&](auto &Analysis) { return Analysis.hasBwdBarrier(BB); });
     auto &PPsInOneBB = OrderedPPs[&Scope][&BB];
     PPsInOneBB.push_back(&Scope.createBBProgramPoint(BB, true));
     for (Instruction &I : BB)
@@ -242,8 +323,11 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
                    Analysis.isBwdBarrier(Prev.getAnchor())) ||
                   Analysis.hasBwdBarrierBetween(*BB, PrevI, NextI));
         });
-        Scope->addEdge(Prev, Next, PPEdgeKind::Dom, nullptr, Fwd);
-        Scope->addEdge(Next, Prev, PPEdgeKind::PostDom, nullptr, Bwd);
+        auto Slots = Lifetimes.between(Prev, Next, Policy);
+        Scope->addEdge(Prev, Next, PPEdgeKind::Dom, nullptr,
+                       Policy.combine(Fwd, Slots));
+        Scope->addEdge(Next, Prev, PPEdgeKind::PostDom, nullptr,
+                       Policy.combine(Bwd, Slots));
       }
     }
   }
@@ -275,32 +359,29 @@ MAIRGraph MAIRGraph::build(Function &F, const DominatorTree &DT,
     if (const BasicBlock *IPDom = GetIDomInScope(PDT, BB))
       BwdQueries[IPDom].push_back(&BB);
   }
-  using Witness = std::pair<const BasicBlock *, BarrierKind>;
+  using Witness = std::pair<const BasicBlock *, BarrierSummary>;
   auto ClassifyWitnesses = [&](const auto &Queries, bool Forward) {
     DenseMap<const BasicBlock *, Witness> Result;
     for (const auto &[Block, Covered] : Queries) {
-      auto Paths = [&](MAIRBarrierAnalysisCore &Analysis) {
-        if (Forward && Analysis.isFwdBarrier(*Block->getTerminator()))
-          return BitVector(Covered.size(), true);
-        if (Forward)
-          return Analysis.hasFwdBarrierPaths(*Block, Covered);
-        BitVector Barred = Analysis.hasBwdBarrierPaths(Covered, *Block);
-        for (auto [Index, BB] : enumerate(Covered))
-          if (Analysis.isBwdBarrier(*BB->getTerminator()))
-            Barred.set(Index);
-        return Barred;
+      auto AtTerminator = [&](const BasicBlock &BB) {
+        const Instruction &Inst = *BB.getTerminator();
+        return Policy.combine(Classify([&](auto &Analysis) {
+                                return Forward ? Analysis.isFwdBarrier(Inst)
+                                               : Analysis.isBwdBarrier(Inst);
+                              }),
+                              Lifetimes.at(Inst));
       };
-      BitVector Barred = Paths(BA);
-      BitVector LocalBarred;
-      if (LocalBA && Barred.any())
-        LocalBarred = Paths(*LocalBA);
-      for (auto [Index, BB] : enumerate(Covered)) {
-        auto Barrier = BarrierKind::None;
-        if (Barred[Index])
-          Barrier = !LocalBA || LocalBarred[Index] ? BarrierKind::Always
-                                                   : BarrierKind::MayBeCaptured;
-        Result[BB] = {Block, Barrier};
+      BarrierSummary Start = Forward ? AtTerminator(*Block) : BarrierSummary{};
+      if (Start == BarrierKind::Always) {
+        for (const BasicBlock *BB : Covered)
+          Result[BB] = {Block, Start};
+        continue;
       }
+      auto Paths = summarizeBarrierPaths(*Block, Covered, Forward, Policy,
+                                         Forward ? FwdBlocks : BwdBlocks);
+      for (auto [BB, Path] : zip_equal(Covered, Paths))
+        Result[BB] = {
+            Block, Policy.combine(Path, Forward ? Start : AtTerminator(*BB))};
     }
     return Result;
   };

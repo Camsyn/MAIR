@@ -98,6 +98,8 @@ $$
 
 $\Pi_s$ 是该 sanitizer 与 backend 明确支持、且采用相同观测作用域的执行集合；若要比较任意有限前缀或延迟报告，需要另行定义报告时序关系。当前实现中，$\Pi_s$ 只含默认运行时选项与默认编译期开关下的执行；其他选项的适配列为 TODO（`docs/mair-loops.md` 的“适用范围”）。上述包含关系只表达检测保持；避免新增误报、保持原程序行为及其他可观测性质还需要相应约束。此式是变换与物化共同承担的目标，不是由图可达、结构 verifier 或现有测试自动推出的定理。
 
+ASan 面向 sanitizer-unaware 的普通业务代码，应用显式调用公开 API 来 poison/unpoison 的执行超出 $\Pi_s$。普通业务代码经 libc++ `pmr` 容器间接触发库注解时，共享栈或全局缓冲区的 shadow 变化仍待覆盖。对 Clang `-O3` 的 TSan，上式的错误集合排除依赖纯释放屏障分别记录释放前后访问的诊断。
+
 ## 4. 用于优化的带类型图
 
 对选定的 sanitizer 策略 $s$，从 $\mathcal M_f$ 导出辅助图
@@ -110,9 +112,9 @@ $$
 
 Sanitizer 策略还决定访问类型的覆盖关系、Observation 是否可删除、合并或移动，以及哪些边可用于覆盖传播。这些条件彼此独立。例如当前 ASan 策略把读写类型视为同一覆盖级别，当前 TSan 策略使用 $r\preceq_s w\preceq_s rw$；两者都允许移动普通 Observation，并沿两种方向在各自的 barrier 条件下传播覆盖。两者仍需检查区域、属性与执行条件。
 
-barrier 的判断基准是：指令对本 sanitizer 的检测状态（ASan 的 shadow；TSan 的 happens-before、shadow 与线程状态）没有可观察的影响，就不构成相应方向的 barrier；post-dominance 方向还要求它一定把控制流交给后继。当前规则依赖 LLVM 的 `nosync`/`nofree` 属性，保留 ASan 会改写为 shadow 更新的 intrinsic，并按名字放行 SanitizerCoverage 回调。名单与理由见 `docs/mair-loops.md` 的 “Barrier” 一节。
+每条边按方向记录所选策略关心的状态变化。ASan 跟踪相关栈槽的生命周期，并独立判定直接 shadow 更新。TSan 在所有 MAIR 优化级别忽略栈槽生命周期。Clang `-O3` 的 TSan 对所有对象忽略 `free` 原因，其他级别及无 Clang 级别的 `opt` 沿用原规则。同步和反向覆盖所需的控制转移保证独立判定。见证与目标都要按实际访问范围逐边检查。对象分类、注册和验收见[独立 Barrier SPEC](docs/mair-barriers.md)。
 
-记 $E^{\mathrm{cov}}_{f,s}\subseteq E^D_{f,s}\cup E^P_{f,s}$ 为逐边通过当前策略检查的覆盖传播边集。每条边的两端必须属于同层 MAIR，父子图之间没有普通传播边。跨 PP 覆盖可以使用 $(E^{\mathrm{cov}}_{f,s})^+$，但这种可达性**只是候选关系**。只有独立保留的 Observation $o_1$ 对目标 Observation $o_2$ 满足 sanitizer 特定的 $\operatorname{covers}_s(o_1,o_2)$，且相应动态实例的区域与效果确实匹配，$o_1$ 才能作为删除 $o_2$ 的见证。$\operatorname{covers}_s$ 要求 $o_2$ 可删除，并要求区域包含、类型覆盖及属性兼容；$o_1$ 自身不可删除时仍可作为见证。区域包含必须针对被配对的动态实例解释。静态值相同本身不足以跨迭代证明覆盖。
+对于给定的见证 $o_1$ 与目标 $o_2$，记 $E^{\mathrm{cov}}_{f,s}(o_1,o_2)\subseteq E^D_{f,s}\cup E^P_{f,s}$ 为对两者同时开放的覆盖传播边集。每条边的两端必须属于同层 MAIR，跨 PP 覆盖需要在该边集上找到一条从见证到目标的路径。只有独立保留的 Observation $o_1$ 对 $o_2$ 满足 sanitizer 特定的 $\operatorname{covers}_s(o_1,o_2)$，且相应动态实例的区域与效果确实匹配，$o_1$ 才能作为删除 $o_2$ 的见证。$\operatorname{covers}_s$ 要求 $o_2$ 可删除，并要求区域包含、类型覆盖及属性兼容。$o_1$ 自身不可删除时仍可作为见证。区域包含必须针对被配对的动态实例解释。
 
 ## 5. 已实现变换的抽象边界
 
@@ -141,7 +143,7 @@ $n$ 不必是编译期可算的量，可以是运行时值。合法是指：$n$ 
 
 地址也可以是窄下标 $p+c\cdot\operatorname{zext}(i)$：$i=\{S,+,s\}$ 是本循环的 $w$ 位归纳变量，可能回绕；$c$ 循环不变，符号已知且 $|c|(2^w-1)<2^{N-1}$（$N$ 为地址索引宽度）。若 $s=2^q$ 且 $S<2^q$（或 $s=-2^q$ 且 $S\ge 2^w-2^q$），下标在回到 $S$ 之前不回绕，$n$ 次访问恰好访问 $p+c\,(S+k\,s)$（$0\le k<\min(n,2^{w-q})$），因此以 $\min(n,2^{w-q})$ 为 trip count、步长 $c\,s$ 的区域精确代表它们。其余起点、步长不是 $\pm 2^q$、符号扩展或 $c$ 不满足条件时，回绕后的足迹不是一个递推的前缀，不得用整个 $2^w$ 窗口代替，只能证明不回绕（此时地址本就是仿射的）或拒绝。具体条件见 [循环结构说明](docs/mair-loops.md) 的“窄下标回环访问”。
 
-**对象边界消除（ObjectBoundsElimination，CLI 名称 `obe`，显式开启）。** 若 sanitizer 声明对象 $B$ 的前 $N$ 个字节在整个运行期间的任何访问都不会被报告（信任对象），且能证明 $o$ 可删除、在其 PP 的每次动态实例 $d$ 中都有 $\llbracket\ell_o\rrbracket_{\eta_d}\subseteq[B,B+N)$，则可删除 $o$。删除不需要见证 Observation：$o$ 的事件在 $\operatorname{Run}_s$ 下本来就不产生错误。区域包含针对 PP 处的值证明，对所有到达该 site 的执行成立，因而不依赖 guard。默认没有信任对象，该 pass 不改变任何 Observation，默认流水线也不含它。当前只有 ASan 在 `-mair-asan-obe` 下提供信任对象：大小精确（不可被其他定义替换）的常量全局，它们不会被 init-order 检查、用户 poison 或容器注解 poison。TSan 不检查越界，不提供信任对象。可变全局与堆对象不满足前提（用户 poison、容器注解、释放与并发 use-after-free），不在范围内。规则、证明方法与度量见 `docs/mair-object-bounds.md`。
+**对象边界消除（ObjectBoundsElimination，CLI 名称 `obe`，显式开启）。** 若 sanitizer 声明对象 $B$ 的前 $N$ 个字节在整个运行期间的任何访问都不会被报告（信任对象），且能证明 $o$ 可删除、在其 PP 的每次动态实例 $d$ 中都有 $\llbracket\ell_o\rrbracket_{\eta_d}\subseteq[B,B+N)$，则可删除 $o$。删除不需要见证 Observation：$o$ 的事件在 $\operatorname{Run}_s$ 下本来就不产生错误。区域包含针对 PP 处的值证明，对所有到达该 site 的执行成立，因而不依赖 guard。默认没有信任对象，该 pass 不改变任何 Observation，默认流水线也不含它。当前只有 ASan 在 `-mair-asan-obe` 下提供信任对象：大小精确（不可被其他定义替换）的常量全局，在 §3 的应用契约内，它们的界内字节不会被 init-order 检查或容器注解 poison。TSan 不检查越界，不提供信任对象。可变全局与堆对象不满足前提（容器注解、释放与并发 use-after-free），不在范围内。规则、证明方法与度量见 `docs/mair-object-bounds.md`。
 
 以上是当前 MAIR graph pass 的范围。
 

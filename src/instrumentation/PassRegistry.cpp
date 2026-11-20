@@ -569,8 +569,8 @@ void addSanitizerForClang(ModulePassManager &MPM, OptimizationLevel Level) {
   mair::ClangMAIRMode Mode;
   if (Level == OptimizationLevel::O0)
     Mode = mair::ClangMAIRMode::Disabled;
-  else if (AddSanitizer == addAsanToMPM && Level == OptimizationLevel::O3)
-    Mode = mair::ClangMAIRMode::ASanO3;
+  else if (Level == OptimizationLevel::O3)
+    Mode = mair::ClangMAIRMode::O3;
   else {
     AddSanitizer(MPM, Level);
     return;

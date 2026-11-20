@@ -1,4 +1,4 @@
-; RUN: env MAIR=1 %clang -asan -O1 -mllvm -asan-opt=false -mllvm -asan-instrumentation-with-call-threshold=0 -S -emit-llvm %s -o - | FileCheck %s --implicit-check-not='call void @__asan_load4('
+; RUN: env MAIR=1 %clang -asan -O1 -mllvm -asan-opt=false -mllvm -asan-use-stack-safety=false -mllvm -asan-instrumentation-with-call-threshold=0 -S -emit-llvm %s -o - | FileCheck %s --implicit-check-not='call void @__asan_load4('
 
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -30,8 +30,8 @@ define i32 @captured(i64 %index) sanitize_address {
   ret i32 %sum
 }
 
-; Another thread cannot change this alloca's shadow through the release.
-define i32 @local(i64 %index) sanitize_address {
+; The four checked bytes belong to this private alloca.
+define i32 @local() sanitize_address {
 ; CHECK-LABEL: define {{.*}} @local(
 ; CHECK: call void @__asan_load4(
 ; CHECK-NEXT: {{.*}}load i32,
@@ -42,7 +42,7 @@ define i32 @local(i64 %index) sanitize_address {
 ; CHECK-NOT: call void @__asan_load4(
 ; CHECK: ret i32
   %buf = alloca [8 x i32], align 16
-  %ptr = getelementptr [8 x i32], ptr %buf, i64 0, i64 %index
+  %ptr = getelementptr [8 x i32], ptr %buf, i64 0, i64 1
   call void @fill(ptr %buf)
   %first = load i32, ptr %ptr, align 4
   fence release
@@ -129,7 +129,7 @@ define i32 @local_shadow_argument(ptr %shadow, i64 %index) sanitize_address {
 
 ; The only writable argument is the ordinary stack slot being checked.
 ; The call may change its contents while preserving the slot and its shadow.
-define i32 @local_argmem_call(i64 %index) sanitize_address {
+define i32 @local_argmem_call() sanitize_address {
 ; CHECK-LABEL: define {{.*}} @local_argmem_call(
 ; CHECK: call void @__asan_load4(
 ; CHECK: load i32, ptr %ptr,
@@ -137,7 +137,7 @@ define i32 @local_argmem_call(i64 %index) sanitize_address {
 ; CHECK: load i32, ptr %ptr,
 ; CHECK: ret i32
   %slot = alloca [8 x i32], align 16
-  %ptr = getelementptr [8 x i32], ptr %slot, i64 0, i64 %index
+  %ptr = getelementptr [8 x i32], ptr %slot, i64 0, i64 1
   call void @fill(ptr %slot)
   %first = load i32, ptr %ptr, align 4
   %value = call i32 @update_arg(ptr %slot)

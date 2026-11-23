@@ -20,79 +20,16 @@ using namespace llvm;
 
 namespace mair {
 
-const BarrierFact *BarrierSummary::findFact(const Value *Slot) const {
-  for (const BarrierFact &Fact : Facts)
-    if (Fact.Slot == Slot)
-      return &Fact;
-  return nullptr;
-}
-
 bool BarrierSummary::add(BarrierCause More) {
   if (isAlways() || (Causes | More) == Causes)
     return false;
   if (any(More & BarrierCause::Always)) {
     Causes = BarrierCause::Always;
-    Facts.clear();
+    Fact = false;
   } else {
     Causes |= More;
   }
   return true;
-}
-
-static FactState joinState(FactState Left, FactState Right) {
-  return Left == Right ? Left : FactState::Unknown;
-}
-
-bool BarrierSummary::addFact(const Value *Slot, FactState State) {
-  if (isAlways())
-    return false;
-  for (BarrierFact &Fact : Facts)
-    if (Fact.Slot == Slot) {
-      FactState Joined = joinState(Fact.State, State);
-      if (Joined == Fact.State)
-        return false;
-      Fact.State = Joined;
-      return true;
-    }
-  Facts.push_back({Slot, State});
-  return true;
-}
-
-bool BarrierSummary::add(const BarrierSummary &Other) {
-  bool Changed = add(Other.Causes);
-  for (const BarrierFact &Fact : Other.Facts)
-    Changed |= addFact(Fact.Slot, Fact.State);
-  return Changed;
-}
-
-bool BarrierSummary::addSequential(const BarrierSummary &Later) {
-  bool Changed = add(Later.Causes);
-  if (isAlways())
-    return Changed;
-  for (const BarrierFact &Fact : Later.Facts) {
-    auto It = llvm::find_if(
-        Facts, [&](const BarrierFact &Into) { return Into.Slot == Fact.Slot; });
-    if (It == Facts.end()) {
-      Facts.push_back(Fact);
-      Changed = true;
-    } else if (It->State != Fact.State) {
-      It->State = Fact.State;
-      Changed = true;
-    }
-  }
-  return Changed;
-}
-
-BarrierSummary BarrierSummary::growth(const BarrierSummary &Now,
-                                      const BarrierSummary &Before) {
-  BarrierSummary Delta;
-  Delta.add(Now.Causes & ~Before.Causes);
-  for (const BarrierFact &Fact : Now.Facts) {
-    const BarrierFact *Have = Before.findFact(Fact.Slot);
-    if (!Have || Have->State != Fact.State)
-      Delta.addFact(Fact.Slot, Fact.State);
-  }
-  return Delta;
 }
 
 static AtomicOrdering getSuccessOrdering(const Instruction &I) {
@@ -149,17 +86,38 @@ BarrierCause classifyBarrier(const Instruction &I, SyncDirection Sync) {
 
 MAIRBarrierSites::MAIRBarrierSites(const Function &F,
                                    const MAIRBarrierPolicy &Policy) {
-  for (const BasicBlock &BB : F)
+  for (const BasicBlock &BB : F) {
+    UnmatchedEvents Events;
+    BarrierCause ForwardCauses = BarrierCause::None;
+    BarrierCause BackwardCauses = BarrierCause::None;
+    // The reductions below cancel, so a block that starts and ends a lifetime
+    // leaves nothing behind. A block summary answers for every path through
+    // the block, including the one that stops between the two markers, so it
+    // keeps them apart instead.
+    bool AnyOpen = false;
+    bool AnyClose = false;
     for (const Instruction &I : BB) {
-      Site S{Policy.classify(I, /*Forward=*/true),
-             Policy.classify(I, /*Forward=*/false)};
-      if (S.Forward.isNone() && S.Backward.isNone())
-        continue;
-      Site &Block = Blocks[&BB];
-      Block.Forward.addSequential(S.Forward);
-      Block.Backward.addSequential(S.Backward);
-      Sites.try_emplace(&I, std::move(S));
+      BarrierEffect Forward = Policy.classify(I, /*Forward=*/true);
+      BarrierEffect Backward = Policy.classify(I, /*Forward=*/false);
+      // The events belong to the instruction, not to a direction.
+      UnmatchedEvents Own;
+      Own.append(Forward);
+      Site S{Forward, BarrierSummary(Forward.Causes, blocks(Own, true)),
+             BarrierSummary(Backward.Causes, blocks(Own, false))};
+      Events.append(Forward);
+      AnyOpen |= Forward.Opens > 0 || Forward.PersistentOpen;
+      AnyClose |= Forward.Closes > 0;
+      ForwardCauses |= Forward.Causes;
+      BackwardCauses |= Backward.Causes;
+      if (!S.Forward.isNone() || !S.Backward.isNone())
+        Sites.try_emplace(&I, std::move(S));
     }
+    if (ForwardCauses != BarrierCause::None ||
+        BackwardCauses != BarrierCause::None || AnyOpen || AnyClose)
+      Blocks.try_emplace(&BB, Site{{},
+                                   BarrierSummary(ForwardCauses, AnyClose),
+                                   BarrierSummary(BackwardCauses, AnyOpen)});
+  }
 }
 
 const BarrierSummary &MAIRBarrierSites::none() {
@@ -182,12 +140,21 @@ const BarrierSummary &MAIRBarrierSites::inBlock(const BasicBlock &BB,
 BarrierSummary
 MAIRBarrierSites::in(iterator_range<BasicBlock::const_iterator> Range,
                      bool Forward) const {
-  BarrierSummary Result;
-  if (Range.empty() || inBlock(*Range.begin()->getParent(), Forward).isNone())
-    return Result;
-  for (const Instruction &I : Range)
-    Result.addSequential(at(I, Forward));
-  return Result;
+  // A block summary may cancel a start with an end, so only its absence says
+  // that the range holds nothing: a sub-range can still end a lifetime that
+  // the block as a whole leaves open.
+  if (Range.empty() || !Blocks.contains(Range.begin()->getParent()))
+    return BarrierSummary();
+  UnmatchedEvents Events;
+  BarrierCause Causes = BarrierCause::None;
+  for (const Instruction &I : Range) {
+    auto It = Sites.find(&I);
+    if (It == Sites.end())
+      continue;
+    Events.append(It->second.Effect);
+    Causes |= It->second.get(Forward).getCauses();
+  }
+  return BarrierSummary(Causes, blocks(Events, Forward));
 }
 
 // Which barriers can run between the witness and the observation it covers.
@@ -285,10 +252,7 @@ MAIRBarrierSites::paths(const BasicBlock &Witness,
     // direction, and before anything that follows it in the backward one, so
     // in both cases its fact for a slot is the later one.
     BarrierSummary Out =
-        Forward ? BarrierSummary::sequence(Reaching[Block],
-                                           inBlock(*Block, Forward))
-                : BarrierSummary::sequence(inBlock(*Block, Forward),
-                                           Reaching[Block]);
+        BarrierSummary::combine(Reaching[Block], inBlock(*Block, Forward));
     BarrierSummary Delta = BarrierSummary::growth(Out, Sent[Block]);
     if (Delta.isNone())
       continue;

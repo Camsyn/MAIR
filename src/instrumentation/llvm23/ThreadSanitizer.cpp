@@ -217,11 +217,13 @@ struct XsanThreadSanitizer : public ThreadSanitizer {
 // later one up to a release, a later one for an earlier one back to an
 // acquire. Fiber switches, ignores and annotations are TSan interface calls,
 // which are not nosync. See "Barrier" in docs/mair-loops.md.
-static mair::BarrierSummary classifyTsanBarrier(const Instruction &I,
-                                                bool Forward) {
-  // TSan does not observe stack lifetimes, so it records no barrier facts.
-  return mair::classifyBarrier(I, Forward ? mair::SyncDirection::Release
-                                          : mair::SyncDirection::Acquire);
+static mair::BarrierEffect classifyTsanBarrier(const Instruction &I,
+                                               bool Forward) {
+  // TSan does not observe stack lifetimes, so it records no events.
+  mair::BarrierEffect Effect;
+  Effect.Causes = mair::classifyBarrier(
+      I, Forward ? mair::SyncDirection::Release : mair::SyncDirection::Acquire);
+  return Effect;
 }
 
 // TSan reports a use after free mainly as a race with the free, and Clang's

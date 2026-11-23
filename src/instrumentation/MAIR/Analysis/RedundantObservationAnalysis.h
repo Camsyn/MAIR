@@ -43,11 +43,8 @@ class RedundantObservationInfo {
 
   /// The closed cycles and the barrier restriction of an observation, with
   /// the restriction reduced to the barriers on the enabled edges so that
-  /// objects alike in this graph share a relation. Two objects that match
-  /// different facts, such as the markers of two stack slots, differ in the
-  /// slot of their key.
-  using RelationKey =
-      std::tuple<uint64_t, uint8_t, uint8_t, const llvm::Value *, bool>;
+  /// objects alike in this graph share a relation.
+  using RelationKey = std::tuple<uint64_t, uint8_t, bool>;
 
   llvm::DenseMap<const ProgramPoint *, unsigned> PointIndex;
   std::vector<const ProgramPoint *> Points;
@@ -58,10 +55,7 @@ class RedundantObservationInfo {
   llvm::BitVector IsSource;
   /// The barrier causes and facts on the enabled edges.
   BarrierCause EdgeCauses = BarrierCause::None;
-  /// The slots of the facts that block an object on some enabled edge, and
-  /// whether an unnamed blocking fact is among them.
-  llvm::SmallPtrSet<const llvm::Value *, 8> EdgeFactSlots;
-  bool EdgeHasUnnamedFact = false;
+  bool EdgeHasFacts = false;
   std::map<RelationKey, Reachability> Relations;
 
   uint64_t closedCycles(const Observation &Obs) const;

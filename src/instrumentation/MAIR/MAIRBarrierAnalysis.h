@@ -8,6 +8,7 @@
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Instruction.h"
 
+#include <algorithm>
 #include <type_traits>
 
 namespace llvm {
@@ -37,89 +38,94 @@ enum class BarrierCause : uint8_t {
 };
 LLVM_ENABLE_BITMASK_ENUMS_IN_NAMESPACE();
 
-/// What the last fact a policy recorded for a slot says about the coverage
-/// that runs from the earlier program point to the later one. A policy names
-/// the slot a barrier can affect; the core keeps, for each slot, the last
-/// such fact of a range, because an earlier fact for the same slot no longer
-/// describes the state at the later point.
-enum class FactState : uint8_t {
-  /// The later point is no worse observed than the earlier one, whatever the
-  /// earlier one reported.
-  Clear = 0,
-  /// The later point may be observed differently from the earlier one.
-  Blocks = 1,
-  /// Two paths reached the later point with different last facts, so either
-  /// may hold.
-  Unknown = 2
+/// What one instruction contributes under a policy: its causes in one
+/// direction, and its paired events. The core only cancels a pair: an open
+/// that a later close matches leaves nothing behind, and what remains is an
+/// unmatched open or close. ASan records the lifetime markers of a stack
+/// slot this way. Clang emits such markers nested, so the markers of a
+/// function pair without interleaving and counting them suffices.
+struct BarrierEffect {
+  BarrierCause Causes = BarrierCause::None;
+  /// Events that a close may match.
+  unsigned Opens = 0;
+  /// Events that match an earlier open.
+  unsigned Closes = 0;
+  /// An open that no close can match, such as one from llvm.stackrestore,
+  /// which unpoisons whatever dynamic allocas are still live.
+  bool PersistentOpen = false;
 };
 
-/// The state a policy records for one slot. A fact that names no slot, with a
-/// null \p Slot, is one whose slot the policy could not identify; unlike a
-/// named fact, no object can rule it out.
-struct BarrierFact {
-  const llvm::Value *Slot = nullptr;
-  FactState State = FactState::Blocks;
+/// The unmatched events of a contiguous range, in program order.
+struct UnmatchedEvents {
+  unsigned Opens = 0;
+  unsigned Closes = 0;
+  bool PersistentOpen = false;
 
-  friend bool operator==(const BarrierFact &Left, const BarrierFact &Right) {
-    return Left.Slot == Right.Slot && Left.State == Right.State;
+  /// Append \p Effect. A close matches an open that came before it.
+  void append(const BarrierEffect &Effect) {
+    unsigned Matched = std::min(Opens, Effect.Closes);
+    Opens -= Matched;
+    Closes += Effect.Closes - Matched;
+    Opens += Effect.Opens;
+    PersistentOpen |= Effect.PersistentOpen;
   }
-  friend bool operator!=(const BarrierFact &Left, const BarrierFact &Right) {
-    return !(Left == Right);
+
+  bool operator==(const UnmatchedEvents &Other) const {
+    return Opens == Other.Opens && Closes == Other.Closes &&
+           PersistentOpen == Other.PersistentOpen;
   }
 };
 
-/// The barriers between two program points: their causes, and the facts a
-/// policy attaches to them. The core merges facts and asks the policy which
-/// of them restrict an object; only the policy that records a fact knows what
-/// it means. ASan, for example, records the stack lifetime markers of a slot.
+/// The barriers between two program points: their causes, and whether the
+/// policy recorded an event that an object may not cross. The core only
+/// merges the flag and asks the policy which objects it restricts; only the
+/// policy that records an event knows what it means.
 class BarrierSummary {
   BarrierCause Causes = BarrierCause::None;
-  llvm::SmallVector<BarrierFact, 2> Facts;
-
-  const BarrierFact *findFact(const llvm::Value *Slot) const;
+  bool Fact = false;
 
 public:
   BarrierSummary() = default;
-  BarrierSummary(BarrierCause Causes) { add(Causes); }
+  BarrierSummary(BarrierCause Causes, bool Fact = false)
+      : Causes(Causes), Fact(Fact) {}
 
   BarrierCause getCauses() const { return Causes; }
-  /// The facts of the range, one per slot, in the order the slots first
-  /// appeared.
-  llvm::ArrayRef<BarrierFact> getFacts() const { return Facts; }
-  bool hasFacts() const { return !Facts.empty(); }
-  bool isNone() const { return Causes == BarrierCause::None && Facts.empty(); }
+  /// Whether the range holds an unmatched event that the objects the policy
+  /// names may not cross.
+  bool hasFact() const { return Fact; }
+  bool isNone() const { return Causes == BarrierCause::None && !Fact; }
   bool isAlways() const { return Causes == BarrierCause::Always; }
 
   /// Add barriers; return whether this summary changed. Always absorbs every
   /// other cause and fact.
   bool add(BarrierCause More);
-  /// Record a fact for \p Slot. Two facts of one instruction for the same
-  /// slot combine, since either may be the one that decides.
-  bool addFact(const llvm::Value *Slot, FactState State);
-  /// Combine the barriers of two paths to the same point: a slot that one
-  /// path leaves clear and the other blocks is unknown.
-  bool add(const BarrierSummary &Other);
-  /// Append the barriers of a later range: its fact for a slot replaces the
-  /// earlier one, which the later point no longer sees.
-  bool addSequential(const BarrierSummary &Later);
+  /// Combine the barriers of two paths to the same point.
+  bool add(const BarrierSummary &Other) {
+    bool Changed = add(Other.Causes);
+    if (Other.Fact && !Fact) {
+      Fact = true;
+      Changed = true;
+    }
+    return Changed;
+  }
   static BarrierSummary combine(BarrierSummary Left,
                                 const BarrierSummary &Right) {
     Left.add(Right);
     return Left;
   }
-  static BarrierSummary sequence(BarrierSummary Before,
-                                 const BarrierSummary &After) {
-    Before.addSequential(After);
-    return Before;
-  }
   /// The part of \p Now that \p Before does not have, for propagating what
   /// a block newly contributes to its successors.
   static BarrierSummary growth(const BarrierSummary &Now,
-                               const BarrierSummary &Before);
+                               const BarrierSummary &Before) {
+    BarrierSummary Delta(Now.Causes & ~Before.Causes);
+    if (Now.Fact && !Before.Fact)
+      Delta.Fact = true;
+    return Delta;
+  }
 
   friend bool operator==(const BarrierSummary &Left,
                          const BarrierSummary &Right) {
-    return Left.Causes == Right.Causes && llvm::equal(Left.Facts, Right.Facts);
+    return Left.Causes == Right.Causes && Left.Fact == Right.Fact;
   }
   friend bool operator!=(const BarrierSummary &Left,
                          const BarrierSummary &Right) {
@@ -127,52 +133,19 @@ public:
   }
 };
 
-/// Which of an object's facts a policy's barriers can affect.
-enum class FactScope : uint8_t {
-  /// None of them. A heap or global object never lies in a stack slot.
-  None = 0,
-  /// The facts of the object's own slot, and the facts that name no slot.
-  OwnSlot = 1,
-  /// Every fact. An object of unknown root may lie in any slot.
-  All = 2
-};
-
-/// What a policy answers about the facts of a barrier.
-struct FactPolicy {
-  FactScope Scope = FactScope::All;
-  /// Whether a fact that names no slot restricts the object. A stackrestore,
-  /// for example, reaches only the dynamic allocas, so it leaves a static
-  /// stack object alone.
-  bool Unnamed = true;
-};
-
 /// The barriers that the observations of one memory object cannot cross.
 struct BarrierRestriction {
   /// The causes that the object does not ignore. Always is among them.
   BarrierCause Blocked =
       BarrierCause::Sync | BarrierCause::Free | BarrierCause::Always;
-  /// Which facts restrict the object, and \p Slot, its own slot, for
-  /// FactScope::OwnSlot.
-  FactScope Facts = FactScope::All;
-  const llvm::Value *Slot = nullptr;
-  bool UnnamedFactsRestrict = true;
+  /// Whether the policy's events restrict this object. The policy decides
+  /// what an event means, so this is all the core knows about them.
+  bool FactsRestrict = true;
 
   bool admits(const BarrierSummary &Barrier) const {
     if (any(Barrier.getCauses() & Blocked))
       return false;
-    if (Facts == FactScope::None)
-      return true;
-    for (const BarrierFact &Fact : Barrier.getFacts()) {
-      // A fact that leaves the later point no worse observed never stops the
-      // coverage.
-      if (Fact.State == FactState::Clear)
-        continue;
-      bool Restricts = Facts == FactScope::All ||
-                       (Fact.Slot ? Fact.Slot == Slot : UnnamedFactsRestrict);
-      if (Restricts)
-        return false;
-    }
-    return true;
+    return !(FactsRestrict && Barrier.hasFact());
   }
 };
 
@@ -180,10 +153,10 @@ struct BarrierRestriction {
 /// Objects ignore causes by the generic rules on BarrierCause; \p AlsoIgnores
 /// adds the causes that a sanitizer knows an object to ignore as well.
 struct MAIRBarrierPolicy {
-  using Classifier = BarrierSummary (*)(const llvm::Instruction &I,
-                                        bool Forward);
+  using Classifier = BarrierEffect (*)(const llvm::Instruction &I,
+                                       bool Forward);
   using ObjectRule = BarrierCause (*)(const MemoryObject &Object);
-  using FactRule = FactPolicy (*)(const MemoryObject &Object);
+  using FactRule = bool (*)(const MemoryObject &Object);
 
   /// The barriers of an instruction in one direction: forward for an earlier
   /// witness, backward for a later one. Null means no barriers.
@@ -195,11 +168,11 @@ struct MAIRBarrierPolicy {
   /// Whether every object may be reachable from another thread.
   bool AssumeCaptured = false;
 
-  BarrierSummary classify(const llvm::Instruction &I, bool Forward) const {
-    return Classify ? Classify(I, Forward) : BarrierSummary();
+  BarrierEffect classify(const llvm::Instruction &I, bool Forward) const {
+    return Classify ? Classify(I, Forward) : BarrierEffect{};
   }
-  FactPolicy factsRestrict(const MemoryObject &Object) const {
-    return FactsRestrict ? FactsRestrict(Object) : FactPolicy{};
+  bool factsRestrict(const MemoryObject &Object) const {
+    return !FactsRestrict || FactsRestrict(Object);
   }
 
   /// A policy whose barriers are those of \p Trait. With a different
@@ -218,18 +191,18 @@ private:
     return Forward ? Trait::isForwardBarrier(I) : Trait::isBackwardBarrier(I);
   }
   template <class Trait, class LocalTrait>
-  static BarrierSummary classifyByTraits(const llvm::Instruction &I,
-                                         bool Forward) {
+  static BarrierEffect classifyByTraits(const llvm::Instruction &I,
+                                        bool Forward) {
     if (!isBarrierOf<Trait>(I, Forward)) {
       if constexpr (!std::is_same_v<Trait, LocalTrait>)
-        return isBarrierOf<LocalTrait>(I, Forward) ? BarrierCause::Always
-                                                   : BarrierCause::None;
-      return BarrierCause::None;
+        return {isBarrierOf<LocalTrait>(I, Forward) ? BarrierCause::Always
+                                                    : BarrierCause::None};
+      return {BarrierCause::None};
     }
     if constexpr (!std::is_same_v<Trait, LocalTrait>)
       if (!isBarrierOf<LocalTrait>(I, Forward))
-        return BarrierCause::Sync;
-    return BarrierCause::Always;
+        return {BarrierCause::Sync};
+    return {BarrierCause::Always};
   }
 };
 
@@ -271,6 +244,8 @@ BarrierCause classifyBarrier(const llvm::Instruction &I, SyncDirection Sync);
 /// classified once in each direction; queries combine the results.
 class MAIRBarrierSites {
   struct Site {
+    /// The events of the instruction, kept to reduce a range as a whole.
+    BarrierEffect Effect;
     BarrierSummary Forward, Backward;
     const BarrierSummary &get(bool IsForward) const {
       return IsForward ? Forward : Backward;
@@ -280,6 +255,15 @@ class MAIRBarrierSites {
   llvm::DenseMap<const llvm::BasicBlock *, Site> Blocks;
 
   static const BarrierSummary &none();
+  /// Whether the unmatched events of a range stop coverage in one direction.
+  /// Forward, an earlier witness cannot represent a later access once the
+  /// range closes a lifetime that was open at the witness. Backward, a later
+  /// witness cannot represent an earlier access once the range leaves a
+  /// lifetime open, or unpoisons dynamic allocas with llvm.stackrestore.
+  static bool blocks(const UnmatchedEvents &Events, bool Forward) {
+    return Forward ? Events.Closes > 0
+                   : Events.Opens > 0 || Events.PersistentOpen;
+  }
 
 public:
   MAIRBarrierSites(const llvm::Function &F, const MAIRBarrierPolicy &Policy);

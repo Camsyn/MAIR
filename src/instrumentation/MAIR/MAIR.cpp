@@ -85,18 +85,8 @@ static void printBarrier(raw_ostream &OS, const BarrierSummary &Barrier) {
       OS << Separator << "free";
     OS << ")";
   }
-  for (const BarrierFact &Fact : Barrier.getFacts()) {
-    OS << " fact(";
-    if (Fact.Slot)
-      printValueName(OS, *Fact.Slot);
-    else
-      OS << "?";
-    if (Fact.State == FactState::Clear)
-      OS << ",clear";
-    else if (Fact.State == FactState::Unknown)
-      OS << ",unknown";
-    OS << ")";
-  }
+  if (Barrier.hasFact())
+    OS << " fact(?)";
 }
 
 static void printEdgeList(raw_ostream &OS, ArrayRef<ProgramPointEdge> Edges) {
@@ -558,15 +548,8 @@ MemoryObject::getBarrierRestriction(const MAIRBarrierPolicy &Policy) const {
   BarrierCause Blocked =
       ((BarrierCause::Sync | BarrierCause::Free) & ~Ignored) |
       BarrierCause::Always;
-  FactPolicy Facts = Policy.factsRestrict(*this);
-  // Without a root there is no slot to match, so every fact restricts.
-  const Value *Slot = nullptr;
-  if (Facts.Scope == FactScope::OwnSlot)
-    Slot = getAllocationRoot();
-  if (Facts.Scope == FactScope::OwnSlot && !Slot)
-    Facts.Scope = FactScope::All;
   return Restriction.emplace(
-      BarrierRestriction{Blocked, Facts.Scope, Slot, Facts.Unnamed});
+      BarrierRestriction{Blocked, Policy.factsRestrict(*this)});
 }
 
 MemoryObject &MAIRGraph::getOrCreateMemoryObject(const Value &Base) {

@@ -139,11 +139,11 @@ periodic 回退的起点若是外层循环的 AddRec，`SCEVExprConverter` 不�
 
 例如，ASan 可在 `lifetime.end` 时 poison 栈槽，此前的检查不能代表随后对该槽的访问。能否把两次访问合为一次检查，取决于中间指令可能改变什么，以及该变化是否影响实际检查的字节。
 
-sanitizer 通过 `MAIROptimizationConfig::setBarrierPolicy` 注册 `MAIRBarrierPolicy`，其中包括：指令分类函数（按方向给出 `Sync`、`Free`、`Always` 原因，以及按槽命名的事实）、追加可无视原因的对象规则、事实作用域规则和捕获假设。核心按时间顺序合成同一槽的事实（后者覆盖前者），在路径汇合处取并，含义由策略决定，因此 sanitizer 能在核心之外增加自己的屏障。`MAIRGraph::build<Trait>` 是策略的简写：单 trait 的屏障是 `Always`，双 trait 中只属于共享 trait 的屏障是 `Sync`（未被捕获的对象无视它），只属于局部 trait 的屏障是 `Always`。
+sanitizer 通过 `MAIROptimizationConfig::setBarrierPolicy` 注册 `MAIRBarrierPolicy`，其中包括：指令分类函数（按方向给出 `Sync`、`Free`、`Always` 原因，以及成对的 `start`/`end` 事件）、追加可无视原因的对象规则、事件限制哪些对象的规则和捕获假设。核心在连续区间内把 `end` 与先前的 `start` 配对抵消，在路径汇合处只取并集，含义由策略决定，因此 sanitizer 能在核心之外增加自己的屏障。`MAIRGraph::build<Trait>` 是策略的简写：单 trait 的屏障是 `Always`，双 trait 中只属于共享 trait 的屏障是 `Sync`（未被捕获的对象无视它），只属于局部 trait 的屏障是 `Always`。
 
-每条 Dom、PostDom 边独立记录 `BarrierSummary`，dump 中写作 `barrier(sync,free)`、`barrier(always)`、`fact(%slot)`，不阻断的末态写作 `fact(%slot,clear)`，路径末态不定的写作 `fact(%slot,unknown)`。区块遍历按函数中的块顺序进行，同一输入的 dump 可复现。能否跨过只取决于访问的内存对象（以及事实命名的槽），同一对象的所有访问结论相同。见证和被覆盖访问必须能通过同一条路径。如果一个方向受限，另一个方向仍可提供合法见证。图简化保留受限边的端点，以免同点合并丢失边界。
+每条 Dom、PostDom 边独立记录 `BarrierSummary`，dump 中写作 `barrier(sync,free)`、`barrier(always)`、`fact(?)`。区块遍历按函数中的块顺序进行，同一输入的 dump 可复现。能否跨过只取决于访问的内存对象，同一对象的所有访问结论相同。见证和被覆盖访问必须能通过同一条路径。如果一个方向受限，另一个方向仍可提供合法见证。图简化保留受限边的端点，以免同点合并丢失边界。
 
-ROE 按（关闭的循环，被阻断的原因，事实作用域与自身槽）建立可达表，图中处境相同的对象共用一张表；带自身槽的对象数量不超过图中被标记的栈槽数。
+ROE 按（关闭的循环，被阻断的原因，事件是否限制对象）建立可达表，图中处境相同的对象共用一张表。
 
 `MemoryObject` 从指针追溯到唯一分配根，区分栈、堆、全局和未知对象。堆根使用 FAM 的 `TargetLibraryInfo` 判定分配函数。`select` 和 PHI 合计最多检查 16 个输入，多根或来源不明按未知处理。栈对象和新分配的堆对象按需调用 `PointerMayBeCaptured` 并缓存结论，返回指针也计为捕获。TSan 注册 `AssumeCaptured=true`，省去捕获分析。
 
@@ -161,14 +161,14 @@ ROE 按（关闭的循环，被阻断的原因，事实作用域与自身槽）�
 - 这两个属性的来源：intrinsic 的默认属性（`DefaultAttrsIntrinsic`，`llvm/include/llvm/IR/Intrinsics.td`）；`memory(none)` 且不是 convergent 推出 `nosync`，只读推出 `nofree`（`inferAttributesFromOthers`）；FunctionAttrs 对精确定义的推断，遇到未知调用、inline asm、非 unordered 原子或跨线程 fence 就不推。`BuildLibCalls` 不给库函数设 `nosync`。没有找到带 `nosync` 却会同步的调用；属性推断错了在 LLVM 里本就是 UB。sanitizer 的接口函数都是没有属性的外部声明，因此都是 barrier，包括 `__asan_poison_*`/`__asan_unpoison_*`、`__sanitizer_annotate_contiguous_container`、`__sanitizer_annotate_double_ended_contiguous_container`、`__sanitizer_start_switch_fiber`、`__tsan_acquire`/`__tsan_release`、`__tsan_mutex_*`、`__tsan_switch_to_fiber`、`__tsan_ignore_thread_*`、`Annotate*`。
 - 各类对象跨过同步与释放的回归见 `test/MAIR/TestCases/asan/mair-stack-global-call-barriers.ll`。
 
-**栈生命周期。** ASan 把它作为自己的屏障：每个生命周期标记在边上附加一个事实，记录范围内该槽的最后一个事件。在合法执行中，由某个 alloca 派生的指针只访问该 alloca 的字节，因此栈对象只受命名它自己槽的标记限制，访问之间隔着别的局部变量的作用域不阻断优化；`Unknown` 对象可能落在任意槽，受所有事实限制；`stackrestore` 只影响动态 alloca。事实记录末态而不是出现：`end` 让后方更不可访问，阻断正向，其后的 `start` 让后方又至少一样可访问，重新开放正向；反向对称，`start` 阻断反向、其后的 `end` 重新开放；`inalloca` 两向都阻断。堆和全局对象不受限制。TSan 不记录这类事实。
+**栈生命周期。** ASan 把它作为自己的屏障：`lifetime.start` 记为一次打开，`lifetime.end` 记为一次关闭，`stackrestore` 记为一次不会被关闭的打开。MAIR 不记录槽：Clang 发出的标记严格嵌套，因此在一个连续区间内一个 `end` 抵消先前一个 `start`，未配对的 `end` 阻断正向（它关闭了较早点仍打开的生命周期），未配对的 `start` 阻断反向（较晚点仍有生命周期打开）。一个作用域因此相互抵消：`a = p[i]; { ... } b = p[i]` 中两次访问看到相同的生命周期状态，一次检查即可覆盖两者。`end` 后 `start`（同一槽重建）两者都不配对，两向都阻断；`inalloca` 调用同理。跨块的 `start`/`end` 不抵消，块级汇总也按“块内是否出现过事件”保守处理，因此循环里的成对标记仍会阻止跨循环移动。堆和全局对象不受限制，栈和 `Unknown` 对象受限制。TSan 不记录这类事件。
 
-- `llvm.lifetime.start` 和 `llvm.lifetime.end` 对应 use-after-scope 的 unpoison 和 poison，各附加一个按槽命名的事实，槽同时用于 dump 和对象匹配。
-- `llvm.stackrestore` 保守关联函数内所有动态栈槽。带 `inalloca` 参数的调用关联参数栈槽。无法解析的槽记为未知槽，阻断所有栈对象和根未知的对象。
+- `llvm.lifetime.start` 和 `llvm.lifetime.end` 对应 use-after-scope 的 unpoison 和 poison，各记为一次打开和关闭。
+- `llvm.stackrestore` 记为一次不会被关闭的打开，因此只阻断反向。带 `inalloca` 参数的调用各记一次关闭和一次打开，两向都阻断。
 
 逐一核对了 ASan 处理的其他 intrinsic（`FunctionStackPoisoner::visitIntrinsicInst`、`getInterestingMemoryOperands`、`instrumentMemIntrinsic`）：`localescape` 只影响栈帧布局；`masked.*`、`vp.*` 是访问本身；memintrinsic 改写成 `__asan_mem*`，只检查不改 shadow；`get_dynamic_area_offset`、`asan.check.memaccess` 由 ASan 自己生成。动态 alloca 在 `alloca` 指令处 poison，不是调用。TSan 在各级均忽略栈生命周期。ASan 下，两侧访问之间的 `end` 只使较晚的检查不再适合代表较早的访问，`start` 反之。见[后端策略](mair-barriers.md#sanitizer-策略)。
 
-ASan 即使关闭 use-after-scope 仍把这些标记作为屏障。`test/MAIR/TestCases/asan/mair-object-lifetime.ll` 对照同槽单侧标记、同槽 `end` 后 `start`、异槽作用域、未知别名及私有堆分配。`MAIRBarrierObject.SlotLifetimeReachesJoinAndEnclosingLoops` 检查分支路径及内外层循环。
+ASan 即使关闭 use-after-scope 仍把这些标记作为屏障。`test/MAIR/TestCases/asan/mair-object-lifetime.ll` 对照一个作用域、单侧 `end`、`end` 后 `start`、跨块的两条路径、未知别名及私有堆分配。`MAIRBarrierObject.EndBetweenIndexedReadsBlocksForward` 检查变址读取之间子区间的归约，`SlotLifetimeReachesJoinAndEnclosingLoops` 检查分支路径及内外层循环。
 
 **规则 3（启发式，名字白名单）**：SanitizerCoverage 在插桩点调用的回调 `__sanitizer_cov_trace_*`、`__sanitizer_cov_load*`、`__sanitizer_cov_store*`，对两个 sanitizer 在两个方向都不是 barrier，并视作一定返回（`mair::isSanitizerCoverageCallback`，`src/instrumentation/MAIR/MAIRBarrierAnalysis.cpp`）。
 

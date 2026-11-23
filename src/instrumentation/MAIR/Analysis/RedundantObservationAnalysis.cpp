@@ -24,31 +24,16 @@ BarrierRestriction
 RedundantObservationInfo::restrictionOf(const Observation &Obs) const {
   BarrierRestriction Restriction = Obs.getBarrierRestriction();
   Restriction.Blocked &= EdgeCauses;
-  // Only a fact that some edge carries and that blocks can stop an object.
-  switch (Restriction.Facts) {
-  case FactScope::None:
-    break;
-  case FactScope::All:
-    if (EdgeFactSlots.empty() && !EdgeHasUnnamedFact)
-      Restriction.Facts = FactScope::None;
-    break;
-  case FactScope::OwnSlot:
-    if (!EdgeFactSlots.contains(Restriction.Slot) &&
-        !(Restriction.UnnamedFactsRestrict && EdgeHasUnnamedFact))
-      Restriction.Facts = FactScope::None;
-    break;
-  }
+  // Only an edge that carries a fact can stop the object.
+  Restriction.FactsRestrict &= EdgeHasFacts;
   return Restriction;
 }
 
 RedundantObservationInfo::RelationKey
 RedundantObservationInfo::relationKey(const Observation &Obs) const {
   BarrierRestriction Restriction = restrictionOf(Obs);
-  const bool OwnSlot = Restriction.Facts == FactScope::OwnSlot;
   return {closedCycles(Obs), static_cast<uint8_t>(Restriction.Blocked),
-          static_cast<uint8_t>(Restriction.Facts),
-          OwnSlot ? Restriction.Slot : nullptr,
-          OwnSlot && Restriction.UnnamedFactsRestrict};
+          Restriction.FactsRestrict};
 }
 
 // Only a deletable observation can be covered, and only by another
@@ -209,14 +194,7 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
         Closed = uint64_t(1) << CycleIndex;
       }
       Result.EdgeCauses |= Barrier.getCauses();
-      for (const BarrierFact &Fact : Barrier.getFacts()) {
-        if (Fact.State == FactState::Clear)
-          continue;
-        if (Fact.Slot)
-          Result.EdgeFactSlots.insert(Fact.Slot);
-        else
-          Result.EdgeHasUnnamedFact = true;
-      }
+      Result.EdgeHasFacts |= Barrier.hasFact();
       Result.Predecessors[Result.PointIndex.lookup(&Edge.getNode())].push_back(
           {Index, Closed, Barrier});
     }

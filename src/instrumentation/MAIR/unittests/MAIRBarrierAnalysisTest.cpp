@@ -24,8 +24,10 @@ bool isBarrierCall(const llvm::Instruction &I) {
          Call->getCalledFunction()->getName() == "barrier";
 }
 
-BarrierSummary classifyBarrierCall(const llvm::Instruction &I, bool) {
-  return isBarrierCall(I) ? BarrierCause::Always : BarrierCause::None;
+BarrierEffect classifyBarrierCall(const llvm::Instruction &I, bool) {
+  BarrierEffect Effect;
+  Effect.Causes = isBarrierCall(I) ? BarrierCause::Always : BarrierCause::None;
+  return Effect;
 }
 
 // The path queries for single blocks, in the order of the program: forward
@@ -303,23 +305,21 @@ bool callsFunction(const llvm::Instruction &I, llvm::StringRef Name) {
          Call->getCalledFunction()->getName() == Name;
 }
 
-FactPolicy restrictsEveryObject(const MemoryObject &) {
-  return {FactScope::All, /*Unnamed=*/true};
-}
+bool restrictsEveryObject(const MemoryObject &) { return true; }
 
 // Calls to @sync, @free and @always have the cause of their name; @fact adds
 // only a fact that the policy attaches meaning to.
-BarrierSummary classifyNamedCall(const llvm::Instruction &I, bool) {
-  BarrierSummary Barrier;
+BarrierEffect classifyNamedCall(const llvm::Instruction &I, bool) {
+  BarrierEffect Effect;
   if (callsFunction(I, "sync"))
-    Barrier.add(BarrierCause::Sync);
+    Effect.Causes |= BarrierCause::Sync;
   if (callsFunction(I, "free"))
-    Barrier.add(BarrierCause::Free);
+    Effect.Causes |= BarrierCause::Free;
   if (callsFunction(I, "always"))
-    Barrier.add(BarrierCause::Always);
+    Effect.Causes |= BarrierCause::Always;
   if (callsFunction(I, "fact"))
-    Barrier.addFact(nullptr, FactState::Blocks);
-  return Barrier;
+    ++Effect.Closes;
+  return Effect;
 }
 
 TEST(MAIRBarrierAnalysis, CausesAndFactsMatchPerFactSearch) {
@@ -368,7 +368,8 @@ TEST(MAIRBarrierAnalysis, CausesAndFactsMatchPerFactSearch) {
                     Reaches(Calling("sync")));
           EXPECT_EQ(any(Result.getCauses() & BarrierCause::Free),
                     Reaches(Calling("free")));
-          EXPECT_EQ(Result.hasFacts(), Reaches(Calling("fact")));
+          // A fact closes only the forward direction.
+          EXPECT_EQ(Result.hasFact(), Forward && Reaches(Calling("fact")));
         }
       }
   }

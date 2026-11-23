@@ -59,7 +59,7 @@ witness:
   br i1 %finish, label %exit, label %header
 ```
 
-假设只针对环。单条可能不返回的指令（可能 `exit` 或抛异常的调用）不在假设之内，仍由各 sanitizer 的 barrier trait 处理。
+假设只针对环。单条可能不返回的指令（可能 `exit` 或抛异常的调用）不在假设之内，目前也不作为反向屏障，见下文的 TODO。
 
 barrier 也要考虑重复执行：被覆盖的一端所在块如果能在不经过见证块的情况下再次执行，它自己块内的 barrier 就落在见证和被覆盖访问之间，同样阻断这条边（`MAIRBarrierAnalysisCore::hasBarrierPath`，`src/instrumentation/MAIR/MAIRBarrierAnalysis.cpp`）。
 
@@ -101,9 +101,9 @@ sanitizer 编译还会多一行 `select`，在优化之后统计 lowering 去向
 
 统计汇总按函数首次出现的顺序遍历各函数的 pass visits，以 pass 标签首次出现的位置决定行顺序；不是全局事件时间顺序。汇总阶段一次累计，保持 ordinal、字段顺序及只含 `in` 的行，全零行不打印。
 
-循环按方向汇总本层及子循环内 LLVM 指令阻断的 barrier profile。导出 Observation 后仍保留摘要。提升、下沉和周期合并要求当前访问所属的 profile 在两个方向都可通过。周期合并还要按合并后的访问范围重查一次。`barrier(always)` 阻断所有 profile。
+循环按方向汇总本层及子循环内指令的 barrier 原因和事实。导出 Observation 后仍保留摘要。提升、下沉和周期合并要求访问的内存对象在两个方向都能跨过摘要。合并只改区域，不改对象，因此不必重查。`barrier(always)` 阻断所有对象。
 
-提升到 preheader 要求来源块支配循环的每个 exiting block，即任何出口都只能在来源块执行之后走到（`MAIRLoopInfo::canHoistToPreheader`，`src/instrumentation/MAIR/Analysis/LoopAnalysis.cpp`）。这个条件蕴含“来源块后支配 preheader”。反过来，控制流可以不经过来源块就离开内层循环，再从外层循环绕回来。没有出口的循环改为要求来源块支配每个 latch。不满足条件的访问仍可用“来源执行过”的 guard 下沉到唯一出口。多出口循环需要在每条出口边放带 guard 的副本并改写 CFG，尚未实现。ASan 和 TSan 都允许沿 PostDom 边传播覆盖，前提是后面的检查一定会执行。ASan 的反向 barrier 因此还包括可能抛异常或不返回的调用。原子访问仍然不能搬。
+提升到 preheader 要求来源块支配循环的每个 exiting block，即任何出口都只能在来源块执行之后走到（`MAIRLoopInfo::canHoistToPreheader`，`src/instrumentation/MAIR/Analysis/LoopAnalysis.cpp`）。这个条件蕴含“来源块后支配 preheader”。反过来，控制流可以不经过来源块就离开内层循环，再从外层循环绕回来。没有出口的循环改为要求来源块支配每个 latch。不满足条件的访问仍可用“来源执行过”的 guard 下沉到唯一出口。多出口循环需要在每条出口边放带 guard 的副本并改写 CFG，尚未实现。ASan 和 TSan 都允许沿 PostDom 边传播覆盖。可能抛异常或不返回的调用目前不算反向 barrier，它的检查因此可能落在一次提前退出之后；见下文的 TODO。原子访问仍然不能搬。
 
 带“来源访问执行过”条件的下沉，以本次循环调用的 preheader 为 guard 重置位置。嵌套循环的下一次调用不会继承上一次调用的 true 状态。整树统一生成物化计划，统一 prepare/apply；完成后整树都进入 consumed 状态。
 
@@ -139,37 +139,36 @@ periodic 回退的起点若是外层循环的 AddRec，`SCEVExprConverter` 不�
 
 例如，ASan 可在 `lifetime.end` 时 poison 栈槽，此前的检查不能代表随后对该槽的访问。能否把两次访问合为一次检查，取决于中间指令可能改变什么，以及该变化是否影响实际检查的字节。
 
-sanitizer 通过 `MAIROptimizationConfig::setBarrierPolicy` 一起注册各个 profile 的正向和反向指令判定、按 `(MemoryObject, MemoryRegion)` 选择 profile 的函数，以及捕获假设。每项注册最多包含八个 profile，只有一个时省略选择函数。选择应只依赖稳定的对象属性和当前访问区域。同一对象上的四字节访问和越过对象末端的八字节访问可以选择不同的 profile。`MAIRGraph::build<Trait>` 和 `MAOpt<Trait>` 的单 trait 注册适用于所有对象，双 trait 形式按捕获属性选择。
+sanitizer 通过 `MAIROptimizationConfig::setBarrierPolicy` 注册 `MAIRBarrierPolicy`，其中包括：指令分类函数（按方向给出 `Sync`、`Free`、`Always` 原因，以及任意事实）、追加可无视原因的对象规则、事实规则和捕获假设。核心只对事实做并集，含义由策略决定，因此 sanitizer 能在核心之外增加自己的屏障。`MAIRGraph::build<Trait>` 是策略的简写：单 trait 的屏障是 `Always`，双 trait 中只属于共享 trait 的屏障是 `Sync`（未被捕获的对象无视它），只属于局部 trait 的屏障是 `Always`。
 
-每条 Dom、PostDom 边独立记录被阻断的 profile。图中的 `barrier(profiles=N)` 是十进制位掩码，第 0 位对应第一项注册。`barrier(always)` 表示所有 profile 均受限。见证和被覆盖访问必须能通过同一条路径。如果一个方向受限，另一个方向仍可提供合法见证。图简化保留受限边的端点，以免同点合并丢失边界。
+每条 Dom、PostDom 边独立记录 `BarrierSummary`，dump 中写作 `barrier(sync,free)`、`barrier(always)`、`fact(%slot)`。区块遍历按函数中的块顺序进行，同一输入的 dump 可复现。能否跨过只取决于访问的内存对象，同一对象的所有访问结论相同。见证和被覆盖访问必须能通过同一条路径。如果一个方向受限，另一个方向仍可提供合法见证。图简化保留受限边的端点，以免同点合并丢失边界。
 
-ROE 按实际查询的 profile 建立可达表。某个对象的访问若受不同条件边约束，用来消除其他访问的见证会留在原处。这保证后续 ROE 和移动仍保有合法见证。例如连续两次八字节读之后有一次四字节读，如果只有四字节 profile 无法跨过前两次读之间的调用，调用后仍须留有一次能覆盖这四个字节的检查。公共移动也按各分支的实际访问及共同点输出的对齐分别检查受限边。
+ROE 按（关闭的循环，对象的限制）建立可达表，图中处境相同的对象共用一张表。
 
-`MemoryObject` 从指针追溯到唯一分配根，区分栈、堆、全局和未知对象。堆根使用 LLVM 的分配函数判定。`select` 和 PHI 合计最多检查 16 个输入，多根或来源不明按未知处理。栈对象和新分配的堆对象按需调用 `PointerMayBeCaptured` 并缓存结论，返回指针也计为捕获。TSan 在 `setBarrierPolicy` 注册时指定 `AssumeCaptured=true`，省去重复的捕获分析。
+`MemoryObject` 从指针追溯到唯一分配根，区分栈、堆、全局和未知对象。堆根使用 FAM 的 `TargetLibraryInfo` 判定分配函数。`select` 和 PHI 合计最多检查 16 个输入，多根或来源不明按未知处理。栈对象和新分配的堆对象按需调用 `PointerMayBeCaptured` 并缓存结论，返回指针也计为捕获。TSan 注册 `AssumeCaptured=true`，省去捕获分析。
 
 **基准**：一条调用对本 sanitizer 的检测状态没有可观察的影响，就不算 barrier。
 
 - ASan 的状态是 shadow：调用不 free，不 poison 或 unpoison，也不能经同步看到别的线程做的这些事。
 - TSan 观察 happens-before、shadow 和线程状态。释放可能在 shadow 中留下标记，是否据此阻断覆盖取决于优化级别。同步、fiber 切换和 ignore 状态仍按原规则判定。
-- 反向还要求调用一定返回（`isGuaranteedToTransferExecutionToSuccessor`，即 `willreturn` 且 `nounwind`）：后面的检查要代表前面的访问，就必须执行到。
+- TODO：反向覆盖依赖后面的检查执行到，所以可能提前退出的指令本应阻断。目前不阻断：`classifyBarrier` 不产生 `Always`，TSan 的 `loop_nosync_nofree` 这类循环因此也会汇总。等到有必须区分它的实际例子再实现。
 
-**同一条边可以有多种阻断原因。** 优化只有在当前访问可越过该方向上的每一种原因时才能进行。
+**同一条边可以有多种阻断原因。** 只有访问的对象能无视该方向上的每一种原因时，才能进行优化。
 
-- `sync`。可能同步的调用（缺少 `nosync`）双向阻断，包括 `memory(read)` 调用。对于原子指令和 fence，ASan 对 acquire 和 release 均双向阻断。TSan 对 release 正向阻断，对 acquire 反向阻断。TSan 的同步规则适用于提交给 MAIR 的所有对象。
-- `free`。可能写内存且没有 `nofree` 的调用可能释放已有堆存储。通常只有整段位于普通栈槽或精确定义全局内的访问可忽略这一原因，未捕获的堆对象也受限。Clang `-O3` 的 TSan 对所有对象双向忽略释放原因。调用若还可能同步，或反向覆盖时无法保证执行到后继，相关方向仍受阻。函数级 `memory(read)` 足以排除释放，`nofree` 本身仍允许写内存。
-- ASan 对普通栈槽、精确定义的全局和确定私有的新堆分配，允许跨纯同步操作。要求能证明整个访问在分配内，目前检查常量偏移和长度。动态偏移、跨末端、TLS、可替换全局及未知对象采用保守规则。开启初始化顺序插桩时，带动态初始化标记的全局也采用保守规则。应用主动 poison/unpoison 超出普通业务代码的检测保持契约。TODO：libc++ `pmr` 容器使用栈或全局缓冲区时，库注解仍可能间接改变 shadow，并经同步发布给其他线程。
+- `sync`。可能同步的调用（缺少 `nosync`）双向阻断，包括 `memory(read)` 调用。对于原子指令和 fence，ASan 对 acquire 和 release 均双向阻断，TSan 对 release 正向阻断、对 acquire 反向阻断。明确未被捕获的对象无视它。ASan 的栈对象和全局对象也无视它：init-order 检查只在模块构造函数里 poison 全局，早于任何用户函数。TSan 视所有对象为可能被捕获。
+- `free`。既非只读又缺少 `nofree` 的调用。栈和全局对象无视它，Clang `-O3` 的 TSan 让所有对象无视它。
+- 不透明调用就是 `sync` 加 `free`。`nosync nofree` 的调用不是 barrier，无论它写什么内存。TODO：经 `__asan_poison_memory_region` 或 libc++ 容器注解改变栈或全局缓冲区的情形尚未处理（`asanAlsoIgnores`）。
 - 这两个属性的来源：intrinsic 的默认属性（`DefaultAttrsIntrinsic`，`llvm/include/llvm/IR/Intrinsics.td`）；`memory(none)` 且不是 convergent 推出 `nosync`，只读推出 `nofree`（`inferAttributesFromOthers`）；FunctionAttrs 对精确定义的推断，遇到未知调用、inline asm、非 unordered 原子或跨线程 fence 就不推。`BuildLibCalls` 不给库函数设 `nosync`。没有找到带 `nosync` 却会同步的调用；属性推断错了在 LLVM 里本就是 UB。sanitizer 的接口函数都是没有属性的外部声明，因此都是 barrier，包括 `__asan_poison_*`/`__asan_unpoison_*`、`__sanitizer_annotate_contiguous_container`、`__sanitizer_annotate_double_ended_contiguous_container`、`__sanitizer_start_switch_fiber`、`__tsan_acquire`/`__tsan_release`、`__tsan_mutex_*`、`__tsan_switch_to_fiber`、`__tsan_ignore_thread_*`、`Annotate*`。
-- ASan 对可能直接改写 shadow 的调用双向阻断所有对象。`captures(none)` 允许 callee 在借用期间 poison 对象。`memory(argmem: readwrite)` 的可写指针实参也可能直接指向 shadow，即使有 `nofree` 仍需保留检查。
-- 对写入仅限 `argmem` 的普通调用，若每个可写指针实参都能追溯到普通栈分配，ASan 可排除直接写 shadow，随后按访问对象检查同步和释放。检查 libc `free` 也遵循这一原则。其调用具有更宽的内存效果，仍可能因直接写 shadow 受阻。真实入口回归见 `test/MAIR/TestCases/asan/mair-stack-global-call-barriers.ll`。
+- 各类对象跨过同步与释放的回归见 `test/MAIR/TestCases/asan/mair-stack-global-call-barriers.ll`。
 
-**栈生命周期。** ASan 注册 `TrackStackLifetimes`，在正向和反向边上标出可能改变生命周期的栈槽。边上槽的并集也传给外层循环。观察范围完全落在不同分配内时可越过，同槽或无法排除别名时阻断。
+**栈生命周期。** ASan 把它作为自己的屏障：每个生命周期标记在边上附加一个事实。若能确认访问落在某个槽内，ASan 可静态判定它合法；不能确认落在该槽的访问也无法对应到结束该槽的标记，因此任何标记都限制栈对象和 `Unknown` 对象，不论标记的是哪个槽。事实按方向生效：`end` 让后方更不可访问，只阻断正向；`start` 和 `stackrestore` 让后方更可访问，只阻断反向；`inalloca` 两向都阻断。堆和全局对象不受限制。TSan 不记录这类事实。
 
-- `llvm.lifetime.start` 和 `llvm.lifetime.end` 关联其操作数栈槽，对应 use-after-scope 的 unpoison 和 poison。
-- `llvm.stackrestore` 保守关联函数内所有动态栈槽。带 `inalloca` 参数的调用关联参数栈槽。无法解析受影响的槽时保守阻断。
+- `llvm.lifetime.start` 和 `llvm.lifetime.end` 对应 use-after-scope 的 unpoison 和 poison，各附加一个事实，槽只用于 dump。
+- `llvm.stackrestore` 保守关联函数内所有动态栈槽。带 `inalloca` 参数的调用关联参数栈槽。无法解析的槽记为未知槽，阻断所有栈对象和根未知的对象。
 
-逐一核对了 ASan 处理的其他 intrinsic（`FunctionStackPoisoner::visitIntrinsicInst`、`getInterestingMemoryOperands`、`instrumentMemIntrinsic`）：`localescape` 只影响栈帧布局；`masked.*`、`vp.*` 是访问本身；memintrinsic 改写成 `__asan_mem*`，只检查不改 shadow；`get_dynamic_area_offset`、`asan.check.memaccess` 由 ASan 自己生成。动态 alloca 在 `alloca` 指令处 poison，不是调用。TSan 在各级均忽略单纯的栈槽生命周期变化。因此只隔着 `lifetime.end/start` 的同槽访问可按通常的覆盖条件合并。见[后端策略](mair-barriers.md#sanitizer-策略)。
+逐一核对了 ASan 处理的其他 intrinsic（`FunctionStackPoisoner::visitIntrinsicInst`、`getInterestingMemoryOperands`、`instrumentMemIntrinsic`）：`localescape` 只影响栈帧布局；`masked.*`、`vp.*` 是访问本身；memintrinsic 改写成 `__asan_mem*`，只检查不改 shadow；`get_dynamic_area_offset`、`asan.check.memaccess` 由 ASan 自己生成。动态 alloca 在 `alloca` 指令处 poison，不是调用。TSan 在各级均忽略栈生命周期。ASan 下，两侧访问之间的 `end` 只使较晚的检查不再适合代表较早的访问，`start` 反之。见[后端策略](mair-barriers.md#sanitizer-策略)。
 
-ASan 即使关闭 use-after-scope 仍跟踪这些标记。`test/MAIR/TestCases/asan/mair-object-lifetime.ll` 对照同槽、异槽、未知别名及私有堆分配。`MAIRBarrierObject.SlotLifetimeReachesJoinAndEnclosingLoops` 检查分支路径及内外层循环。
+ASan 即使关闭 use-after-scope 仍把这些标记作为屏障。`test/MAIR/TestCases/asan/mair-object-lifetime.ll` 对照同槽、异槽、未知别名及私有堆分配。`MAIRBarrierObject.SlotLifetimeReachesJoinAndEnclosingLoops` 检查分支路径及内外层循环。
 
 **规则 3（启发式，名字白名单）**：SanitizerCoverage 在插桩点调用的回调 `__sanitizer_cov_trace_*`、`__sanitizer_cov_load*`、`__sanitizer_cov_store*`，对两个 sanitizer 在两个方向都不是 barrier，并视作一定返回（`mair::isSanitizerCoverageCallback`，`src/instrumentation/MAIR/MAIRBarrierAnalysis.cpp`）。
 
@@ -177,15 +176,15 @@ ASan 即使关闭 use-after-scope 仍跟踪这些标记。`test/MAIR/TestCases/a
 - 该规则假定回调返回，且不同步、不 free、不改 shadow。自定义回调也需满足这些条件。仓内 libFuzzer 的弃用入口 `__sanitizer_cov_trace_pc`、`__sanitizer_cov_trace_pc_guard` 和 `__sanitizer_cov_trace_pc_guard_init` 会调用 `exit(1)`，因此跨这些入口做反向覆盖缺少返回保证（`src/runtime/lib/fuzzer/FuzzerTracePC.cpp`）。
 - 用白名单，不用“`__sanitizer_` 前缀加排除表”。这个前缀下有状态影响的函数很多，还会随 compiler-rt 增加：容器注解、`__sanitizer_copy_contiguous_container_annotations`、fiber 切换、`__sanitizer_syscall_pre/post_*`（TSan 里做 acquire/release 和范围访问）、`__sanitizer_unaligned_load/store*`（TSan 里记录访问）等。排除表漏掉一项会漏报，白名单漏掉一项只是少一些优化。其他 `__sanitizer_*`（包括 `__sanitizer_cov_dump` 这类非插桩点回调）、`__asan_*`、`__tsan_*`、`__ubsan_handle_*` 都仍按规则 1 判断，即都是 barrier。
 
-ASan 对 `assume`、`prefetch`、`stacksave` 和 `experimental.noalias.scope.decl` 显式放行本地 shadow 写入检查。纯算术和只读 intrinsic 的内存效果可排除直接写 shadow。对共享对象还要检查同步，反向覆盖还要求控制流确定到达后继。LLVM 23 为 `sideeffect`、`pseudoprobe`、`launder.invariant.group` 和部分 `va_*` 声明了保守的内存副作用。ASan 按实际属性判断，这些调用可使范围汇总留在循环内。
+intrinsic 按其属性分类。多数 intrinsic 声明为 `DefaultAttrsIntrinsic`，带 `nosync nofree`，因此 `assume`、`prefetch`、`stacksave` 等都不是 barrier。少数声明了保守副作用的（`sideeffect`、`launder.invariant.group`、部分 `va_*`）仍按属性阻断。反向覆盖还要求控制流确定到达后继。
 
 测试：
 
 - `test/MAIR/TestCases/tsan/mair-barrier-calls.c`：smax、fma、assume、lifetime（加推断为 `nosync nofree willreturn` 的用户函数）的循环汇总成 range；外部调用的循环逐次记录；`-fsanitize=fuzzer-no-link` 下 `sum_cmp` 也汇总。
 - `test/MAIR/TestCases/tsan/mair-sync-barriers.ll` 对照 Clang `-O1/-O2/-O3` 下纯释放调用两侧的记录，并单独核对同步和可能提前退出的调用。
-- `test/MAIR/TestCases/{tsan,asan}/mair-barrier-attributes.ll` 覆盖调用属性和 sancov 回调。透明调用带 `nosync nofree nounwind willreturn`，ASan 用例只通过已知的栈实参写入。去掉 `willreturn` 后，正向可通过，反向覆盖和循环汇总受限。
+- `test/MAIR/TestCases/{tsan,asan}/mair-barrier-attributes.ll` 覆盖调用属性和 sancov 回调。透明调用带 `nosync nofree nounwind willreturn`，ASan 用例只通过已知的栈实参写入。带 `willreturn` 与否目前结果相同：可能不返回的指令不算反向屏障。
 - `test/MAIR/TestCases/tsan/mair-race-barrier-calls.c`：带 smax 的循环汇总后，与其中一次迭代的竞争仍报告。
-- `test/MAIR/TestCases/asan/mair-barrier-calls.c` 对同一个 `nosync nofree` 函数传入两种写指针。传入栈变量时整个循环只检查一次，传入未知指针时逐次检查。`mair-sync-barriers.ll` 对照缺少 `nofree` 的普通调用两侧私有和共享对象的实际检查数。
+- `test/MAIR/TestCases/asan/mair-barrier-calls.c` 对同一个 `nosync nofree` 函数传入两种写指针，两种情况下整个循环都只检查一次。`mair-sync-barriers.ll` 对照缺少 `nofree` 的普通调用两侧私有和共享对象的实际检查数。
 - `test/MAIR/TestCases/asan/mair-barrier-runtime.c`：跨 `lifetime.end` 的 use-after-scope、跨容器注解的 container-overflow 仍报告。
 - `test/MAIR/TestCases/asan/mair-sync-handoff.c` 编译发布与消费的 C 用例，要求 `consume` 在成功的 acquire 之后检查并读取 `*p`。
 
@@ -445,5 +444,5 @@ MAIR 以默认运行时选项和默认编译期开关为检测保持目标。ASa
 - `src/instrumentation/MAIR/unittests`：图边界、方向 barrier、整树生命周期和 guard 物化回归。其中 `KeepsAccessCoveredOnlyInALaterIteration`、`EliminatesInvariantAccessCoveredInALaterIteration`、`IrreducibleCyclesAreOptimizedWithinOneIteration`、`CountsBarriersOfAnEndpointThatRunsAgain`、`DoesNotHoistAnAccessTheLoopCanExitWithout` 对应上面几条规则。
 - `src/instrumentation/MAIR/unittests/RandomizedSoundnessTest.cpp`：随机生成带嵌套循环和不可归约环的函数，随机执行，要求每次写都有同地址、中间无 barrier 的 Observation，且每个 Observation 都有这样的写。
 - `test/MAIR/TestCases/asan/mair-nonterminating-loop.ll`：终止假设下，ASan 的检查只留在后支配者处。
-- `test/MAIR/TestCases/asan/mair-may-not-return.c`：ASan 的检查不会落到可能不返回的调用之后。`mair-nonterminating-loop.ll` 同时说明 PostDom 覆盖对 ASan 生效。
+- `test/MAIR/TestCases/asan/mair-may-not-return.c`：记录当前行为，即可能不返回的调用之后仍可放置覆盖先前访问的检查。`mair-nonterminating-loop.ll` 同时说明 PostDom 覆盖对 ASan 生效。
 - `test/MAIR/TestCases/asan/mair-atomic.cpp`：两个互相覆盖的原子读只留第一个的检查。

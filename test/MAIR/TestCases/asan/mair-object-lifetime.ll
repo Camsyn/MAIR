@@ -1,6 +1,7 @@
 ; RUN: env MAIR=1 %clang -asan -O1 -mllvm -asan-opt=false -mllvm -asan-use-stack-safety=false -mllvm -asan-instrumentation-with-call-threshold=0 -S -emit-llvm %s -o - | FileCheck %s --implicit-check-not='call void @__asan_load4('
 
 target triple = "x86_64-unknown-linux-gnu"
+declare void @llvm.lifetime.start.p0(ptr)
 declare void @llvm.lifetime.end.p0(ptr)
 declare void @borrow(ptr captures(none))
 declare noalias ptr @malloc(i64)
@@ -26,21 +27,23 @@ define i32 @unbounded_private_stack(i64 %index) sanitize_address {
   ret i32 %sum
 }
 
-; An end poisons the slot, so the later check covers the earlier read. A
-; marker on any slot restricts every stack object: an access that cannot be
-; attributed to a slot cannot rule the marker out.
-define i32 @distinct_slots() sanitize_address {
+; A scope between the reads begins and ends the lifetime of another slot. In
+; a defined execution %addr points into %live, so the markers cannot change
+; what it reports: one check covers both reads.
+define i32 @distinct_slots(i64 %index) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @distinct_slots(
-; CHECK: load volatile i32
 ; CHECK: call void @__asan_load4(
 ; CHECK: load volatile i32
-  %live = alloca i32
+; CHECK: load volatile i32
+  %live = alloca [8 x i32]
   %other = alloca i32
+  %addr = getelementptr i32, ptr %live, i64 %index
   call void @borrow(ptr %live)
+  %first = load volatile i32, ptr %addr
+  call void @llvm.lifetime.start.p0(ptr %other)
   call void @borrow(ptr %other)
-  %first = load volatile i32, ptr %live
   call void @llvm.lifetime.end.p0(ptr %other)
-  %second = load volatile i32, ptr %live
+  %second = load volatile i32, ptr %addr
   ret i32 %second
 }
 
@@ -54,6 +57,44 @@ define i32 @same_slot() sanitize_address {
   call void @borrow(ptr %slot)
   %first = load volatile i32, ptr %slot
   call void @llvm.lifetime.end.p0(ptr %slot)
+  %second = load volatile i32, ptr %slot
+  ret i32 %second
+}
+
+; The slot's lifetime ends and starts again between the reads, so the end is
+; not the last event: the later check covers the earlier read.
+define i32 @same_slot_restarted() sanitize_address {
+; CHECK-LABEL: define {{.*}} @same_slot_restarted(
+; CHECK: load volatile i32
+; CHECK: call void @__asan_load4(
+; CHECK: load volatile i32
+  %slot = alloca i32
+  call void @borrow(ptr %slot)
+  %first = load volatile i32, ptr %slot
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  %second = load volatile i32, ptr %slot
+  ret i32 %second
+}
+
+; A start and a later end on the way to the later read leave the end as the
+; last event, so the later check covers the earlier read.
+define i32 @end_is_last() sanitize_address {
+; CHECK-LABEL: define {{.*}} @end_is_last(
+; CHECK: load volatile i32
+; CHECK: call void @__asan_load4(
+; CHECK: load volatile i32
+  %slot = alloca i32
+  call void @borrow(ptr %slot)
+  %first = load volatile i32, ptr %slot
+  br label %restart
+restart:
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  br label %finish
+finish:
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  br label %later
+later:
   %second = load volatile i32, ptr %slot
   ret i32 %second
 }

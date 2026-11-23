@@ -303,7 +303,9 @@ bool callsFunction(const llvm::Instruction &I, llvm::StringRef Name) {
          Call->getCalledFunction()->getName() == Name;
 }
 
-bool restrictsEveryObject(const MemoryObject &) { return true; }
+FactPolicy restrictsEveryObject(const MemoryObject &) {
+  return {FactScope::All, /*Unnamed=*/true};
+}
 
 // Calls to @sync, @free and @always have the cause of their name; @fact adds
 // only a fact that the policy attaches meaning to.
@@ -316,7 +318,7 @@ BarrierSummary classifyNamedCall(const llvm::Instruction &I, bool) {
   if (callsFunction(I, "always"))
     Barrier.add(BarrierCause::Always);
   if (callsFunction(I, "fact"))
-    Barrier.addFact(nullptr);
+    Barrier.addFact(nullptr, FactState::Blocks);
   return Barrier;
 }
 

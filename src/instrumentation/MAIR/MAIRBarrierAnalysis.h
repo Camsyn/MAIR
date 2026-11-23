@@ -5,7 +5,6 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Instruction.h"
 
@@ -38,39 +37,80 @@ enum class BarrierCause : uint8_t {
 };
 LLVM_ENABLE_BITMASK_ENUMS_IN_NAMESPACE();
 
+/// What the last fact a policy recorded for a slot says about the coverage
+/// that runs from the earlier program point to the later one. A policy names
+/// the slot a barrier can affect; the core keeps, for each slot, the last
+/// such fact of a range, because an earlier fact for the same slot no longer
+/// describes the state at the later point.
+enum class FactState : uint8_t {
+  /// The later point is no worse observed than the earlier one, whatever the
+  /// earlier one reported.
+  Clear = 0,
+  /// The later point may be observed differently from the earlier one.
+  Blocks = 1,
+  /// Two paths reached the later point with different last facts, so either
+  /// may hold.
+  Unknown = 2
+};
+
+/// The state a policy records for one slot. A fact that names no slot, with a
+/// null \p Slot, is one whose slot the policy could not identify; unlike a
+/// named fact, no object can rule it out.
+struct BarrierFact {
+  const llvm::Value *Slot = nullptr;
+  FactState State = FactState::Blocks;
+
+  friend bool operator==(const BarrierFact &Left, const BarrierFact &Right) {
+    return Left.Slot == Right.Slot && Left.State == Right.State;
+  }
+  friend bool operator!=(const BarrierFact &Left, const BarrierFact &Right) {
+    return !(Left == Right);
+  }
+};
+
 /// The barriers between two program points: their causes, and the facts a
-/// policy attaches to them. The core only merges facts and asks the policy
-/// whether an object may cross them; only the policy that records a fact
-/// knows what it means. ASan, for example, records a fact for every stack
-/// lifetime marker, which no stack or unknown object may cross.
+/// policy attaches to them. The core merges facts and asks the policy which
+/// of them restrict an object; only the policy that records a fact knows what
+/// it means. ASan, for example, records the stack lifetime markers of a slot.
 class BarrierSummary {
   BarrierCause Causes = BarrierCause::None;
-  bool UnnamedFact = false;
-  llvm::TinyPtrVector<const llvm::Value *> Facts;
+  llvm::SmallVector<BarrierFact, 2> Facts;
+
+  const BarrierFact *findFact(const llvm::Value *Slot) const;
 
 public:
   BarrierSummary() = default;
   BarrierSummary(BarrierCause Causes) { add(Causes); }
 
   BarrierCause getCauses() const { return Causes; }
-  /// The facts as the policy named them, for dumps.
-  llvm::ArrayRef<const llvm::Value *> getFacts() const { return Facts; }
-  /// Whether the policy recorded a fact it could not name.
-  bool hasUnnamedFact() const { return UnnamedFact; }
-  bool hasFacts() const { return UnnamedFact || !Facts.empty(); }
-  bool isNone() const { return Causes == BarrierCause::None && !hasFacts(); }
+  /// The facts of the range, one per slot, in the order the slots first
+  /// appeared.
+  llvm::ArrayRef<BarrierFact> getFacts() const { return Facts; }
+  bool hasFacts() const { return !Facts.empty(); }
+  bool isNone() const { return Causes == BarrierCause::None && Facts.empty(); }
   bool isAlways() const { return Causes == BarrierCause::Always; }
 
   /// Add barriers; return whether this summary changed. Always absorbs every
   /// other cause and fact.
   bool add(BarrierCause More);
-  /// Add a fact, or an unnamed one when \p Fact is null.
-  bool addFact(const llvm::Value *Fact);
+  /// Record a fact for \p Slot. Two facts of one instruction for the same
+  /// slot combine, since either may be the one that decides.
+  bool addFact(const llvm::Value *Slot, FactState State);
+  /// Combine the barriers of two paths to the same point: a slot that one
+  /// path leaves clear and the other blocks is unknown.
   bool add(const BarrierSummary &Other);
+  /// Append the barriers of a later range: its fact for a slot replaces the
+  /// earlier one, which the later point no longer sees.
+  bool addSequential(const BarrierSummary &Later);
   static BarrierSummary combine(BarrierSummary Left,
                                 const BarrierSummary &Right) {
     Left.add(Right);
     return Left;
+  }
+  static BarrierSummary sequence(BarrierSummary Before,
+                                 const BarrierSummary &After) {
+    Before.addSequential(After);
+    return Before;
   }
   /// The part of \p Now that \p Before does not have, for propagating what
   /// a block newly contributes to its successors.
@@ -79,9 +119,7 @@ public:
 
   friend bool operator==(const BarrierSummary &Left,
                          const BarrierSummary &Right) {
-    return Left.Causes == Right.Causes &&
-           Left.UnnamedFact == Right.UnnamedFact &&
-           llvm::equal(Left.Facts, Right.Facts);
+    return Left.Causes == Right.Causes && llvm::equal(Left.Facts, Right.Facts);
   }
   friend bool operator!=(const BarrierSummary &Left,
                          const BarrierSummary &Right) {
@@ -89,19 +127,52 @@ public:
   }
 };
 
+/// Which of an object's facts a policy's barriers can affect.
+enum class FactScope : uint8_t {
+  /// None of them. A heap or global object never lies in a stack slot.
+  None = 0,
+  /// The facts of the object's own slot, and the facts that name no slot.
+  OwnSlot = 1,
+  /// Every fact. An object of unknown root may lie in any slot.
+  All = 2
+};
+
+/// What a policy answers about the facts of a barrier.
+struct FactPolicy {
+  FactScope Scope = FactScope::All;
+  /// Whether a fact that names no slot restricts the object. A stackrestore,
+  /// for example, reaches only the dynamic allocas, so it leaves a static
+  /// stack object alone.
+  bool Unnamed = true;
+};
+
 /// The barriers that the observations of one memory object cannot cross.
 struct BarrierRestriction {
   /// The causes that the object does not ignore. Always is among them.
   BarrierCause Blocked =
       BarrierCause::Sync | BarrierCause::Free | BarrierCause::Always;
-  /// Whether any barrier fact restricts this object. The policy decides what
-  /// a fact means, so this is all the core knows about them.
-  bool FactsRestrict = true;
+  /// Which facts restrict the object, and \p Slot, its own slot, for
+  /// FactScope::OwnSlot.
+  FactScope Facts = FactScope::All;
+  const llvm::Value *Slot = nullptr;
+  bool UnnamedFactsRestrict = true;
 
   bool admits(const BarrierSummary &Barrier) const {
     if (any(Barrier.getCauses() & Blocked))
       return false;
-    return !(FactsRestrict && Barrier.hasFacts());
+    if (Facts == FactScope::None)
+      return true;
+    for (const BarrierFact &Fact : Barrier.getFacts()) {
+      // A fact that leaves the later point no worse observed never stops the
+      // coverage.
+      if (Fact.State == FactState::Clear)
+        continue;
+      bool Restricts = Facts == FactScope::All ||
+                       (Fact.Slot ? Fact.Slot == Slot : UnnamedFactsRestrict);
+      if (Restricts)
+        return false;
+    }
+    return true;
   }
 };
 
@@ -112,14 +183,14 @@ struct MAIRBarrierPolicy {
   using Classifier = BarrierSummary (*)(const llvm::Instruction &I,
                                         bool Forward);
   using ObjectRule = BarrierCause (*)(const MemoryObject &Object);
-  using FactRule = bool (*)(const MemoryObject &Object);
+  using FactRule = FactPolicy (*)(const MemoryObject &Object);
 
   /// The barriers of an instruction in one direction: forward for an earlier
   /// witness, backward for a later one. Null means no barriers.
   Classifier Classify = nullptr;
   ObjectRule AlsoIgnores = nullptr;
-  /// Whether the facts of a barrier restrict \p Object, for a policy that
-  /// records facts. Null means they restrict every object.
+  /// Which facts of a barrier restrict \p Object, for a policy that records
+  /// facts. Null means every fact restricts every object.
   FactRule FactsRestrict = nullptr;
   /// Whether every object may be reachable from another thread.
   bool AssumeCaptured = false;
@@ -127,8 +198,8 @@ struct MAIRBarrierPolicy {
   BarrierSummary classify(const llvm::Instruction &I, bool Forward) const {
     return Classify ? Classify(I, Forward) : BarrierSummary();
   }
-  bool factsRestrict(const MemoryObject &Object) const {
-    return !FactsRestrict || FactsRestrict(Object);
+  FactPolicy factsRestrict(const MemoryObject &Object) const {
+    return FactsRestrict ? FactsRestrict(Object) : FactPolicy{};
   }
 
   /// A policy whose barriers are those of \p Trait. With a different

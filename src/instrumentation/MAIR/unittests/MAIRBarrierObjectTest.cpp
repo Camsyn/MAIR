@@ -59,29 +59,29 @@ define void @objects(ptr %caller) {
 }
 
 // The policy ASan uses for stack lifetimes, without its calls. An end closes
-// the forward direction and a start the backward one, as in ASan.
+// the forward direction and a start clears it again, as in ASan.
 BarrierSummary classifyLifetime(const llvm::Instruction &I, bool Forward) {
   BarrierSummary Barrier(classifyBarrier(I, SyncDirection::Both));
   const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
   if (!Call)
     return Barrier;
-  auto AddSlot = [&](const llvm::Value *Operand) {
+  auto AddSlot = [&](const llvm::Value *Operand, FactState State) {
     if (!llvm::isa<llvm::PoisonValue>(Operand))
       Barrier.addFact(
-          llvm::dyn_cast<llvm::AllocaInst>(llvm::getUnderlyingObject(Operand)));
+          llvm::dyn_cast<llvm::AllocaInst>(llvm::getUnderlyingObject(Operand)),
+          State);
   };
   switch (Call->getIntrinsicID()) {
   case llvm::Intrinsic::lifetime_end:
-    if (Forward)
-      AddSlot(Call->getArgOperand(0));
+    AddSlot(Call->getArgOperand(0),
+            Forward ? FactState::Blocks : FactState::Clear);
     break;
   case llvm::Intrinsic::lifetime_start:
-    if (!Forward)
-      AddSlot(Call->getArgOperand(0));
+    AddSlot(Call->getArgOperand(0),
+            Forward ? FactState::Clear : FactState::Blocks);
     break;
   case llvm::Intrinsic::stackrestore:
-    if (!Forward)
-      Barrier.addFact(nullptr);
+    Barrier.addFact(nullptr, Forward ? FactState::Clear : FactState::Blocks);
     break;
   default:
     break;
@@ -89,13 +89,25 @@ BarrierSummary classifyLifetime(const llvm::Instruction &I, bool Forward) {
   if (Call->hasInAllocaArgument())
     for (unsigned Index = 0; Index < Call->arg_size(); ++Index)
       if (Call->paramHasAttr(Index, llvm::Attribute::InAlloca))
-        AddSlot(Call->getArgOperand(Index));
+        AddSlot(Call->getArgOperand(Index), FactState::Unknown);
   return Barrier;
 }
 
-bool lifetimeRestricts(const MemoryObject &Object) {
+FactPolicy lifetimeRestricts(const MemoryObject &Object) {
   using Kind = MemoryObject::Kind;
-  return Object.getKind() == Kind::Stack || Object.getKind() == Kind::Unknown;
+  switch (Object.getKind()) {
+  case Kind::Heap:
+  case Kind::Global:
+    return {FactScope::None, /*Unnamed=*/false};
+  case Kind::Stack: {
+    const auto *Alloca =
+        llvm::dyn_cast_or_null<llvm::AllocaInst>(Object.getAllocationRoot());
+    return {FactScope::OwnSlot, Alloca && Alloca->isArrayAllocation()};
+  }
+  case Kind::Unknown:
+    return {FactScope::All, /*Unnamed=*/true};
+  }
+  llvm_unreachable("unknown memory object kind");
 }
 
 MAIROptimizationConfig stackLifetimeOnlyConfig() {
@@ -105,8 +117,9 @@ MAIROptimizationConfig stackLifetimeOnlyConfig() {
   return Config;
 }
 
-// An access that cannot be matched to the slot a marker ends cannot rule the
-// marker out, so every marker restricts every stack and unknown object.
+// A marker restricts the object whose slot it names, and an object of unknown
+// root. A start after an end leaves the forward direction clear and closes
+// the backward one; an object of another slot crosses both.
 TEST(MAIRBarrierObject, SlotLifetimeReachesJoinAndEnclosingLoops) {
   llvm::LLVMContext Ctx;
   auto Module = parseModule(R"IR(
@@ -160,17 +173,28 @@ exit:
     ASSERT_NE(Edge, nullptr);
     EXPECT_EQ(Edge->getBarrier(), BarrierCause::None);
   }
-  for (auto Name : {"changing", "stable", "unknown"}) {
-    SCOPED_TRACE(Name);
+  // The two paths to the join end the slot's lifetime in one of them and not
+  // in the other; the start there is the last event, so the forward direction
+  // is clear and the backward one is not.
+  struct Case {
+    const char *Name;
+    bool Forwards;
+    bool Backwards;
+    bool BlocksLoops;
+  };
+  for (Case C :
+       {Case{"changing", true, false, true}, Case{"stable", true, true, false},
+        Case{"unknown", true, false, true}}) {
+    SCOPED_TRACE(C.Name);
     const auto *Object =
-        Inner.getMemoryObject(*Function.getValueSymbolTable()->lookup(Name));
+        Inner.getMemoryObject(*Function.getValueSymbolTable()->lookup(C.Name));
     ASSERT_NE(Object, nullptr);
     ASSERT_EQ(Object->getNumUses(), 1u);
     const auto &Obs = *Object->user_begin();
-    EXPECT_FALSE(Obs.canCross(Dom->getBarrier()));
-    EXPECT_FALSE(Obs.canCross(PostDom->getBarrier()));
-    EXPECT_TRUE(Outer.blocksLoopMotion(Obs));
-    EXPECT_TRUE(Inner.blocksLoopMotion(Obs));
+    EXPECT_EQ(Obs.canCross(Dom->getBarrier()), C.Forwards);
+    EXPECT_EQ(Obs.canCross(PostDom->getBarrier()), C.Backwards);
+    EXPECT_EQ(Outer.blocksLoopMotion(Obs), C.BlocksLoops);
+    EXPECT_EQ(Inner.blocksLoopMotion(Obs), C.BlocksLoops);
   }
   EXPECT_TRUE(Graph.verify());
 }
@@ -338,7 +362,7 @@ join:
     SCOPED_TRACE(Edge->getNode().getBasicBlock()->getName().str());
     const auto &Barrier = Edge->getBarrier();
     ASSERT_EQ(Barrier.getFacts().size(), 1u);
-    EXPECT_EQ(Barrier.getFacts().front(), Args);
+    EXPECT_EQ(Barrier.getFacts().front().Slot, Args);
     const llvm::Value *Bases[] = {Args, Function.getArg(0), Other};
     for (const auto *Base : Bases) {
       SCOPED_TRACE(Base->getName().str());
@@ -405,7 +429,16 @@ exit:
                    << Edge->getNode().getBasicBlock()->getName().str());
       const auto &Barrier = Edge->getBarrier();
       EXPECT_EQ(Barrier.getCauses(), BarrierCause::None);
-      EXPECT_EQ(Barrier.hasFacts(), Edge->isDom() ? false : ExpectedBackward);
+      if (!ExpectedBackward) {
+        EXPECT_TRUE(Barrier.getFacts().empty());
+      } else {
+        // A start leaves the forward direction clear and blocks the backward
+        // one, so both directions carry a fact, with opposite states.
+        ASSERT_FALSE(Barrier.getFacts().empty());
+        for (const BarrierFact &Fact : Barrier.getFacts())
+          EXPECT_EQ(Fact.State,
+                    Edge->isDom() ? FactState::Clear : FactState::Blocks);
+      }
     }
   };
   Check("left.join", "left", true);
@@ -931,9 +964,9 @@ TEST(MAIRBarrierObject, SanitizerRuleAddsIgnoredCauses) {
   EXPECT_FALSE(Shared.canCross(BarrierCause::Sync, Policy));
 }
 
-// A lifetime fact restricts the objects that can lie on a stack: stack and
-// unknown ones, whatever slot a marker names.
-TEST(MAIRBarrierObject, LifetimeFactsRestrictOnlyStackAndUnknownObjects) {
+// A lifetime fact restricts the object whose slot it names, and every object
+// of unknown root, which may lie in that slot.
+TEST(MAIRBarrierObject, LifetimeFactsRestrictTheNamedSlotAndUnknownObjects) {
   llvm::LLVMContext Ctx;
   auto Module = parseModule(ObjectsIR, Ctx);
   ASSERT_TRUE(Module);
@@ -942,13 +975,15 @@ TEST(MAIRBarrierObject, LifetimeFactsRestrictOnlyStackAndUnknownObjects) {
   MAIRGraph Graph = buildGraph(Function, Config);
   const auto &Policy = Graph.getOptimizationConfig().getBarrierPolicy();
   BarrierSummary Fact;
-  Fact.addFact(Function.getValueSymbolTable()->lookup("stack"));
+  Fact.addFact(Function.getValueSymbolTable()->lookup("stack"),
+               FactState::Blocks);
   struct Case {
     const char *Name;
     bool Crosses;
   };
+  // %escaped is another stack object, whose slot the fact does not name.
   for (Case C :
-       {Case{"stack", false}, Case{"escaped", false}, Case{"heap", true},
+       {Case{"stack", false}, Case{"escaped", true}, Case{"heap", true},
         Case{"global", true}, Case{"unknown", false}}) {
     SCOPED_TRACE(C.Name);
     const MemoryObject &Object = objectNamed(Graph, Function, C.Name);
@@ -1022,8 +1057,10 @@ TEST(RedundantObservationAnalysis, SharesRelationsAmongAlikeObjects) {
   MAIRGraph Graph = buildGraph(Function, Config);
   MAIRGraphAnalysisManager AM;
   auto Info = RedundantObservationAnalysis().run(Graph, AM);
-  // The uncaptured stack slots and the captured argument %p.
-  EXPECT_EQ(Info.getNumRelations(), 2u);
+  // The slots without a marker of their own share one relation, the marked
+  // slot has one of its own, and the argument of unknown root, which the
+  // marker restricts whatever slot it names, another.
+  EXPECT_EQ(Info.getNumRelations(), 3u);
 }
 
 } // namespace

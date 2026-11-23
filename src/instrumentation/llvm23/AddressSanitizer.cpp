@@ -1322,45 +1322,44 @@ struct AsanToInstrument {
 // are barriers by the generic MAIR rules. Atomics synchronize either way.
 //
 // ASan also has barriers of its own: the beginning and the end of a stack
-// slot's lifetime change what its bytes report. An access that provably lies
-// inside a slot is legal whatever the markers around it, and ASan could rule
-// it out statically. An access that cannot be attributed to a slot cannot be
-// matched to the marker that ends it either, so every marker is a barrier to
-// stack and unknown objects, whatever slot it names. The slot is recorded for
-// dumps; the decision below does not depend on it.
+// slot's lifetime change what its bytes report. An object's own slot decides
+// for it: in a defined execution a pointer based on an alloca dereferences
+// that alloca's bytes, so the markers of other slots cannot change them. An
+// object whose root is unknown may lie in any slot, and no fact can be ruled
+// out for it; the policy below says so.
 //
-// The two markers act in one direction each. An end poisons the slot, so a
-// later access is at least as likely to report as an earlier one: an earlier
-// check cannot cover the later access, but a later check covers both. A start
-// unpoisons it, so a later access is at most as likely to report: the later
-// check cannot cover the earlier access, but the earlier check covers both.
-// A stackrestore unpoisons like a start. These facts therefore close the
-// forward direction for an end and the backward one for a start. An inalloca
-// call both hands the slot to the callee and poisons it afterwards, so its
-// fact closes both.
+// Each fact records the last lifetime event of the range for its slot, from
+// the point of view of the direction: an end poisons the slot, so a later
+// access is at least as likely to report as an earlier one. Forward, an end
+// therefore blocks and a start clears it again, since a later access after a
+// start is at least as addressable as an earlier one. Backward, the two
+// exchange roles. A stackrestore unpoisons like a start, and reaches only the
+// dynamic allocas, which the policy checks. An inalloca call hands the slot
+// to the callee and poisons it afterwards, so it blocks both directions.
 static mair::BarrierSummary classifyAsanBarrier(const Instruction &I,
                                                 bool Forward) {
+  using mair::FactState;
   mair::BarrierSummary Barrier(
       mair::classifyBarrier(I, mair::SyncDirection::Both));
   const auto *Call = dyn_cast<CallBase>(&I);
   if (!Call)
     return Barrier;
-  auto AddSlot = [&](const Value *Operand) {
+  auto AddSlot = [&](const Value *Operand, FactState State) {
     if (!isa<PoisonValue>(Operand))
-      Barrier.addFact(dyn_cast<AllocaInst>(getUnderlyingObject(Operand)));
+      Barrier.addFact(dyn_cast<AllocaInst>(getUnderlyingObject(Operand)),
+                      State);
   };
   switch (Call->getIntrinsicID()) {
   case Intrinsic::lifetime_end:
-    if (Forward)
-      AddSlot(Call->getArgOperand(0));
+    AddSlot(Call->getArgOperand(0),
+            Forward ? FactState::Blocks : FactState::Clear);
     break;
   case Intrinsic::lifetime_start:
-    if (!Forward)
-      AddSlot(Call->getArgOperand(0));
+    AddSlot(Call->getArgOperand(0),
+            Forward ? FactState::Clear : FactState::Blocks);
     break;
   case Intrinsic::stackrestore:
-    if (!Forward)
-      Barrier.addFact(nullptr);
+    Barrier.addFact(nullptr, Forward ? FactState::Clear : FactState::Blocks);
     break;
   default:
     break;
@@ -1368,14 +1367,28 @@ static mair::BarrierSummary classifyAsanBarrier(const Instruction &I,
   if (Call->hasInAllocaArgument())
     for (unsigned Index = 0; Index < Call->arg_size(); ++Index)
       if (Call->paramHasAttr(Index, Attribute::InAlloca))
-        AddSlot(Call->getArgOperand(Index));
+        AddSlot(Call->getArgOperand(Index), FactState::Unknown);
   return Barrier;
 }
 
-// Heap and global objects never lie in a stack slot.
-static bool asanFactsRestrict(const mair::MemoryObject &Object) {
+// Heap and global objects never lie in a stack slot. A stack object can be
+// restricted only by the markers of its own slot; a stackrestore reaches only
+// the dynamic allocas. An object of unknown root may lie in any slot.
+static mair::FactPolicy asanFactsRestrict(const mair::MemoryObject &Object) {
   using Kind = mair::MemoryObject::Kind;
-  return Object.getKind() == Kind::Stack || Object.getKind() == Kind::Unknown;
+  switch (Object.getKind()) {
+  case Kind::Heap:
+  case Kind::Global:
+    return {mair::FactScope::None, /*Unnamed=*/false};
+  case Kind::Stack: {
+    const auto *Alloca =
+        dyn_cast_or_null<AllocaInst>(Object.getAllocationRoot());
+    return {mair::FactScope::OwnSlot, Alloca && Alloca->isArrayAllocation()};
+  }
+  case Kind::Unknown:
+    return {mair::FactScope::All, /*Unnamed=*/true};
+  }
+  llvm_unreachable("unknown memory object kind");
 }
 
 // Within a function, only heap memory changes its addressability at a

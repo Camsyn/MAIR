@@ -49,12 +49,15 @@ entry:
   ret i32 %sum
 }
 
+; The slot's lifetime ends and starts again between the reads. A start after
+; an end leaves the slot at least as addressable as before, so the earlier
+; check covers the later read.
 define i32 @private_two_lifetimes(i64 %offset) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @private_two_lifetimes(
 ; CHECK: call void @__asan_load4(
 ; CHECK: load i32,
 ; CHECK: call void @fill(
-; CHECK: call void @__asan_load4(
+; CHECK-NOT: call void @__asan_load4(
 ; CHECK: load i32,
 ; CHECK: ret i32
 entry:

@@ -277,8 +277,11 @@ MAIRGraph MAIRGraph::buildWithPolicy(Function &F, const DominatorTree &DT,
       }
       auto Paths = Barriers.paths(*Block, Covered, Forward);
       for (auto [BB, Path] : zip_equal(Covered, Paths)) {
-        Path.add(AtTerminator(Forward ? *Block : *BB));
-        Result[BB] = {Block, std::move(Path)};
+        // The terminator runs after everything on the path: after the witness
+        // forward, and after the covered observation backward.
+        BarrierSummary Barrier = BarrierSummary::sequence(
+            AtTerminator(Forward ? *Block : *BB), Path);
+        Result[BB] = {Block, std::move(Barrier)};
       }
     }
     return Result;

@@ -671,7 +671,7 @@ void MAIRVerifier::verifyChildEdge(const ProgramPoint &From,
   if (const ProgramPointEdge *Mirror = To.findParent(From, Edge.getKind())) {
     Check(Mirror->getIteratedCycle() == Edge.getIteratedCycle(),
           "edge and its mirror iterate different cycles", From);
-    Check(Mirror->getBarrierKind() == Edge.getBarrierKind(),
+    Check(Mirror->getBarrier() == Edge.getBarrier(),
           "edge and its mirror have different barriers", From);
   }
 }

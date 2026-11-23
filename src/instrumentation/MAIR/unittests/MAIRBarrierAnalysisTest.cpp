@@ -1,7 +1,6 @@
-// Pins the semantics of the cross-block barrier queries of
-// MAIRBarrierAnalysisCore: hand-written cases for cycles, irreducible cycles,
-// nested loops and both directions, and a randomized comparison against a
-// direct per-pair search.
+// Pins the semantics of the cross-block barrier queries of MAIRBarrierSites:
+// hand-written cases for cycles, irreducible cycles, nested loops and both
+// directions, and randomized comparisons against a direct per-pair search.
 
 #include "MAIR/MAIRBarrierAnalysis.h"
 #include "MAIRPassTestUtil.h"
@@ -9,6 +8,7 @@
 #include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -24,13 +24,26 @@ bool isBarrierCall(const llvm::Instruction &I) {
          Call->getCalledFunction()->getName() == "barrier";
 }
 
-struct BarrierCallIsBarrier {
-  static bool isForwardBarrier(const llvm::Instruction &I) {
-    return isBarrierCall(I);
+BarrierSummary classifyBarrierCall(const llvm::Instruction &I, bool) {
+  return isBarrierCall(I) ? BarrierCause::Always : BarrierCause::None;
+}
+
+// The path queries for single blocks, in the order of the program: forward
+// from the witness to the covered block, backward from the covered block to
+// the witness.
+class BarrierPaths {
+  MAIRBarrierSites Sites;
+
+public:
+  explicit BarrierPaths(const llvm::Function &F)
+      : Sites(F, MAIRBarrierPolicy{classifyBarrierCall}) {}
+  bool fwd(const llvm::BasicBlock &From, const llvm::BasicBlock &To) const {
+    return !Sites.paths(From, {&To}, /*Forward=*/true)[0].isNone();
   }
-  static bool isBackwardBarrier(const llvm::Instruction &I) {
-    return isBarrierCall(I);
+  bool bwd(const llvm::BasicBlock &From, const llvm::BasicBlock &To) const {
+    return !Sites.paths(To, {&From}, /*Forward=*/false)[0].isNone();
   }
+  const MAIRBarrierSites &sites() const { return Sites; }
 };
 
 const llvm::BasicBlock &block(const llvm::Function &F, llvm::StringRef Name) {
@@ -98,15 +111,15 @@ exit:
   ASSERT_TRUE(M);
   const llvm::Function &Self = *M->getFunction("self");
   const llvm::Function &Once = *M->getFunction("once");
-  MAIRBarrierAnalysis<BarrierCallIsBarrier> BA;
+  BarrierPaths SelfBA(Self), OnceBA(Once);
   // A runs again before the next run of exit or after one of entry.
-  EXPECT_TRUE(BA.hasFwdBarrierPath(block(Self, "entry"), block(Self, "A")));
-  EXPECT_TRUE(BA.hasBwdBarrierPath(block(Self, "A"), block(Self, "exit")));
-  EXPECT_FALSE(BA.hasFwdBarrierPath(block(Once, "entry"), block(Once, "A")));
-  EXPECT_FALSE(BA.hasBwdBarrierPath(block(Once, "A"), block(Once, "exit")));
+  EXPECT_TRUE(SelfBA.fwd(block(Self, "entry"), block(Self, "A")));
+  EXPECT_TRUE(SelfBA.bwd(block(Self, "A"), block(Self, "exit")));
+  EXPECT_FALSE(OnceBA.fwd(block(Once, "entry"), block(Once, "A")));
+  EXPECT_FALSE(OnceBA.bwd(block(Once, "A"), block(Once, "exit")));
   // The witness block never counts, even on a cycle.
-  EXPECT_FALSE(BA.hasFwdBarrierPath(block(Self, "A"), block(Self, "exit")));
-  EXPECT_FALSE(BA.hasBwdBarrierPath(block(Self, "entry"), block(Self, "A")));
+  EXPECT_FALSE(SelfBA.fwd(block(Self, "A"), block(Self, "exit")));
+  EXPECT_FALSE(SelfBA.bwd(block(Self, "entry"), block(Self, "A")));
 }
 
 TEST(MAIRBarrierAnalysis, FollowsNestedLoopsInBothDirections) {
@@ -135,19 +148,19 @@ exit:
   auto B = [&](llvm::StringRef Name) -> const llvm::BasicBlock & {
     return block(F, Name);
   };
-  MAIRBarrierAnalysis<BarrierCallIsBarrier> BA;
+  BarrierPaths BA(F);
   // body reaches inner without passing outer.
-  EXPECT_TRUE(BA.hasFwdBarrierPath(B("outer"), B("inner")));
+  EXPECT_TRUE(BA.fwd(B("outer"), B("inner")));
   // body reaches latch only through inner.
-  EXPECT_FALSE(BA.hasFwdBarrierPath(B("inner"), B("latch")));
+  EXPECT_FALSE(BA.fwd(B("inner"), B("latch")));
   // The outer backedge leads around through the inner loop.
-  EXPECT_TRUE(BA.hasFwdBarrierPath(B("entry"), B("outer")));
-  EXPECT_TRUE(BA.hasFwdBarrierPath(B("entry"), B("exit")));
+  EXPECT_TRUE(BA.fwd(B("entry"), B("outer")));
+  EXPECT_TRUE(BA.fwd(B("entry"), B("exit")));
   // body is the covered block and does not run again before inner.
-  EXPECT_FALSE(BA.hasBwdBarrierPath(B("body"), B("inner")));
-  EXPECT_TRUE(BA.hasBwdBarrierPath(B("inner"), B("latch")));
-  EXPECT_TRUE(BA.hasBwdBarrierPath(B("latch"), B("exit")));
-  EXPECT_TRUE(BA.hasBwdBarrierPath(B("outer"), B("exit")));
+  EXPECT_FALSE(BA.bwd(B("body"), B("inner")));
+  EXPECT_TRUE(BA.bwd(B("inner"), B("latch")));
+  EXPECT_TRUE(BA.bwd(B("latch"), B("exit")));
+  EXPECT_TRUE(BA.bwd(B("outer"), B("exit")));
 }
 
 TEST(MAIRBarrierAnalysis, FollowsIrreducibleCycles) {
@@ -173,16 +186,16 @@ exit:
   auto B = [&](llvm::StringRef Name) -> const llvm::BasicBlock & {
     return block(F, Name);
   };
-  MAIRBarrierAnalysis<BarrierCallIsBarrier> BA;
+  BarrierPaths BA(F);
   // Y reaches X through its second entry.
-  EXPECT_TRUE(BA.hasFwdBarrierPath(B("entry"), B("X")));
-  EXPECT_TRUE(BA.hasFwdBarrierPath(B("entry"), B("exit")));
+  EXPECT_TRUE(BA.fwd(B("entry"), B("X")));
+  EXPECT_TRUE(BA.fwd(B("entry"), B("exit")));
   // Y itself is covered and runs again through X.
-  EXPECT_TRUE(BA.hasFwdBarrierPath(B("entry"), B("Y")));
-  EXPECT_TRUE(BA.hasBwdBarrierPath(B("X"), B("exit")));
-  EXPECT_TRUE(BA.hasBwdBarrierPath(B("Y"), B("exit")));
-  EXPECT_FALSE(BA.hasBwdBarrierPath(B("entry"), B("entry")));
-  EXPECT_FALSE(BA.hasFwdBarrierPath(B("Y"), B("Y")));
+  EXPECT_TRUE(BA.fwd(B("entry"), B("Y")));
+  EXPECT_TRUE(BA.bwd(B("X"), B("exit")));
+  EXPECT_TRUE(BA.bwd(B("Y"), B("exit")));
+  EXPECT_FALSE(BA.bwd(B("entry"), B("entry")));
+  EXPECT_FALSE(BA.fwd(B("Y"), B("Y")));
 }
 
 TEST(MAIRBarrierAnalysis, IgnoresBarriersOutsideTheRegion) {
@@ -210,11 +223,11 @@ after:
   auto B = [&](llvm::StringRef Name) -> const llvm::BasicBlock & {
     return block(F, Name);
   };
-  MAIRBarrierAnalysis<BarrierCallIsBarrier> BA;
-  EXPECT_FALSE(BA.hasFwdBarrierPath(B("entry"), B("J")));
-  EXPECT_FALSE(BA.hasBwdBarrierPath(B("entry"), B("J")));
-  EXPECT_FALSE(BA.hasFwdBarrierPath(B("J"), B("after")));
-  EXPECT_FALSE(BA.hasBwdBarrierPath(B("J"), B("after")));
+  BarrierPaths BA(F);
+  EXPECT_FALSE(BA.fwd(B("entry"), B("J")));
+  EXPECT_FALSE(BA.bwd(B("entry"), B("J")));
+  EXPECT_FALSE(BA.fwd(B("J"), B("after")));
+  EXPECT_FALSE(BA.bwd(B("J"), B("after")));
 }
 
 // Random graphs with self loops, irreducible cycles, unreachable blocks and
@@ -261,79 +274,99 @@ TEST(MAIRBarrierAnalysis, MatchesPerPairSearchOnRandomGraphs) {
     llvm::Module M("random", Ctx);
     llvm::Function &F = generateFunction(M, Rng);
     ASSERT_FALSE(llvm::verifyFunction(F, &llvm::errs()));
-    MAIRBarrierAnalysis<BarrierCallIsBarrier> BA;
+    BarrierPaths BA(F);
     llvm::SmallVector<const llvm::BasicBlock *, 16> Blocks;
     for (const llvm::BasicBlock &BB : F)
       Blocks.push_back(&BB);
     for (const llvm::BasicBlock &Witness : F) {
       // Every block as covered block at once, as the graph builder asks.
-      llvm::BitVector Fwd = BA.hasFwdBarrierPaths(Witness, Blocks);
-      llvm::BitVector Bwd = BA.hasBwdBarrierPaths(Blocks, Witness);
+      auto Fwd = BA.sites().paths(Witness, Blocks, /*Forward=*/true);
+      auto Bwd = BA.sites().paths(Witness, Blocks, /*Forward=*/false);
       for (auto [I, Covered] : llvm::enumerate(Blocks)) {
         SCOPED_TRACE(("round " + llvm::Twine(Round) + ": witness " +
                       Witness.getName() + ", covered " + Covered->getName())
                          .str());
-        EXPECT_EQ(BA.hasFwdBarrierPath(Witness, *Covered),
+        EXPECT_EQ(BA.fwd(Witness, *Covered),
                   referenceBarrierPath(Witness, *Covered, true, HasBarrier));
-        EXPECT_EQ(Fwd[I], BA.hasFwdBarrierPath(Witness, *Covered));
-        EXPECT_EQ(BA.hasBwdBarrierPath(*Covered, Witness),
+        EXPECT_EQ(Fwd[I].isAlways(), BA.fwd(Witness, *Covered));
+        EXPECT_EQ(BA.bwd(*Covered, Witness),
                   referenceBarrierPath(*Covered, Witness, false, HasBarrier));
-        EXPECT_EQ(Bwd[I], BA.hasBwdBarrierPath(*Covered, Witness));
+        EXPECT_EQ(Bwd[I].isAlways(), BA.bwd(*Covered, Witness));
       }
     }
   }
 }
 
-TEST(MAIRBarrierAnalysis, MixedProfilesAndSlotsMatchPerFactSearch) {
+bool callsFunction(const llvm::Instruction &I, llvm::StringRef Name) {
+  const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+  return Call && Call->getCalledFunction() &&
+         Call->getCalledFunction()->getName() == Name;
+}
+
+bool restrictsEveryObject(const MemoryObject &) { return true; }
+
+// Calls to @sync, @free and @always have the cause of their name; @fact adds
+// only a fact that the policy attaches meaning to.
+BarrierSummary classifyNamedCall(const llvm::Instruction &I, bool) {
+  BarrierSummary Barrier;
+  if (callsFunction(I, "sync"))
+    Barrier.add(BarrierCause::Sync);
+  if (callsFunction(I, "free"))
+    Barrier.add(BarrierCause::Free);
+  if (callsFunction(I, "always"))
+    Barrier.add(BarrierCause::Always);
+  if (callsFunction(I, "fact"))
+    Barrier.addFact(nullptr);
+  return Barrier;
+}
+
+TEST(MAIRBarrierAnalysis, CausesAndFactsMatchPerFactSearch) {
   std::mt19937 Rng(20261120);
-  BarrierProfile Profile{isBarrierCall, isBarrierCall};
-  MAIRBarrierPolicy Policy(
-      {Profile, Profile},
-      [](const MemoryObject &, const MemoryRegion &) { return 0u; }, false);
+  MAIRBarrierPolicy Policy{classifyNamedCall, nullptr, restrictsEveryObject};
   for (unsigned Round = 0; Round < 100; ++Round) {
     llvm::LLVMContext Ctx;
     llvm::Module Module("mixed", Ctx);
     auto &Function = generateFunction(Module, Rng);
-    llvm::IRBuilder<> Builder(&*Function.getEntryBlock().begin());
-    const llvm::Value *Slots[] = {Builder.CreateAlloca(Builder.getInt32Ty()),
-                                  Builder.CreateAlloca(Builder.getInt32Ty())};
-    llvm::DenseMap<const llvm::BasicBlock *, BarrierSummary> Barriers;
+    auto *VoidFn = llvm::FunctionType::get(llvm::Type::getVoidTy(Ctx), false);
+    // Always is rarer, so that the other facts show behind it.
+    std::pair<llvm::StringRef, unsigned> Calls[] = {
+        {"sync", 3}, {"free", 3}, {"fact", 3}, {"always", 8}};
     llvm::SmallVector<const llvm::BasicBlock *> Covered;
-    for (const auto &Block : Function) {
-      auto &Local = Barriers[&Block];
-      Local.Profiles = Policy.summarize(Rng() % 4);
-      for (const auto *Slot : Slots)
-        if (Rng() % 3 == 0)
-          Local.addSlot(Slot);
+    for (auto &Block : Function) {
+      llvm::IRBuilder<> Builder(Block.getTerminator());
+      for (auto [Name, Rarity] : Calls)
+        if (Rng() % Rarity == 0)
+          Builder.CreateCall(Module.getOrInsertFunction(Name, VoidFn));
       if (Rng() % 2 == 0)
         Covered.push_back(&Block);
     }
+    ASSERT_FALSE(llvm::verifyFunction(Function, &llvm::errs()));
+    MAIRBarrierSites Sites(Function, Policy);
     for (const auto &Witness : Function)
       for (bool Forward : {true, false}) {
-        auto Results =
-            summarizeBarrierPaths(Witness, Covered, Forward, Policy, Barriers);
-        for (auto Pair : llvm::zip_equal(Covered, Results)) {
-          const auto *Target = std::get<0>(Pair);
-          const auto &Result = std::get<1>(Pair);
-          auto Reaches = [&](auto Predicate) {
-            return referenceBarrierPath(
-                Forward ? Witness : *Target, Forward ? *Target : Witness,
-                Forward, [&](const auto *Block) {
-                  return Predicate(Barriers.find(Block)->second);
-                });
+        auto Results = Sites.paths(Witness, Covered, Forward);
+        for (auto [Target, Result] : llvm::zip_equal(Covered, Results)) {
+          auto Reaches = [&](auto HasFact) {
+            return referenceBarrierPath(Forward ? Witness : *Target,
+                                        Forward ? *Target : Witness, Forward,
+                                        [&](const llvm::BasicBlock *Block) {
+                                          return llvm::any_of(*Block, HasFact);
+                                        });
           };
-          for (unsigned Index = 0; Index < 2; ++Index)
-            EXPECT_EQ(barrierBlocksProfile(Result.Profiles, Index),
-                      Reaches([Index](const auto &Local) {
-                        return barrierBlocksProfile(Local.Profiles, Index);
-                      }));
-          for (const auto *Slot : Slots)
-            EXPECT_EQ(llvm::is_contained(Result.LifetimeSlots, Slot),
-                      Result.Profiles != BarrierKind::Always &&
-                          Reaches([Slot](const auto &Local) {
-                            return llvm::is_contained(Local.LifetimeSlots,
-                                                      Slot);
-                          }));
+          auto Calling = [](llvm::StringRef Name) {
+            return [Name](const llvm::Instruction &I) {
+              return callsFunction(I, Name);
+            };
+          };
+          bool Always = Reaches(Calling("always"));
+          EXPECT_EQ(Result.isAlways(), Always);
+          if (Always)
+            continue;
+          EXPECT_EQ(any(Result.getCauses() & BarrierCause::Sync),
+                    Reaches(Calling("sync")));
+          EXPECT_EQ(any(Result.getCauses() & BarrierCause::Free),
+                    Reaches(Calling("free")));
+          EXPECT_EQ(Result.hasFacts(), Reaches(Calling("fact")));
         }
       }
   }

@@ -7,12 +7,13 @@ declare noalias ptr @malloc(i64)
 declare void @fill(ptr captures(none)) nosync nounwind willreturn memory(argmem: readwrite)
 declare void @free(ptr)
 
+; Any offset from the slot is an access to the stack, which keeps its
+; addressability across the acquire.
 define i32 @unbounded_private_stack(i64 %index) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @unbounded_private_stack(
 ; CHECK: call void @__asan_load4(
 ; CHECK: load i32, ptr %addr
 ; CHECK: fence acquire
-; CHECK: call void @__asan_load4(
 ; CHECK: load i32, ptr %addr
   %slot = alloca [8 x i32]
   %addr = getelementptr i32, ptr %slot, i64 %index
@@ -25,10 +26,13 @@ define i32 @unbounded_private_stack(i64 %index) sanitize_address {
   ret i32 %sum
 }
 
+; An end poisons the slot, so the later check covers the earlier read. A
+; marker on any slot restricts every stack object: an access that cannot be
+; attributed to a slot cannot rule the marker out.
 define i32 @distinct_slots() sanitize_address {
 ; CHECK-LABEL: define {{.*}} @distinct_slots(
-; CHECK: call void @__asan_load4(
 ; CHECK: load volatile i32
+; CHECK: call void @__asan_load4(
 ; CHECK: load volatile i32
   %live = alloca i32
   %other = alloca i32
@@ -40,9 +44,9 @@ define i32 @distinct_slots() sanitize_address {
   ret i32 %second
 }
 
+; The same holds for the object's own slot, which an end poisons as well.
 define i32 @same_slot() sanitize_address {
 ; CHECK-LABEL: define {{.*}} @same_slot(
-; CHECK: call void @__asan_load4(
 ; CHECK: load volatile i32
 ; CHECK: call void @__asan_load4(
 ; CHECK: load volatile i32
@@ -82,9 +86,9 @@ define i32 @heap_free(ptr %p) sanitize_address {
   ret i32 %second
 }
 
+; The object may be %two, whose end poisons it for the later read only.
 define i32 @maybe_same_slot(i1 %condition) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @maybe_same_slot(
-; CHECK: call void @__asan_load4(
 ; CHECK: load volatile i32
 ; CHECK: call void @__asan_load4(
 ; CHECK: load volatile i32

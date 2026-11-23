@@ -38,14 +38,14 @@ MergeCandidate findMergeCandidate(ProgramPoint &PP1, const MAIRGraph &G) {
   if (isa<LoopProgramPoint>(PP1) || hasPinnedObservation(PP1))
     return {};
   for (const ProgramPointEdge &Edge : PP1.children()) {
-    if (!Edge.isDom() || Edge.getBarrierKind() != BarrierKind::None)
+    if (!Edge.isDom() || !Edge.getBarrier().isNone())
       continue;
 
     ProgramPoint &PP2 = Edge.getNode();
     const ProgramPointEdge *Return = PP2.findChild(PP1, PPEdgeKind::PostDom);
     if (&PP1 == &PP2 || isa<LoopProgramPoint>(PP2) ||
         !PP1.hasCompatibleMergeSemantics(PP2) || !Return ||
-        Return->getBarrierKind() != BarrierKind::None)
+        !Return->getBarrier().isNone())
       continue;
     const BasicBlock *PP1Block = PP1.getBasicBlock();
     const BasicBlock *PP2Block = PP2.getBasicBlock();

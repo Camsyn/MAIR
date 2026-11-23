@@ -34,12 +34,8 @@ collectModeledSources(const MAIRGraph &Graph) {
   return Sources;
 }
 
-/// Owns the complete MAIR lifecycle for one mutable LLVM function.
-///
-/// The barrier policy is a type because it is part of graph construction, not
-/// a run-time optimization choice.
-template <class BarrierTrait = DefaultBarrierTrait,
-          class LocalBarrierTrait = BarrierTrait>
+/// Owns the complete MAIR lifecycle for one mutable LLVM function. The
+/// barrier policy is part of \p Config.
 class MAOpt {
 public:
   MAOpt(llvm::Function &F, llvm::FunctionAnalysisManager &FAM,
@@ -55,9 +51,7 @@ public:
   MAIRGraph &build() {
     assert(!Graph && "MAOpt graph has already been built");
     ModifiedIR = normalizeMAIRLoops(F, FAM);
-    Graph = std::make_unique<MAIRGraph>(
-        MAIRGraph::template build<BarrierTrait, LocalBarrierTrait>(F, FAM,
-                                                                   Config));
+    Graph = std::make_unique<MAIRGraph>(MAIRGraph::build(F, FAM, Config));
     return *Graph;
   }
 

@@ -1318,79 +1318,84 @@ struct AsanToInstrument {
 };
 
 #ifndef XSAN_PASS
-enum AsanBarrierProfile : unsigned { AsanShared, AsanNonHeap, AsanPrivateHeap };
-
-static unsigned selectAsanBarrierProfile(const mair::MemoryObject &Object,
-                                         const mair::MemoryRegion &Region) {
-  using Kind = mair::MemoryObject::Kind;
-  if (Object.containsRegion(Region)) {
-    // TODO: Account for optional libc++ container annotations. A pmr container
-    // backed by a stack or global buffer can publish changed shadow at a sync.
-    if (const auto *Global =
-            dyn_cast<GlobalVariable>(Object.getAllocationRoot()))
-      if (ClInitializers && Global->hasSanitizerMetadata() &&
-          Global->getSanitizerMetadata().IsDynInit)
-        return AsanShared;
-    if (Object.getKind() == Kind::Global || Object.getKind() == Kind::Stack)
-      return AsanNonHeap;
-    if (Object.getKind() == Kind::Heap && !Object.mayBeCaptured())
-      return AsanPrivateHeap;
+// ASan observes whether bytes are addressable, and calls and synchronizations
+// are barriers by the generic MAIR rules. Atomics synchronize either way.
+//
+// ASan also has barriers of its own: the beginning and the end of a stack
+// slot's lifetime change what its bytes report. An access that provably lies
+// inside a slot is legal whatever the markers around it, and ASan could rule
+// it out statically. An access that cannot be attributed to a slot cannot be
+// matched to the marker that ends it either, so every marker is a barrier to
+// stack and unknown objects, whatever slot it names. The slot is recorded for
+// dumps; the decision below does not depend on it.
+//
+// The two markers act in one direction each. An end poisons the slot, so a
+// later access is at least as likely to report as an earlier one: an earlier
+// check cannot cover the later access, but a later check covers both. A start
+// unpoisons it, so a later access is at most as likely to report: the later
+// check cannot cover the earlier access, but the earlier check covers both.
+// A stackrestore unpoisons like a start. These facts therefore close the
+// forward direction for an end and the backward one for a start. An inalloca
+// call both hands the slot to the callee and poisons it afterwards, so its
+// fact closes both.
+static mair::BarrierSummary classifyAsanBarrier(const Instruction &I,
+                                                bool Forward) {
+  mair::BarrierSummary Barrier(
+      mair::classifyBarrier(I, mair::SyncDirection::Both));
+  const auto *Call = dyn_cast<CallBase>(&I);
+  if (!Call)
+    return Barrier;
+  auto AddSlot = [&](const Value *Operand) {
+    if (!isa<PoisonValue>(Operand))
+      Barrier.addFact(dyn_cast<AllocaInst>(getUnderlyingObject(Operand)));
+  };
+  switch (Call->getIntrinsicID()) {
+  case Intrinsic::lifetime_end:
+    if (Forward)
+      AddSlot(Call->getArgOperand(0));
+    break;
+  case Intrinsic::lifetime_start:
+    if (!Forward)
+      AddSlot(Call->getArgOperand(0));
+    break;
+  case Intrinsic::stackrestore:
+    if (!Forward)
+      Barrier.addFact(nullptr);
+    break;
+  default:
+    break;
   }
-  return AsanShared;
+  if (Call->hasInAllocaArgument())
+    for (unsigned Index = 0; Index < Call->arg_size(); ++Index)
+      if (Call->paramHasAttr(Index, Attribute::InAlloca))
+        AddSlot(Call->getArgOperand(Index));
+  return Barrier;
 }
 
-template <AsanBarrierProfile Profile> struct AsanMAIRBarrierTrait {
-  static bool isForwardBarrier(const Instruction &I) {
-    constexpr bool BlocksSync = Profile == AsanShared;
-    const auto *CB = dyn_cast<CallBase>(&I);
-    if (CB &&
-        (isa<AnyMemIntrinsic>(CB) || mair::isSanitizerCoverageCallback(*CB)))
-      return false;
-    if (BlocksSync && mair::maySynchronize(I, mair::SyncDirection::Both))
-      return true;
-    if (!CB)
-      return false;
-    switch (CB->getIntrinsicID()) {
-    case Intrinsic::lifetime_start:
-    case Intrinsic::lifetime_end:
-    case Intrinsic::stackrestore:
-    case Intrinsic::assume:
-    case Intrinsic::prefetch:
-    case Intrinsic::stacksave:
-    case Intrinsic::experimental_noalias_scope_decl:
-      return false;
-    default:
-      break;
-    }
-    if (!CB->mayWriteToMemory())
-      return false;
-    if ((Profile != AsanNonHeap && mair::mayFreeHeap(*CB)) ||
-        !CB->onlyAccessesArgMemory())
-      return true;
-    for (auto [Index, Operand] : enumerate(CB->data_ops())) {
-      Type *Ty = Operand->getType();
-      if (Ty->isIntOrIntVectorTy() || Ty->isFPOrFPVectorTy() ||
-          CB->onlyReadsMemory(Index))
-        continue;
-      const auto *AI = Ty->isPointerTy()
-                           ? dyn_cast<AllocaInst>(getUnderlyingObject(Operand))
-                           : nullptr;
-      if (!AI || AI->isUsedWithInAlloca())
-        return true;
-    }
-    return false;
-  }
+// Heap and global objects never lie in a stack slot.
+static bool asanFactsRestrict(const mair::MemoryObject &Object) {
+  using Kind = mair::MemoryObject::Kind;
+  return Object.getKind() == Kind::Stack || Object.getKind() == Kind::Unknown;
+}
 
-  static bool isBackwardBarrier(const Instruction &I) {
-    const auto *CB = dyn_cast<CallBase>(&I);
-    return isForwardBarrier(I) ||
-           (!(CB && mair::isSanitizerCoverageCallback(*CB)) &&
-            !isGuaranteedToTransferExecutionToSuccessor(&I));
-  }
-
-  static constexpr mair::BarrierProfile Barriers{isForwardBarrier,
-                                                 isBackwardBarrier};
-};
+// Within a function, only heap memory changes its addressability at a
+// synchronization, when another thread frees or allocates it. A stack or
+// global object keeps it until the function returns, apart from lifetime
+// markers, which MAIR tracks per slot. MAIR passes are intra-procedural, so
+// such objects ignore synchronization. The shadow of a global, including
+// what init-order checking poisons while its module is initialized, is
+// settled by the module constructors before any user function runs.
+//
+// TODO: libc++ container annotations can change the addressability of a
+// stack or global buffer across a synchronization, e.g. for a pmr container
+// on a monotonic_buffer_resource. They are optional and rarely used that way,
+// so they are not considered yet.
+static mair::BarrierCause asanAlsoIgnores(const mair::MemoryObject &Object) {
+  using Kind = mair::MemoryObject::Kind;
+  return Object.getKind() == Kind::Stack || Object.getKind() == Kind::Global
+             ? mair::BarrierCause::Sync
+             : mair::BarrierCause::None;
+}
 
 #endif
 
@@ -4536,13 +4541,9 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
             return std::nullopt;
           return SizeOffset.Size.getZExtValue();
         });
-  Config.setBarrierPolicy({{AsanMAIRBarrierTrait<AsanShared>::Barriers,
-                            AsanMAIRBarrierTrait<AsanNonHeap>::Barriers,
-                            AsanMAIRBarrierTrait<AsanPrivateHeap>::Barriers},
-                           selectAsanBarrierProfile,
-                           /*AssumeCaptured=*/false,
-                           /*TrackStackLifetimes=*/true});
-  mair::MAOpt<> Opt(F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
+  Config.setBarrierPolicy({classifyAsanBarrier, asanAlsoIgnores,
+                           asanFactsRestrict, /*AssumeCaptured=*/false});
+  mair::MAOpt Opt(F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
   Opt.build();
   FunctionModified |= Opt.hasModifiedIR();
 

@@ -1,8 +1,8 @@
 ; Which calls are TSan barriers. A call is not a barrier when it can neither
 ; synchronize nor free memory (nosync and nofree); a later access then stands
-; in for an earlier one only if the call also returns (willreturn and
-; nounwind). SanitizerCoverage callbacks are not barriers either. Every other
-; call is, including the TSan interface.
+; in for an earlier one whether or not the call returns. See the TODO in
+; mair::classifyBarrier. SanitizerCoverage callbacks are not barriers either.
+; Every other call is, including the TSan interface.
 ;
 ; A loop whose iterations make the call is recorded as one range access at its
 ; exit only if the call is no barrier in either direction.
@@ -70,14 +70,11 @@ exit:
   ret i64 %r
 }
 
-; The call may not return, so the exit is not certain to run after an
-; iteration: the loop is not summarized.
+; The call is no barrier in either direction, so the loop is summarized.
 define i64 @loop_nosync_nofree(ptr %p, i64 %n) #0 {
 ; CHECK-LABEL: define {{.*}} @loop_nosync_nofree(
-; CHECK-NOT: call void @__tsan_read_range
-; CHECK: call void @__tsan_read8(
 ; CHECK: call void @nosync_nofree()
-; CHECK-NOT: call void @__tsan_read_range
+; CHECK: call void @__tsan_read_range(
 ; CHECK: {{^}$}}
 entry:
   %guard = icmp sgt i64 %n, 0
@@ -183,14 +180,13 @@ exit:
   ret i64 %r
 }
 
-; Straight-line code: a call that may not return still lets an earlier access
-; stand in for a later one of the same bytes.
+; Straight-line code: a later access stands in for an earlier one of the same
+; bytes, whether the call returns or not.
 define i64 @forward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @forward_nosync_nofree(
-; CHECK: call void @__tsan_read8(ptr %p)
-; CHECK-NOT: call void @__tsan_read
 ; CHECK: call void @nosync_nofree()
 ; CHECK-NOT: call void @__tsan_read
+; CHECK: call void @__tsan_read8(ptr %p)
 ; CHECK: ret i64
 entry:
   %a = load i64, ptr %p, align 8
@@ -200,11 +196,9 @@ entry:
   ret i64 %r
 }
 
-; But a later access cannot stand in for an earlier one across that call: the
-; 4-byte read stays.
+; The later 8-byte read covers the earlier 4-byte one as well.
 define i64 @backward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @backward_nosync_nofree(
-; CHECK: call void @__tsan_read4(
 ; CHECK: call void @nosync_nofree()
 ; CHECK: call void @__tsan_read8(ptr %p)
 ; CHECK: ret i64

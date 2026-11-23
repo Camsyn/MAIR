@@ -5,12 +5,12 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SparseBitVector.h"
-#include "llvm/ADT/TinyPtrVector.h"
 
 #include <map>
-#include <utility>
+#include <tuple>
 #include <vector>
 
 namespace mair {
@@ -20,39 +20,31 @@ namespace mair {
 /// A source program point reaches a target when a path of one or more typed
 /// edges leads from it to the target. This is a may-union over paths, not a
 /// CFG intersection. A PostDom edge that iterates a cycle is open only to
-/// observations that are invariant in that cycle, so there is one relation
-/// for each queried combination of closed cycles and barrier profiles. An
-/// unknown allocation bound closes all lifetime edges in a shared profile.
-/// A named lifetime slot is checked on the candidate path.
-/// Program points in one strongly connected component are reached by the
-/// same sources, so the sets are stored per component.
+/// observations that are invariant in that cycle, and an edge with barriers
+/// only to the memory objects that can cross them. So there is one relation
+/// for each combination of closed cycles and barrier restriction that some
+/// observation has. Program points in one strongly connected component are
+/// reached by the same sources, so the sets are stored per component.
 class RedundantObservationInfo {
   struct Reachability {
     std::vector<unsigned> ComponentOf;
     std::vector<llvm::SparseBitVector<>> ReachingSources;
     /// Per component, the number of observations in its reaching sources.
     std::vector<unsigned> NumReachingObservations;
-
-    const llvm::SparseBitVector<> &sourcesFor(unsigned Target) const {
-      return ReachingSources[ComponentOf[Target]];
-    }
   };
 
+  /// An edge that may propagate coverage, reversed: it is stored at its
+  /// target and names its source.
   struct EnabledEdge {
     unsigned From;
-    unsigned BlockedProfiles;
     uint64_t ClosedCycle;
-    llvm::TinyPtrVector<const llvm::Value *> LifetimeSlots;
-
-    bool isOpen(uint64_t Closed, unsigned Profiles) const {
-      return !(ClosedCycle & Closed) && !(BlockedProfiles & Profiles);
-    }
+    BarrierSummary Barrier;
   };
 
-  struct Restrictions {
-    unsigned Profiles;
-    const llvm::Value *MarkedSlot;
-  };
+  /// The closed cycles and the barrier restriction of an observation, with
+  /// the restriction reduced to the barriers on the enabled edges so that
+  /// objects alike in this graph share a relation.
+  using RelationKey = std::tuple<uint64_t, uint8_t, bool>;
 
   llvm::DenseMap<const ProgramPoint *, unsigned> PointIndex;
   std::vector<const ProgramPoint *> Points;
@@ -61,40 +53,29 @@ class RedundantObservationInfo {
   llvm::SmallVector<const llvm::Cycle *, 4> IteratedCycles;
   std::vector<llvm::SmallVector<EnabledEdge, 2>> Predecessors;
   llvm::BitVector IsSource;
-  unsigned RestrictedProfiles = 0;
-  unsigned MotionRestrictedProfiles = 0;
-  llvm::DenseSet<const llvm::Value *> MarkedSlots;
-  mutable std::map<std::pair<uint64_t, unsigned>, Reachability> Cache;
+  /// The barrier causes and facts on the enabled edges.
+  BarrierCause EdgeCauses = BarrierCause::None;
+  bool EdgeHasFacts = false;
+  std::map<RelationKey, Reachability> Relations;
 
   uint64_t closedCycles(const Observation &Obs) const;
-  Restrictions restrictions(const Observation &Obs) const;
-  const Reachability &getReachability(uint64_t Closed, unsigned Profiles) const;
-  bool hasSlotPath(unsigned Source, unsigned Target, uint64_t Closed,
-                   unsigned Profiles, const llvm::Value *Slot,
-                   const Reachability &Reach) const;
+  BarrierRestriction restrictionOf(const Observation &Obs) const;
+  RelationKey relationKey(const Observation &Obs) const;
+  Reachability computeReachability(uint64_t Closed,
+                                   const BarrierRestriction &Restriction) const;
 
 public:
-  static constexpr unsigned LifetimeRestriction = 1u << 8;
-  size_t getNumReachabilityTables() const { return Cache.size(); }
-  unsigned getMotionRestrictedProfiles() const {
-    return MotionRestrictedProfiles;
-  }
-
-  /// Find a covering observation outside \p ExcludedSources whose program
-  /// point reaches that of \p Obs, or return nullptr if none exists.
+  /// Whether an observation that is not in \p ExcludedSources, and whose
+  /// program point reaches the program point of \p Obs, covers \p Obs.
   /// \p SE is passed on to Observation::covers. A witness must also be
   /// invariant in every iterated cycle that \p Obs is invariant in, so that
-  /// an edge open to \p Obs is open to the witness too. The same path must
-  /// admit both observations' barrier profiles.
-  const Observation *
-  findWitness(const Observation &Obs,
-              const llvm::DenseSet<const Observation *> &ExcludedSources,
-              llvm::ScalarEvolution *SE = nullptr) const;
+  /// an edge open to \p Obs is open to the witness too. A witness observes
+  /// the same memory object, so the barriers \p Obs can cross are those the
+  /// witness can cross.
   bool isCovered(const Observation &Obs,
                  const llvm::DenseSet<const Observation *> &ExcludedSources,
-                 llvm::ScalarEvolution *SE = nullptr) const {
-    return findWitness(Obs, ExcludedSources, SE) != nullptr;
-  }
+                 llvm::ScalarEvolution *SE = nullptr) const;
+  size_t getNumRelations() const { return Relations.size(); }
 
 private:
   friend class RedundantObservationAnalysis;

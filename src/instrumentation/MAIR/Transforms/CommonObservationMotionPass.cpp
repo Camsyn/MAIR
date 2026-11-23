@@ -51,17 +51,6 @@ bool isSink(MotionDirection Direction) {
 using NeighborBlocks = SmallSetVector<const BasicBlock *, 4>;
 using NeighborProgramPoints = SmallVector<ProgramPoint *, 4>;
 
-struct RestrictedEdge {
-  size_t NeighborIndex;
-  const ProgramPointEdge *Edge;
-};
-
-struct CommonObservations {
-  SmallVector<Observation *, 4> Matches;
-  Observation *AtTarget = nullptr;
-  Align OutputAlign;
-};
-
 bool collectNeighborBlocks(const BasicBlock &BB, MotionDirection Direction,
                            NeighborBlocks &Neighbors) {
   if (isSink(Direction))
@@ -73,40 +62,28 @@ bool collectNeighborBlocks(const BasicBlock &BB, MotionDirection Direction,
 
 bool findCommonObservations(ArrayRef<ProgramPoint *> NeighborPPs,
                             ProgramPoint &Target,
-                            ArrayRef<RestrictedEdge> RestrictedEdges,
-                            CommonObservations &Common) {
+                            ArrayRef<const ProgramPointEdge *> RestrictedEdges,
+                            SmallVectorImpl<Observation *> &Matches) {
   assert(!NeighborPPs.empty() &&
          "common motion requires neighbor program points");
-  auto &Matches = Common.Matches;
   for (Observation &Candidate : *NeighborPPs.front()) {
     if (!Candidate.isMovable() || !Candidate.isContiguous())
       continue;
+    // The copies are equivalent, so one of them answers for all.
+    if (any_of(RestrictedEdges, [&](const ProgramPointEdge *Edge) {
+          return !Edge->isOpenTo(Candidate);
+        }))
+      continue;
+
     Matches.assign({&Candidate});
-    const Observation *Output = &Candidate;
     for (ProgramPoint *Neighbor : drop_begin(NeighborPPs)) {
       Observation *Match =
           findEquivalentMovableObservation(*Neighbor, Candidate);
       if (!Match)
         break;
       Matches.push_back(Match);
-      if (Match->getContiguousRegion()->getAlign() <
-          Output->getContiguousRegion()->getAlign())
-        Output = Match;
     }
     if (Matches.size() != NeighborPPs.size())
-      continue;
-    Common.AtTarget = findEquivalentMovableObservation(Target, Candidate);
-    if (Common.AtTarget && Common.AtTarget->getContiguousRegion()->getAlign() >
-                               Output->getContiguousRegion()->getAlign())
-      Output = Common.AtTarget;
-    Common.OutputAlign = Output->getContiguousRegion()->getAlign();
-    if (any_of(RestrictedEdges, [&](const RestrictedEdge &Restriction) {
-          const Observation &Source = *Matches[Restriction.NeighborIndex];
-          return !Restriction.Edge->isOpenTo(Source) ||
-                 (Source.getContiguousRegion()->getAlign() !=
-                      Common.OutputAlign &&
-                  !Output->canCross(Restriction.Edge->getBarrierKind()));
-        }))
       continue;
     // All copies are shared by every neighbor, so their SSA operands must be
     // visible at the common target in a valid, materializable graph.
@@ -119,13 +96,22 @@ bool findCommonObservations(ArrayRef<ProgramPoint *> NeighborPPs,
 }
 
 void moveObservationsToTarget(ProgramPoint &Target,
-                              const CommonObservations &Common,
+                              ArrayRef<Observation *> Matches,
                               MotionDirection Direction) {
-  ArrayRef<Observation *> Matches = Common.Matches;
   assert(!Matches.empty() && "common motion requires matching observations");
   ArrayRef<Observation *> ToMerge = Matches;
-  Observation *Accumulator = Common.AtTarget;
-  if (!Accumulator) {
+  // The neighbors lie on exclusive paths, so the target can only claim the
+  // alignment that every one of them proves. An observation already at the
+  // target runs there anyway and proves its own.
+  Align OutputAlign = Matches.front()->getContiguousRegion()->getAlign();
+  for (const Observation *Obs : drop_begin(Matches))
+    OutputAlign = std::min(OutputAlign, Obs->getContiguousRegion()->getAlign());
+  Observation *Accumulator =
+      findEquivalentMovableObservation(Target, *Matches.front());
+  if (Accumulator) {
+    OutputAlign =
+        std::max(OutputAlign, Accumulator->getContiguousRegion()->getAlign());
+  } else {
     Accumulator = &Target.addObservation(*Matches.front());
     ToMerge = Matches.drop_front();
   }
@@ -134,7 +120,7 @@ void moveObservationsToTarget(ProgramPoint &Target,
     assert(Merged && "exact common observations must be mergeable");
     (void)Merged;
   }
-  Accumulator->setContiguousAlignment(Common.OutputAlign);
+  Accumulator->setContiguousAlignment(OutputAlign);
   for (Observation *Obs : Matches)
     Obs->getParent()->erase(*Obs);
 
@@ -175,25 +161,25 @@ bool moveOneCommonObservation(MAIRGraph &G, const BasicBlock &BB,
   // Sinking around a backedge would evaluate the address with the values of
   // the next iteration, so an edge that iterates a cycle takes only
   // observations that are invariant in it.
-  SmallVector<RestrictedEdge, 4> RestrictedEdges;
-  for (auto [Index, Neighbor] : enumerate(NeighborPPs)) {
+  SmallVector<const ProgramPointEdge *, 4> RestrictedEdges;
+  for (ProgramPoint *Neighbor : NeighborPPs) {
     if (Neighbor == &Target || !Neighbor->hasAlwaysGuard())
       return false;
     const ProgramPointEdge *Edge = Neighbor->findParent(Target, Kind);
     if (!Edge)
       return false;
-    if (Edge->getIteratedCycle() || Edge->getBarrierKind() != BarrierKind::None)
-      RestrictedEdges.push_back({Index, Edge});
+    if (Edge->getIteratedCycle() || !Edge->getBarrier().isNone())
+      RestrictedEdges.push_back(Edge);
   }
 
   // 4. Find one observation common to every neighbor program point.
-  CommonObservations Common;
-  if (!findCommonObservations(NeighborPPs, Target, RestrictedEdges, Common))
+  SmallVector<Observation *, 4> Matches;
+  if (!findCommonObservations(NeighborPPs, Target, RestrictedEdges, Matches))
     return false;
 
   // 5. Move the common observations to Target. The fixed-point loop restarts
   // the scan.
-  moveObservationsToTarget(Target, Common, Direction);
+  moveObservationsToTarget(Target, Matches, Direction);
   return true;
 }
 

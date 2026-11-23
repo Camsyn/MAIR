@@ -1,9 +1,10 @@
-// A nosync, nofree call writing only through a known stack argument preserves
-// ASan's shadow, as do the SanitizerCoverage callbacks.
-// Such calls are not barriers, so a loop that makes one is still checked once
-// after its exit. Calls ASan turns into shadow updates stay barriers even
-// though they are nosync and nofree: lifetime markers (use-after-scope) and
-// stackrestore (__asan_allocas_unpoison). So does any other call.
+// A nosync, nofree call preserves ASan's shadow, whatever memory it writes,
+// as do the SanitizerCoverage callbacks. Such calls are not barriers, so a
+// loop that makes one is still checked once after its exit. Calls ASan turns
+// into shadow updates stay barriers to the stack slots they name even though
+// they are nosync and nofree: lifetime markers (use-after-scope) and
+// stackrestore (__asan_allocas_unpoison). Any call that may synchronize or
+// free is a barrier to heap and unknown memory.
 // RUN: env MAIR=1 %clang -asan -O1 -S -emit-llvm %s -o - | FileCheck %s
 // RUN: env MAIR=1 %clang -asan -O1 -fsanitize=fuzzer-no-link -S -emit-llvm %s \
 // RUN:   -o - | FileCheck %s --check-prefix=FUZZ
@@ -48,10 +49,9 @@ long nosync_call_loop(long *p, long n, long *c) {
   return s;
 }
 // CHECK-LABEL: define {{.*}} @nosync_call_loop(
-// CHECK-NOT: call void @__asan_loadN(
-// CHECK: call void @__asan_report_load8(
-// CHECK: call {{.*}}@bump(
-// CHECK-NOT: call void @__asan_loadN(
+// CHECK-NOT: call void @__asan_report_load8
+// CHECK: call void @__asan_loadN(
+// CHECK-NOT: call void @__asan_report_load8
 // CHECK: {{^}$}}
 
 long nosync_stack_arg_loop(long *p, long n) {

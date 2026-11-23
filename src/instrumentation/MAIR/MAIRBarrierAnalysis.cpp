@@ -1,20 +1,70 @@
 #include "MAIR/MAIRBarrierAnalysis.h"
 
 #include "llvm/ADT/DepthFirstIterator.h"
-#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/AtomicOrdering.h"
+#include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
 
 namespace mair {
+
+bool BarrierSummary::add(BarrierCause More) {
+  if (isAlways() || (Causes | More) == Causes)
+    return false;
+  if (any(More & BarrierCause::Always)) {
+    Causes = BarrierCause::Always;
+    UnnamedFact = false;
+    Facts.clear();
+  } else {
+    Causes |= More;
+  }
+  return true;
+}
+
+bool BarrierSummary::addFact(const Value *Fact) {
+  if (isAlways())
+    return false;
+  if (Fact ? is_contained(Facts, Fact) : UnnamedFact)
+    return false;
+  if (Fact)
+    Facts.push_back(Fact);
+  else
+    UnnamedFact = true;
+  return true;
+}
+
+bool BarrierSummary::add(const BarrierSummary &Other) {
+  bool Changed = add(Other.Causes);
+  if (Other.UnnamedFact)
+    Changed |= addFact(nullptr);
+  for (const Value *Fact : Other.Facts)
+    Changed |= addFact(Fact);
+  return Changed;
+}
+
+BarrierSummary BarrierSummary::growth(const BarrierSummary &Now,
+                                      const BarrierSummary &Before) {
+  BarrierSummary Delta;
+  Delta.add(Now.Causes & ~Before.Causes);
+  if (Now.UnnamedFact && !Before.UnnamedFact)
+    Delta.addFact(nullptr);
+  for (const Value *Fact : Now.Facts)
+    if (!is_contained(Before.Facts, Fact))
+      Delta.addFact(Fact);
+  return Delta;
+}
 
 static AtomicOrdering getSuccessOrdering(const Instruction &I) {
   if (const auto *Load = dyn_cast<LoadInst>(&I))
@@ -40,17 +90,6 @@ bool isReleaseSync(const Instruction &I) {
   return isReleaseOrStronger(getSuccessOrdering(I));
 }
 
-bool maySynchronize(const Instruction &I, SyncDirection Direction) {
-  if (const auto *Call = dyn_cast<CallBase>(&I))
-    return !Call->hasFnAttr(Attribute::NoSync);
-  return (Direction != SyncDirection::Release && isAcquireSync(I)) ||
-         (Direction != SyncDirection::Acquire && isReleaseSync(I));
-}
-
-bool mayFreeHeap(const CallBase &Call) {
-  return Call.mayWriteToMemory() && !Call.hasFnAttr(Attribute::NoFree);
-}
-
 bool isSanitizerCoverageCallback(const CallBase &CB) {
   const Function *Callee = CB.getCalledFunction();
   if (!Callee)
@@ -61,38 +100,79 @@ bool isSanitizerCoverageCallback(const CallBase &CB) {
          Name.starts_with("__sanitizer_cov_store");
 }
 
-bool MAIRBarrierAnalysisCore::isBarrierBlock(const BasicBlock &BB,
-                                             bool Forward) {
-  auto &Memo = Forward ? FwdBarrierBBMemo : BwdBarrierBBMemo;
-  auto [It, Inserted] = Memo.try_emplace(&BB, false);
-  if (Inserted)
-    It->second = hasAnyBarrier(BB, Forward);
-  return It->second;
+BarrierCause classifyBarrier(const Instruction &I, SyncDirection Sync) {
+  const auto *Call = dyn_cast<CallBase>(&I);
+  if (Call &&
+      (isa<AnyMemIntrinsic>(Call) || isSanitizerCoverageCallback(*Call)))
+    return BarrierCause::None;
+  BarrierCause Causes = BarrierCause::None;
+  if (Call) {
+    if (!Call->hasFnAttr(Attribute::NoSync))
+      Causes |= BarrierCause::Sync;
+    if (!Call->onlyReadsMemory() && !Call->hasFnAttr(Attribute::NoFree))
+      Causes |= BarrierCause::Free;
+  } else if ((Sync != SyncDirection::Release && isAcquireSync(I)) ||
+             (Sync != SyncDirection::Acquire && isReleaseSync(I))) {
+    Causes |= BarrierCause::Sync;
+  }
+  return Causes;
 }
 
-bool MAIRBarrierAnalysisCore::hasBarrierBetween(const BasicBlock &BB,
-                                                const Instruction *From,
-                                                const Instruction *To,
-                                                bool Forward) {
-  if (From && From == To)
-    return false;
-  if (!hasAnyBarrier(BB, From, To, Forward))
-    return false;
-  (Forward ? FwdBarrierBBMemo : BwdBarrierBBMemo)[&BB] = true;
-  return true;
+MAIRBarrierSites::MAIRBarrierSites(const Function &F,
+                                   const MAIRBarrierPolicy &Policy) {
+  for (const BasicBlock &BB : F)
+    for (const Instruction &I : BB) {
+      Site S{Policy.classify(I, /*Forward=*/true),
+             Policy.classify(I, /*Forward=*/false)};
+      if (S.Forward.isNone() && S.Backward.isNone())
+        continue;
+      Site &Block = Blocks[&BB];
+      Block.Forward.add(S.Forward);
+      Block.Backward.add(S.Backward);
+      Sites.try_emplace(&I, std::move(S));
+    }
 }
 
-// Whether a barrier can run between the witness and the observation it
-// covers. Forward, From dominates To and the witness is at the end of From;
-// backward, To post-dominates From and the witness is at the start of To.
+const BarrierSummary &MAIRBarrierSites::none() {
+  static const BarrierSummary None;
+  return None;
+}
+
+const BarrierSummary &MAIRBarrierSites::at(const Instruction &I,
+                                           bool Forward) const {
+  auto It = Sites.find(&I);
+  return It == Sites.end() ? none() : It->second.get(Forward);
+}
+
+const BarrierSummary &MAIRBarrierSites::inBlock(const BasicBlock &BB,
+                                                bool Forward) const {
+  auto It = Blocks.find(&BB);
+  return It == Blocks.end() ? none() : It->second.get(Forward);
+}
+
+BarrierSummary
+MAIRBarrierSites::in(iterator_range<BasicBlock::const_iterator> Range,
+                     bool Forward) const {
+  BarrierSummary Result;
+  if (Range.empty() || inBlock(*Range.begin()->getParent(), Forward).isNone())
+    return Result;
+  for (const Instruction &I : Range)
+    Result.add(at(I, Forward));
+  return Result;
+}
+
+// Which barriers can run between the witness and the observation it covers.
+// Forward, the witness block W dominates the covered block C and the witness
+// is at the end of W; backward, W post-dominates C and the witness is at the
+// start of W.
 //
 // A path counts from the last run of the witness block, so the search stops
 // there. The covered block has no such limit:
 //
-//   H:  call void @barrier()            ; From
+//   H:  call void @barrier()            ; C
 //       store i32 0, ptr %p
 //       br i1 %c, label %A, label %B
-//   B:  store i32 1, ptr %p             ; To, post-dominates H
+//   B:  store i32 1, ptr %p             ; W, post-dominates H
 //       br i1 %done, label %exit, label %A
 //   A:  br label %H
 //
@@ -101,53 +181,50 @@ bool MAIRBarrierAnalysisCore::hasBarrierBetween(const BasicBlock &BB,
 // them. So when a circuit through the covered block avoids the witness
 // block, the covered block counts as well.
 //
-// Both cases together: let G - W be the CFG without the witness block W,
-// with its edges reversed for the backward direction. A covered block C has a
-// barrier path iff a block B with a barrier reaches C by a nonempty path in
-// G - W. For B != C, B runs between W and C; B == C is the circuit through C.
-// Above, backward, H reaches itself through A in G - B.
+// Both cases together: let G - W be the CFG without W, with its edges
+// reversed for the backward direction. A barrier of block B lies between W
+// and C iff B reaches C by a nonempty path in G - W. For B != C, B runs
+// between W and C; B == C is the circuit through C. Above, backward, H
+// reaches itself through A in G - B.
 //
 // The graph builder asks for every block, and blocks with the same witness
 // share their searches. In a large switch, every block where cases join has
 // the switch block as its immediate dominator and lies behind most of the
-// cases, so one search per covered block is quadratic. A shared reverse walk
-// finds the region reaching any covered block in G - W. From all sites of a
-// given profile or slot we then flood their successors in this region once.
-// An Always block supplies the complete answer downstream, so it can end a
-// reverse walk unless it is itself a queried endpoint.
-template <class GetBlockBarrier>
-static SmallVector<BarrierSummary>
-collectBarrierPaths(const BasicBlock &Witness,
-                    ArrayRef<const BasicBlock *> Covered, bool Forward,
-                    const MAIRBarrierPolicy &Policy, GetBlockBarrier Get) {
-  using Blocks = SmallVector<const BasicBlock *, 4>;
-  Blocks Always;
-  SmallVector<Blocks, 8> Profiles(Policy.profiles().size());
-  SmallMapVector<const Value *, Blocks, 4> Slots;
-  SmallDenseMap<const BasicBlock *, BarrierSummary, 8> Answers;
+// cases, so one search per covered block is quadratic. One call instead
+// answers all covered blocks of one witness:
+//   1. depth-first searches against the edges from all covered blocks, which
+//      treat W as visited, find the region R of blocks that reach a covered
+//      block in G - W;
+//   2. the barriers of the blocks of R flow along the edges within R to a
+//      fixed point. What reaches a covered block is its answer.
+// Every block of a path from a barrier to a covered block reaches that block,
+// so the flow need not leave R.
+//
+// The searches need not pass a block whose barriers are Always and that is
+// not covered. Every covered block it reaches gets Always from it, which
+// subsumes every other barrier. Where such barriers are dense, as calls are
+// for TSan, this keeps R close to the covered blocks.
+//
+// A block's summary only grows, and it can take each cause and slot once, so
+// the flow costs O((|R| + edges within R) * (causes + slots)) at worst and
+// usually little more than one pass.
+SmallVector<BarrierSummary>
+MAIRBarrierSites::paths(const BasicBlock &Witness,
+                        ArrayRef<const BasicBlock *> Covered,
+                        bool Forward) const {
+  SmallVector<BarrierSummary> Result(Covered.size());
+  if (Blocks.empty())
+    return Result;
+
+  SmallPtrSet<const BasicBlock *, 8> CoveredSet(llvm::from_range, Covered);
   df_iterator_default_set<const BasicBlock *> Region;
   Region.insert(&Witness);
-  for (const auto *Block : Covered)
-    Answers.try_emplace(Block);
-
   auto Search = [&](auto Range) {
     for (auto It = Range.begin(), End = Range.end(); It != End;) {
-      const BasicBlock *Block = *It;
-      const BarrierSummary &Barrier = Get(*Block);
-      if (Barrier.Profiles == BarrierKind::Always) {
-        Always.push_back(Block);
-        if (!Answers.contains(Block)) {
-          It.skipChildren();
-          continue;
-        }
-      } else {
-        for (auto [Index, Seeds] : enumerate(Profiles))
-          if (barrierBlocksProfile(Barrier.Profiles, Index))
-            Seeds.push_back(Block);
-        for (const Value *Slot : Barrier.LifetimeSlots)
-          Slots[Slot].push_back(Block);
-      }
-      ++It;
+      if (!CoveredSet.contains(*It) && inBlock(**It, Forward).isAlways())
+        It.skipChildren();
+      else
+        ++It;
     }
   };
   for (const BasicBlock *Block : Covered) {
@@ -157,76 +234,44 @@ collectBarrierPaths(const BasicBlock &Witness,
       Search(depth_first_ext(Block, Region));
   }
 
-  SmallPtrSet<const BasicBlock *, 32> Seen;
-  Blocks Worklist;
-  auto Propagate = [&](const Blocks &Seeds, auto Record) {
-    Seen.clear();
-    auto Mark = [&](const BasicBlock *Next) {
-      if (Next == &Witness || !Region.contains(Next) ||
-          !Seen.insert(Next).second)
-        return;
-      if (auto It = Answers.find(Next); It != Answers.end())
-        Record(It->second);
-      Worklist.push_back(Next);
-    };
-    auto MarkNext = [&](const BasicBlock *Block) {
-      if (Forward)
-        for_each(successors(Block), Mark);
-      else
-        for_each(predecessors(Block), Mark);
-    };
-    for_each(Seeds, MarkNext);
-    while (!Worklist.empty())
-      MarkNext(Worklist.pop_back_val());
-  };
-  Propagate(Always,
-            [](BarrierSummary &Result) { Result = BarrierKind::Always; });
-  for (unsigned Profile = 0; Profile < Profiles.size(); ++Profile)
-    Propagate(Profiles[Profile], [&](BarrierSummary &Result) {
-      Result.Profiles = Policy.summarize(static_cast<uint8_t>(Result.Profiles) |
-                                         (1u << Profile));
-    });
-  for (const auto &Entry : Slots)
-    Propagate(Entry.second, [&](BarrierSummary &Result) {
-      if (Result.Profiles != BarrierKind::Always)
-        Result.LifetimeSlots.push_back(Entry.first);
-    });
-  SmallVector<BarrierSummary> Result;
-  for (const BasicBlock *Block : Covered)
-    Result.push_back(Answers.find(Block)->second);
-  return Result;
-}
+  // Walk the region in the function's block order, so that the facts of a
+  // summary come out in the same order on every run.
+  SmallVector<const BasicBlock *, 32> Ordered;
+  for (const BasicBlock &BB : *Witness.getParent())
+    if (Region.contains(&BB))
+      Ordered.push_back(&BB);
 
-SmallVector<BarrierSummary> summarizeBarrierPaths(
-    const BasicBlock &Witness, ArrayRef<const BasicBlock *> Covered,
-    bool Forward, const MAIRBarrierPolicy &Policy,
-    const DenseMap<const BasicBlock *, BarrierSummary> &BlockBarriers) {
-  if (BlockBarriers.empty())
-    return SmallVector<BarrierSummary>(Covered.size());
-  const BarrierSummary Empty;
-  return collectBarrierPaths(
-      Witness, Covered, Forward, Policy,
-      [&](const BasicBlock &Block) -> const BarrierSummary & {
-        auto It = BlockBarriers.find(&Block);
-        return It == BlockBarriers.end() ? Empty : It->second;
-      });
-}
+  // Reaching[B] holds the barriers that reach B by a nonempty path in R.
+  // Sent[B] is what B has passed on, so that a block that runs again sends
+  // only what it learned since.
+  DenseMap<const BasicBlock *, BarrierSummary> Reaching;
+  DenseMap<const BasicBlock *, BarrierSummary> Sent;
+  SmallVector<const BasicBlock *, 32> Worklist;
+  for (const BasicBlock *Block : Ordered)
+    if (Block != &Witness && !inBlock(*Block, Forward).isNone())
+      Worklist.push_back(Block);
+  while (!Worklist.empty()) {
+    const BasicBlock *Block = Worklist.pop_back_val();
+    BarrierSummary Out =
+        BarrierSummary::combine(inBlock(*Block, Forward), Reaching[Block]);
+    BarrierSummary Delta = BarrierSummary::growth(Out, Sent[Block]);
+    if (Delta.isNone())
+      continue;
+    Sent[Block].add(Delta);
+    auto Flow = [&](const BasicBlock *Next) {
+      if (Next != &Witness && Region.contains(Next) &&
+          Reaching[Next].add(Delta))
+        Worklist.push_back(Next);
+    };
+    if (Forward)
+      for_each(successors(Block), Flow);
+    else
+      for_each(predecessors(Block), Flow);
+  }
 
-BitVector
-MAIRBarrierAnalysisCore::hasBarrierPaths(const BasicBlock &Witness,
-                                         ArrayRef<const BasicBlock *> Covered,
-                                         bool Forward) {
-  auto Summaries =
-      collectBarrierPaths(Witness, Covered, Forward, MAIRBarrierPolicy{},
-                          [&](const BasicBlock &Block) {
-                            return BarrierSummary(isBarrierBlock(Block, Forward)
-                                                      ? BarrierKind::Always
-                                                      : BarrierKind::None);
-                          });
-  BitVector Result(Covered.size());
-  for (auto [Index, Summary] : enumerate(Summaries))
-    if (Summary.Profiles == BarrierKind::Always)
-      Result.set(Index);
+  for (auto [Index, Block] : enumerate(Covered))
+    if (auto It = Reaching.find(Block); It != Reaching.end())
+      Result[Index] = It->second;
   return Result;
 }
 

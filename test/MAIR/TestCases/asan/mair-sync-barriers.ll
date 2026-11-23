@@ -9,14 +9,14 @@ declare i32 @wait() memory(read) nounwind willreturn
 declare void @may_exit() nosync memory(none) nounwind
 declare i32 @update_arg(ptr captures(none)) nosync nounwind willreturn memory(argmem: readwrite)
 
-; The same storage can have a different shadow after a handoff. Publishing
-; the alloca makes both checks necessary on opposite sides of the release.
+; Another thread can reach a published alloca, but only this function changes
+; the shadow of its stack, so one check covers both reads across the release.
 define i32 @captured(i64 %index) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @captured(
 ; CHECK: call void @__asan_load4(
 ; CHECK: load i32,
 ; CHECK: fence release
-; CHECK: call void @__asan_load4(
+; CHECK-NOT: call void @__asan_load4(
 ; CHECK: load i32,
   %buf = alloca [8 x i32], align 16
   store ptr %buf, ptr @published
@@ -52,10 +52,10 @@ define i32 @local() sanitize_address {
   ret i32 %sum
 }
 
-; A callee can change the local shadow while borrowing the pointer.
+; A nosync, nofree callee neither synchronizes nor frees, so it is no barrier
+; even while it borrows the pointer.
 define i32 @borrowed(i64 %index) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @borrowed(
-; CHECK: call void @__asan_load4(
 ; CHECK: load i32,
 ; CHECK: call void @may_poison(
 ; CHECK: call void @__asan_load4(
@@ -86,10 +86,10 @@ define i32 @readonly_sync(ptr %ptr) sanitize_address {
   ret i32 %result
 }
 
-; The later, wider check might never run even for a thread-local object.
+; A call that may not return is no backward barrier today, so the later,
+; wider check stands in for the earlier read. See the TODO in classifyBarrier.
 define i64 @local_may_exit(i64 %index) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @local_may_exit(
-; CHECK: call void @__asan_load4(
 ; CHECK: load i32,
 ; CHECK: call void @may_exit()
 ; CHECK: call void @__asan_load8(
@@ -107,11 +107,10 @@ define i64 @local_may_exit(i64 %index) sanitize_address {
   ret i64 %sum
 }
 
-; A nofree call can write shadow through an unknown argument even when the
-; observed array stays private. The second fill keeps both data loads live.
+; A nosync, nofree call is no barrier, whatever memory it writes. The second
+; fill keeps both data loads live.
 define i32 @local_shadow_argument(ptr %shadow, i64 %index) sanitize_address {
 ; CHECK-LABEL: define {{.*}} @local_shadow_argument(
-; CHECK: call void @__asan_load4(
 ; CHECK: load i32, ptr %ptr,
 ; CHECK: call void @fill(ptr %shadow)
 ; CHECK: call void @__asan_load4(

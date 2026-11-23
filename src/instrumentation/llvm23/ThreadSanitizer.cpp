@@ -213,42 +213,21 @@ struct XsanThreadSanitizer : public ThreadSanitizer {
 };
 
 #ifndef XSAN_PASS
-template <bool TrackFree> struct TsanMAIRBarrierTrait {
-  // Synchronization orders the surrounding accesses. Tracking free also
-  // preserves observations around a change to freed shadow. A later access
-  // stands in for an earlier one only if the call also returns. Fiber switches,
-  // ignores and annotations are TSan interface calls without such attributes.
-  // Memory intrinsics are observations of their own. See "Barrier" in
-  // docs/mair-loops.md.
-  static bool isBarrier(const Instruction &I, bool Backward) {
-    if (const auto *CB = dyn_cast<CallBase>(&I)) {
-      if (isa<AnyMemIntrinsic>(CB) || mair::isSanitizerCoverageCallback(*CB))
-        return false;
-      if ((TrackFree && mair::mayFreeHeap(*CB)) ||
-          (Backward && !isGuaranteedToTransferExecutionToSuccessor(CB)))
-        return true;
-    }
-    return mair::maySynchronize(I, Backward ? mair::SyncDirection::Acquire
-                                            : mair::SyncDirection::Release);
-  }
+// TSan orders accesses by synchronization: an earlier access stands in for a
+// later one up to a release, a later one for an earlier one back to an
+// acquire. Fiber switches, ignores and annotations are TSan interface calls,
+// which are not nosync. See "Barrier" in docs/mair-loops.md.
+static mair::BarrierSummary classifyTsanBarrier(const Instruction &I,
+                                                bool Forward) {
+  // TSan does not observe stack lifetimes, so it records no barrier facts.
+  return mair::classifyBarrier(I, Forward ? mair::SyncDirection::Release
+                                          : mair::SyncDirection::Acquire);
+}
 
-  static bool isForwardBarrier(const Instruction &I) {
-    return isBarrier(I, /*Backward=*/false);
-  }
-  static bool isBackwardBarrier(const Instruction &I) {
-    return isBarrier(I, /*Backward=*/true);
-  }
-
-  static constexpr mair::BarrierProfile Barriers{isForwardBarrier,
-                                                 isBackwardBarrier};
-};
-
-static unsigned selectTsanBarrierProfile(const mair::MemoryObject &Object,
-                                         const mair::MemoryRegion &Region) {
-  using Kind = mair::MemoryObject::Kind;
-  return (Object.getKind() == Kind::Stack ||
-          Object.getKind() == Kind::Global) &&
-         Object.containsRegion(Region);
+// TSan reports a use after free mainly as a race with the free, and Clang's
+// -O3 lets every object ignore frees to keep more observations optimized.
+static mair::BarrierCause tsanIgnoresFree(const mair::MemoryObject &) {
+  return mair::BarrierCause::Free;
 }
 #endif
 
@@ -1214,22 +1193,20 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
   bool SanitizeFunction = F.hasFnAttribute(Attribute::SanitizeThread);
   const DataLayout &DL = F.getParent()->getDataLayout();
   mair::MAIRObservationSelection MAIRSelection;
-  std::unique_ptr<mair::MAOpt<>> Opt;
+  std::unique_ptr<mair::MAOpt> Opt;
 
   if (ClInstrumentMemoryAccesses && SanitizeFunction) {
     auto Config =
         mair::MAIROptimizationConfig::forThreadSanitizer(ClDistinguishVolatile);
-    if (mair::CurrentClangMAIRMode == mair::ClangMAIRMode::O3)
-      Config.setBarrierPolicy({{TsanMAIRBarrierTrait<false>::Barriers},
-                               nullptr,
-                               /*AssumeCaptured=*/true});
-    else
-      Config.setBarrierPolicy({{TsanMAIRBarrierTrait<true>::Barriers,
-                                TsanMAIRBarrierTrait<false>::Barriers},
-                               selectTsanBarrierProfile,
-                               /*AssumeCaptured=*/true});
-    Opt = std::make_unique<mair::MAOpt<>>(F, FAM, nullptr,
-                                          /*KeepFullDebug=*/false, Config);
+    // TSan reports races between threads whatever the object, so every
+    // object may be captured and no object ignores synchronization.
+    bool IgnoreFree = mair::CurrentClangMAIRMode == mair::ClangMAIRMode::O3;
+    Config.setBarrierPolicy({classifyTsanBarrier,
+                             IgnoreFree ? tsanIgnoresFree : nullptr,
+                             /*FactsRestrict=*/nullptr,
+                             /*AssumeCaptured=*/true});
+    Opt = std::make_unique<mair::MAOpt>(F, FAM, nullptr,
+                                        /*KeepFullDebug=*/false, Config);
     Opt->build();
     Res |= Opt->hasModifiedIR();
 

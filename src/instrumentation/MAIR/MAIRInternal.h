@@ -36,8 +36,11 @@ struct MAIRScalarExprNode {
 };
 
 struct MAIRGraphResources {
-  std::optional<llvm::TargetLibraryInfoImpl> LibraryImpl;
-  std::optional<llvm::TargetLibraryInfo> Library;
+  /// The library that identifies allocation functions: the one of the
+  /// function analysis manager, or else the default one of the target.
+  const llvm::TargetLibraryInfo *Library = nullptr;
+  std::optional<llvm::TargetLibraryInfoImpl> OwnedLibraryImpl;
+  std::optional<llvm::TargetLibraryInfo> OwnedLibrary;
   SpecificBumpPtrAllocator<MemoryObject> MemoryObjectAllocator;
   MAIRScalarExprOwner ScalarExprOwner;
   SpecificBumpPtrAllocator<MAIRScalarExprNode> ScalarExprAllocator;

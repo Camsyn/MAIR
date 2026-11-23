@@ -87,7 +87,7 @@ TEST(MAOpt, BuildsOptimizesAndExposesProgramPointObservations) {
   FAM.registerPass([] { return llvm::LoopAnalysis(); });
   FAM.registerPass([] { return llvm::ScalarEvolutionAnalysis(); });
 
-  MAOpt<> Opt(F, FAM, &PIC, /*KeepFullDebug=*/true);
+  MAOpt Opt(F, FAM, &PIC, /*KeepFullDebug=*/true);
   MAIRGraph &Graph = Opt.build();
   ASSERT_TRUE(Graph.verify());
   ASSERT_FALSE(Opt.optimize());
@@ -102,7 +102,7 @@ TEST(MAOpt, BuildsOptimizesAndExposesProgramPointObservations) {
   }
   EXPECT_EQ(NumObservations, 2u);
 
-  MAOpt<> O1(F, FAM, &PIC, /*KeepFullDebug=*/false);
+  MAOpt O1(F, FAM, &PIC, /*KeepFullDebug=*/false);
   O1.build();
   ASSERT_FALSE(O1.optimize());
   EXPECT_TRUE(O1.getGraph().verify());
@@ -135,7 +135,7 @@ TEST(MAOpt, RetainsSelectedObservations) {
   FAM.registerPass([] { return llvm::LoopAnalysis(); });
   FAM.registerPass([] { return llvm::ScalarEvolutionAnalysis(); });
 
-  MAOpt<> Opt(F, FAM, &PIC, /*KeepFullDebug=*/true);
+  MAOpt Opt(F, FAM, &PIC, /*KeepFullDebug=*/true);
   MAIRGraph &Graph = Opt.build();
   const MemoryObject *PObject = Graph.getMemoryObject(*P);
   const MemoryObject *QObject = Graph.getMemoryObject(*Q);
@@ -233,8 +233,9 @@ exit:
   llvm::PassInstrumentationCallbacks PIC;
   llvm::FunctionAnalysisManager FAM;
   registerLoopAnalyses(FAM, PIC);
-  MAOpt<CallBarrierTrait> Opt(F, FAM, &PIC, false,
-                              MAIROptimizationConfig::forAddressSanitizer());
+  auto Config = MAIROptimizationConfig::forAddressSanitizer();
+  Config.setBarrierPolicy(MAIRBarrierPolicy::fromTraits<CallBarrierTrait>());
+  MAOpt Opt(F, FAM, &PIC, false, Config);
   Opt.build();
   ASSERT_FALSE(Opt.optimize());
 
@@ -274,19 +275,26 @@ merge:
   ASSERT_TRUE(M);
 
   llvm::Function &F = *M->getFunction("f");
-  MAIRBarrierAnalysis<CallBarrierTrait> Analysis;
+  MAIRBarrierSites Sites(F, MAIRBarrierPolicy::fromTraits<CallBarrierTrait>());
   const llvm::BasicBlock &Entry = *F.begin();
   const llvm::BasicBlock &Then = *std::next(F.begin());
   const llvm::BasicBlock &Merge = *std::next(F.begin(), 3);
-  EXPECT_TRUE(
-      Analysis.hasFwdBarrierBetween(Then, nullptr, Then.getTerminator()));
-  EXPECT_FALSE(Analysis.hasFwdBarrierBetween(Merge, &Merge.front(),
-                                             Merge.getTerminator()));
-  EXPECT_TRUE(Analysis.hasFwdBarrierPath(Entry, Merge));
-  EXPECT_FALSE(Analysis.hasBwdBarrierPath(Merge, Entry));
+  EXPECT_TRUE(Sites.inBlock(Then, /*Forward=*/true).isAlways());
+  EXPECT_TRUE(Sites
+                  .in(llvm::make_range(Then.begin(),
+                                       Then.getTerminator()->getIterator()),
+                      /*Forward=*/true)
+                  .isAlways());
+  EXPECT_TRUE(Sites
+                  .in(llvm::make_range(Merge.begin(),
+                                       Merge.getTerminator()->getIterator()),
+                      /*Forward=*/true)
+                  .isNone());
+  EXPECT_TRUE(Sites.paths(Entry, {&Merge}, /*Forward=*/true)[0].isAlways());
+  EXPECT_TRUE(Sites.paths(Entry, {&Merge}, /*Forward=*/false)[0].isNone());
 }
 
-TEST(MAIRBarrierAnalysis, LazilyQueriesBarrierTrait) {
+TEST(MAIRBarrierAnalysis, ClassifiesEachInstructionOnceInEachDirection) {
   llvm::LLVMContext Ctx;
   auto M = parseModule(R"IR(
 declare void @barrier()
@@ -307,32 +315,19 @@ clean:
   llvm::Function &F = *M->getFunction("f");
   llvm::BasicBlock &Entry = F.getEntryBlock();
   llvm::BasicBlock &Clean = *std::next(F.begin());
-  auto InstIt = Entry.begin();
-  llvm::Instruction *Load = &*InstIt++;
-  llvm::Instruction *Call = &*InstIt++;
-  llvm::Instruction *Store = &*InstIt++;
-  ASSERT_TRUE(llvm::isa<llvm::LoadInst>(Load));
-  ASSERT_TRUE(llvm::isa<llvm::CallBase>(Call));
-  ASSERT_TRUE(llvm::isa<llvm::StoreInst>(Store));
-
   CountingCallBarrierTrait::reset();
-  MAIRBarrierAnalysis<CountingCallBarrierTrait> Analysis;
-  EXPECT_EQ(CountingCallBarrierTrait::ForwardQueries, 0u);
-  EXPECT_EQ(CountingCallBarrierTrait::BackwardQueries, 0u);
+  MAIRBarrierSites Sites(
+      F, MAIRBarrierPolicy::fromTraits<CountingCallBarrierTrait>());
+  EXPECT_EQ(CountingCallBarrierTrait::ForwardQueries, 5u);
+  EXPECT_EQ(CountingCallBarrierTrait::BackwardQueries, 5u);
 
-  EXPECT_TRUE(Analysis.hasFwdBarrierBetween(Entry, Load, Store));
-  EXPECT_GT(CountingCallBarrierTrait::ForwardQueries, 0u);
-  EXPECT_EQ(CountingCallBarrierTrait::BackwardQueries, 0u);
-  unsigned QueriesAfterFirstRange = CountingCallBarrierTrait::ForwardQueries;
-  EXPECT_TRUE(Analysis.hasFwdBarrierBetween(Entry, Load, Store));
-  EXPECT_GE(CountingCallBarrierTrait::ForwardQueries, QueriesAfterFirstRange);
-
-  unsigned QueriesBeforeCleanBlock = CountingCallBarrierTrait::ForwardQueries;
-  EXPECT_FALSE(Analysis.hasFwdBarrier(Clean));
-  unsigned QueriesAfterCleanBlock = CountingCallBarrierTrait::ForwardQueries;
-  EXPECT_GT(QueriesAfterCleanBlock, QueriesBeforeCleanBlock);
-  EXPECT_FALSE(Analysis.hasFwdBarrier(Clean));
-  EXPECT_EQ(CountingCallBarrierTrait::ForwardQueries, QueriesAfterCleanBlock);
+  auto Inner = llvm::make_range(std::next(Entry.begin()),
+                                Entry.getTerminator()->getIterator());
+  EXPECT_TRUE(Sites.in(Inner, /*Forward=*/true).isAlways());
+  EXPECT_TRUE(Sites.inBlock(Clean, /*Forward=*/true).isNone());
+  EXPECT_TRUE(Sites.paths(Entry, {&Clean}, /*Forward=*/true)[0].isNone());
+  EXPECT_EQ(CountingCallBarrierTrait::ForwardQueries, 5u);
+  EXPECT_EQ(CountingCallBarrierTrait::BackwardQueries, 5u);
 }
 } // namespace
 
@@ -1080,7 +1075,7 @@ merge:
 }
 
 void expectEdgeBarrier(const ProgramPoint &From, const ProgramPoint &To,
-                       PPEdgeKind Kind, BarrierKind Expected) {
+                       PPEdgeKind Kind, BarrierCause Expected) {
   SCOPED_TRACE(::testing::Message()
                << From.getName().str() << " -> " << To.getName().str() << " ("
                << (Kind == PPEdgeKind::Dom ? "dom" : "pdom") << ")");
@@ -1088,8 +1083,8 @@ void expectEdgeBarrier(const ProgramPoint &From, const ProgramPoint &To,
   const ProgramPointEdge *Parent = To.findParent(From, Kind);
   ASSERT_NE(Child, nullptr);
   ASSERT_NE(Parent, nullptr);
-  EXPECT_EQ(Child->getBarrierKind(), Expected);
-  EXPECT_EQ(Parent->getBarrierKind(), Expected);
+  EXPECT_TRUE(Child->getBarrier() == BarrierSummary(Expected));
+  EXPECT_TRUE(Parent->getBarrier() == BarrierSummary(Expected));
 }
 
 TEST(MAIRGraph, CreateFromBlocksForwardBarrierTerminatorAtDominatorExit) {
@@ -1126,14 +1121,15 @@ merge:
   ASSERT_NE(Unwind, nullptr);
   ASSERT_NE(Merge, nullptr);
 
-  expectEdgeBarrier(*Entry, *EntryExit, PPEdgeKind::Dom, BarrierKind::None);
+  expectEdgeBarrier(*Entry, *EntryExit, PPEdgeKind::Dom, BarrierCause::None);
   EXPECT_FALSE(hasSuccessor(Graph, *Entry, *Normal, PPEdgeKind::Dom));
   EXPECT_FALSE(hasSuccessor(Graph, *Entry, *Unwind, PPEdgeKind::Dom));
   EXPECT_FALSE(hasSuccessor(Graph, *Entry, *Merge, PPEdgeKind::Dom));
   for (const ProgramPoint *Target : {Normal, Unwind, Merge})
     expectEdgeBarrier(*EntryExit, *Target, PPEdgeKind::Dom,
-                      BarrierKind::Always);
-  expectEdgeBarrier(*Merge, *EntryExit, PPEdgeKind::PostDom, BarrierKind::None);
+                      BarrierCause::Always);
+  expectEdgeBarrier(*Merge, *EntryExit, PPEdgeKind::PostDom,
+                    BarrierCause::None);
 }
 
 TEST(MAIRGraph, CreateFromBlocksBackwardBarrierTerminatorAtPostDominatorExit) {
@@ -1167,11 +1163,12 @@ merge:
   ASSERT_NE(Right, nullptr);
   ASSERT_NE(Merge, nullptr);
 
-  expectEdgeBarrier(*EntryExit, *Entry, PPEdgeKind::PostDom, BarrierKind::None);
+  expectEdgeBarrier(*EntryExit, *Entry, PPEdgeKind::PostDom,
+                    BarrierCause::None);
   for (const ProgramPoint *Target : {Left, Right, Merge})
-    expectEdgeBarrier(*EntryExit, *Target, PPEdgeKind::Dom, BarrierKind::None);
+    expectEdgeBarrier(*EntryExit, *Target, PPEdgeKind::Dom, BarrierCause::None);
   expectEdgeBarrier(*Merge, *EntryExit, PPEdgeKind::PostDom,
-                    BarrierKind::Always);
+                    BarrierCause::Always);
 }
 
 TEST(MAIRGraph, PropagatesNestedBarrierPastManySiblingLoops) {
@@ -1288,8 +1285,8 @@ entry:
   const ProgramPoint *Store = Graph.find("pp2");
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Store, nullptr);
-  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::Always);
-  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::Always);
+  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierCause::Always);
+  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierCause::Always);
 }
 
 TEST(MAIRGraph, CreateFromOnlyBlocksBarrierCrossingInterval) {
@@ -1320,10 +1317,10 @@ entry:
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Store, nullptr);
   ASSERT_NE(Exit, nullptr);
-  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::None);
-  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::None);
-  expectEdgeBarrier(*Store, *Exit, PPEdgeKind::Dom, BarrierKind::Always);
-  expectEdgeBarrier(*Exit, *Store, PPEdgeKind::PostDom, BarrierKind::Always);
+  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierCause::None);
+  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierCause::None);
+  expectEdgeBarrier(*Store, *Exit, PPEdgeKind::Dom, BarrierCause::Always);
+  expectEdgeBarrier(*Exit, *Store, PPEdgeKind::PostDom, BarrierCause::Always);
 }
 
 TEST(MAIRGraph, CreateFromKeepsEdgesWhenBarrierTraitDoesNotMatch) {
@@ -1352,8 +1349,8 @@ entry:
   const ProgramPoint *Store = Graph.find("pp2");
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Store, nullptr);
-  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierKind::None);
-  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierKind::None);
+  expectEdgeBarrier(*Load, *Store, PPEdgeKind::Dom, BarrierCause::None);
+  expectEdgeBarrier(*Store, *Load, PPEdgeKind::PostDom, BarrierCause::None);
 }
 
 TEST(MAIRGraph, ModelsObservationPropertiesAndMemoryIntrinsics) {
@@ -1459,10 +1456,10 @@ entry:
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Memcpy, nullptr);
   ASSERT_NE(Store, nullptr);
-  expectEdgeBarrier(*Load, *Memcpy, PPEdgeKind::Dom, BarrierKind::None);
-  expectEdgeBarrier(*Memcpy, *Load, PPEdgeKind::PostDom, BarrierKind::None);
-  expectEdgeBarrier(*Memcpy, *Store, PPEdgeKind::Dom, BarrierKind::None);
-  expectEdgeBarrier(*Store, *Memcpy, PPEdgeKind::PostDom, BarrierKind::None);
+  expectEdgeBarrier(*Load, *Memcpy, PPEdgeKind::Dom, BarrierCause::None);
+  expectEdgeBarrier(*Memcpy, *Load, PPEdgeKind::PostDom, BarrierCause::None);
+  expectEdgeBarrier(*Memcpy, *Store, PPEdgeKind::Dom, BarrierCause::None);
+  expectEdgeBarrier(*Store, *Memcpy, PPEdgeKind::PostDom, BarrierCause::None);
 }
 
 TEST(MAIRGraph, AtomicObservationProgramPointRemainsABarrierEndpoint) {
@@ -1488,10 +1485,10 @@ entry:
   ASSERT_NE(Load, nullptr);
   ASSERT_NE(Atomic, nullptr);
   ASSERT_NE(Store, nullptr);
-  expectEdgeBarrier(*Load, *Atomic, PPEdgeKind::Dom, BarrierKind::None);
-  expectEdgeBarrier(*Atomic, *Load, PPEdgeKind::PostDom, BarrierKind::None);
-  expectEdgeBarrier(*Atomic, *Store, PPEdgeKind::Dom, BarrierKind::Always);
-  expectEdgeBarrier(*Store, *Atomic, PPEdgeKind::PostDom, BarrierKind::Always);
+  expectEdgeBarrier(*Load, *Atomic, PPEdgeKind::Dom, BarrierCause::None);
+  expectEdgeBarrier(*Atomic, *Load, PPEdgeKind::PostDom, BarrierCause::None);
+  expectEdgeBarrier(*Atomic, *Store, PPEdgeKind::Dom, BarrierCause::Always);
+  expectEdgeBarrier(*Store, *Atomic, PPEdgeKind::PostDom, BarrierCause::Always);
 }
 
 TEST(MAIRGraphPass, SpecialObservationsRemainAtTheirOriginalProgramPoint) {

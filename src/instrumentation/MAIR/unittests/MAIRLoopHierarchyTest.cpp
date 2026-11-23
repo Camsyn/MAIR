@@ -232,7 +232,7 @@ exit:
   llvm::PassInstrumentationCallbacks PIC;
   llvm::FunctionAnalysisManager FAM;
   registerLoopAnalyses(FAM, PIC);
-  MAOpt<> First(Function, FAM, &PIC, true);
+  MAOpt First(Function, FAM, &PIC, true);
   MAIRGraph &Graph = First.build();
   ASSERT_TRUE(First.hasModifiedIR());
   ASSERT_TRUE(Graph.verify());
@@ -243,7 +243,7 @@ exit:
   EXPECT_TRUE(Loop->hasDedicatedExits());
   ASSERT_NE(Loop->getUniqueExitBlock(), nullptr);
   EXPECT_NE(Loop->getUniqueExitBlock()->getName(), "exit");
-  MAOpt<> Second(Function, FAM, &PIC, true);
+  MAOpt Second(Function, FAM, &PIC, true);
   Second.build();
   EXPECT_FALSE(Second.hasModifiedIR());
   EXPECT_TRUE(Second.getGraph().verify());
@@ -257,7 +257,7 @@ TEST(MAIRLoopHierarchy, RetainingAnInnerObservationUpdatesTheWholeTree) {
   llvm::PassInstrumentationCallbacks PIC;
   llvm::FunctionAnalysisManager FAM;
   registerLoopAnalyses(FAM, PIC);
-  MAOpt<> Opt(Function, FAM, &PIC, true);
+  MAOpt Opt(Function, FAM, &PIC, true);
   MAIRGraph &Graph = Opt.build();
   ProgramPoint *InnerPoint = findMutableMemoryProgramPoint(Graph, "inner");
   ASSERT_NE(InnerPoint, nullptr);
@@ -413,8 +413,8 @@ exit:
       llvm::PassInstrumentationCallbacks PIC;
       llvm::FunctionAnalysisManager FAM;
       registerLoopAnalyses(FAM, PIC);
-      MAOpt<> Opt(Function, FAM, &PIC, true,
-                  MAIROptimizationConfig::forAddressSanitizer());
+      MAOpt Opt(Function, FAM, &PIC, true,
+                MAIROptimizationConfig::forAddressSanitizer());
       MAIRGraph &Graph = Opt.build();
       ASSERT_EQ(Graph.children().size(), 1u);
       EXPECT_EQ(collectModeledSources(Graph).size(), 5u);

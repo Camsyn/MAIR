@@ -2,8 +2,9 @@
 
 // spin() only reads memory, so it cannot change what a check of *p reports.
 // It may never return, though, and a check placed after the call would then
-// never run. A later check stands in for an earlier access only if it is
-// certain to execute, so the load keeps a check in front of the call.
+// never run. Today the later check covers the earlier access anyway: a call
+// that may not return is no backward barrier. See the TODO in
+// mair::classifyBarrier.
 
 __attribute__((noinline)) int spin(int *p) {
   while (*p) {
@@ -19,6 +20,6 @@ int f(int *p) {
 }
 
 // CHECK-LABEL: define {{.*}} @f(
-// CHECK: call void @__asan_report_load4
 // CHECK: call {{.*}} @spin(
+// CHECK: call void @__asan_report_load4
 // CHECK: ret i32

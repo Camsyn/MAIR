@@ -17,6 +17,7 @@
 #include "llvm/ADT/simple_ilist.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CycleInfo.h"
 #include "llvm/IR/DataLayout.h"
@@ -150,15 +151,10 @@ public:
   forThreadSanitizer(bool DistinguishVolatile = false);
 
   bool distinguishesVolatile() const { return DistinguishVolatile; }
-  void setBarrierPolicy(MAIRBarrierPolicy Policy) {
-    BarrierPolicy = std::move(Policy);
-  }
+  void setBarrierPolicy(MAIRBarrierPolicy Policy) { BarrierPolicy = Policy; }
   const MAIRBarrierPolicy &getBarrierPolicy() const { return BarrierPolicy; }
   void setObjectsMayBeCaptured(bool Assume) {
-    BarrierPolicy.setObjectsMayBeCaptured(Assume);
-  }
-  bool assumesObjectsMayBeCaptured() const {
-    return BarrierPolicy.assumesObjectsMayBeCaptured();
+    BarrierPolicy.AssumeCaptured = Assume;
   }
   uint8_t getLevel(AccessKind Kind) const;
   void initializeObservation(Observation &Obs) const;
@@ -600,6 +596,9 @@ public:
   void print(raw_ostream &OS) const;
 };
 
+/// A contiguous, masked, or explicitly periodic memory-access region.
+using MemoryRegion = std::variant<AbstractAccess, MaskedRegion, PeriodicRegion>;
+
 class ProgramPointEdge {
   friend class MAIRGraph;
 
@@ -620,7 +619,7 @@ public:
     return *Node;
   }
   PPEdgeKind getKind() const { return Kind; }
-  const BarrierSummary &getBarrierKind() const { return Barrier; }
+  const BarrierSummary &getBarrier() const { return Barrier; }
   bool isDom() const { return Kind == PPEdgeKind::Dom; }
   bool isPostDom() const { return Kind == PPEdgeKind::PostDom; }
   /// The outermost cycle of which another iteration may start between the
@@ -716,6 +715,7 @@ class MemoryObject {
   unsigned ID = 0;
   unsigned NumUses = 0;
   mutable std::optional<bool> MayBeCaptured;
+  mutable std::optional<BarrierRestriction> Restriction;
   MemoryUse *UseList = nullptr;
 
 public:
@@ -725,6 +725,8 @@ public:
   using const_user_iterator =
       mapped_iterator<const_use_iterator, MemoryUseToUser>;
 
+  /// Where the object lives, by its allocation root: the single alloca,
+  /// global variable or allocation call that the base is based on.
   enum class Kind { Stack, Heap, Global, Unknown };
   MemoryObject(const Value &B, unsigned ID, bool AssumeCaptured,
                const llvm::TargetLibraryInfo *TLI = nullptr);
@@ -742,9 +744,22 @@ public:
   /// objects use this rather than addresses, which vary between runs.
   unsigned getID() const { return ID; }
   Kind getKind() const;
+  /// The allocation root, or null if the kind is Unknown.
   const Value *getAllocationRoot() const { return AllocationRoot; }
-  bool containsRegion(const MemoryRegion &Region) const;
   bool mayBeCaptured() const;
+  /// The barriers this object cannot cross under \p Policy. It ignores Sync
+  /// if no other thread can reach it, Free if it is not on the heap, and the
+  /// causes the sanitizer adds; a lifetime marker restricts it only if it
+  /// may lie in the marked slot. All objects of a graph share one policy, so
+  /// the answer is computed once.
+  const BarrierRestriction &
+  getBarrierRestriction(const MAIRBarrierPolicy &Policy) const;
+  /// Whether \p Barrier leaves what a sanitizer observes about this object
+  /// unchanged.
+  bool canCross(const BarrierSummary &Barrier,
+                const MAIRBarrierPolicy &Policy) const {
+    return getBarrierRestriction(Policy).admits(Barrier);
+  }
   bool use_empty() const { return UseList == nullptr; }
   unsigned getNumUses() const { return NumUses; }
 
@@ -882,9 +897,12 @@ public:
     return *BaseUse.get();
   }
   const MemoryUse &getBaseUse() const { return BaseUse; }
-  unsigned getBarrierProfile() const;
-  const Value *getBoundedAllocationRoot() const;
-  bool canCross(const BarrierSummary &Barrier) const;
+  /// The barriers the memory object of this observation cannot cross under
+  /// the policy of its graph.
+  const BarrierRestriction &getBarrierRestriction() const;
+  bool canCross(const BarrierSummary &Barrier) const {
+    return getBarrierRestriction().admits(Barrier);
+  }
   const Value *getBase() const;
   AccessKind getKind() const { return Kind; }
   bool isRead() const { return Kind == AccessKind::Read; }
@@ -915,7 +933,6 @@ public:
   /// cover at a constant distance (AbstractAccess::contains).
   ObservationCoverage covers(const Observation &Other,
                              llvm::ScalarEvolution *SE = nullptr) const;
-  void retainAsCoverageWitness();
   void retainResidual(Observation &Witness, AbstractAccess Residual);
   bool mergeWith(const Observation &Other, llvm::ScalarEvolution *SE = nullptr);
   /// Merge \p Others into this periodic observation if together they are the
@@ -1192,18 +1209,11 @@ public:
   LoopProgramPoint *getLoopPreheader() { return LoopPreheader; }
   const LoopProgramPoint *getLoopPreheader() const { return LoopPreheader; }
   ArrayRef<LoopProgramPoint *> getLoopExits() const { return LoopExits; }
-  bool hasForwardBarrier() const { return ForwardBarrier != BarrierKind::None; }
-  bool hasBackwardBarrier() const {
-    return BackwardBarrier != BarrierKind::None;
-  }
-  BarrierSummary getLoopMotionBarrier() const {
-    return OptimizationConfig.getBarrierPolicy().combine(ForwardBarrier,
-                                                         BackwardBarrier);
-  }
+  bool hasForwardBarrier() const { return !ForwardBarrier.isNone(); }
+  bool hasBackwardBarrier() const { return !BackwardBarrier.isNone(); }
   bool blocksLoopMotion(const Observation &Obs) const {
-    return !Obs.canCross(getLoopMotionBarrier());
+    return !Obs.canCross(ForwardBarrier) || !Obs.canCross(BackwardBarrier);
   }
-  bool blocksLoopMotion(const MemoryRegion &Region);
   bool containsBlock(const BasicBlock &BB) const;
   const MAIROptimizationConfig &getOptimizationConfig() const {
     return OptimizationConfig;
@@ -1253,8 +1263,12 @@ public:
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
     auto &PDT = FAM.getResult<PostDominatorTreeAnalysis>(F);
     auto &LI = FAM.getResult<llvm::LoopAnalysis>(F);
+    const llvm::TargetLibraryInfo *TLI =
+        FAM.isPassRegistered<llvm::TargetLibraryAnalysis>()
+            ? &FAM.getResult<llvm::TargetLibraryAnalysis>(F)
+            : nullptr;
     return buildWithBarriers<BarrierTrait, LocalBarrierTrait>(F, DT, PDT, LI,
-                                                              Config);
+                                                              TLI, Config);
   }
 
   /// Build a MAIR graph that takes ownership of caller-provided analyses.
@@ -1267,7 +1281,7 @@ public:
   build(Function &F, DominatorTree &&DT, PostDominatorTree &&PDT, LoopInfo &&LI,
         MAIROptimizationConfig Config = MAIROptimizationConfig::generic()) {
     MAIRGraph Graph = buildWithBarriers<BarrierTrait, LocalBarrierTrait>(
-        F, DT, PDT, LI, Config);
+        F, DT, PDT, LI, /*TLI=*/nullptr, Config);
     Graph.Analyses.takeOwnership(std::move(DT), std::move(PDT), std::move(LI));
     return Graph;
   }
@@ -1370,35 +1384,28 @@ private:
   static MAIRGraph buildWithBarriers(Function &F, const DominatorTree &DT,
                                      const PostDominatorTree &PDT,
                                      const LoopInfo &LI,
+                                     const llvm::TargetLibraryInfo *TLI,
                                      MAIROptimizationConfig Config) {
+    // The traits are a shorthand for a barrier policy; the default traits
+    // keep the policy of Config.
     if constexpr (!std::is_same_v<BarrierTrait, DefaultBarrierTrait> ||
                   !std::is_same_v<LocalBarrierTrait, DefaultBarrierTrait>) {
-      if (!Config.getBarrierPolicy().profiles().empty())
-        llvm::report_fatal_error("MAIR barrier policy registered twice");
-      constexpr BarrierProfile Shared{BarrierTrait::isForwardBarrier,
-                                      BarrierTrait::isBackwardBarrier};
-      bool Assume = Config.assumesObjectsMayBeCaptured();
-      if constexpr (std::is_same_v<LocalBarrierTrait, BarrierTrait>) {
-        Config.setBarrierPolicy({{Shared}, nullptr, Assume});
-      } else {
-        constexpr BarrierProfile Private{LocalBarrierTrait::isForwardBarrier,
-                                         LocalBarrierTrait::isBackwardBarrier};
-        Config.setBarrierPolicy(
-            {{Shared, Private},
-             [](const MemoryObject &Object, const MemoryRegion &) -> unsigned {
-               return Object.mayBeCaptured() ? 0 : 1;
-             },
-             Assume});
-      }
+      assert(!Config.getBarrierPolicy().Classify &&
+             "barrier traits would replace the policy of the config");
+      Config.setBarrierPolicy(
+          MAIRBarrierPolicy::fromTraits<BarrierTrait, LocalBarrierTrait>(
+              Config.getBarrierPolicy().AssumeCaptured));
     }
-    return buildWithRegisteredPolicy(F, DT, PDT, LI, std::move(Config));
+    return buildWithPolicy(F, DT, PDT, LI, TLI, std::move(Config));
   }
 
-  static MAIRGraph buildWithRegisteredPolicy(Function &F,
-                                             const DominatorTree &DT,
-                                             const PostDominatorTree &PDT,
-                                             const LoopInfo &LI,
-                                             MAIROptimizationConfig Config);
+  /// Build with the barrier policy of \p Config. A null \p TLI makes the
+  /// graph use the default library of the target triple.
+  static MAIRGraph buildWithPolicy(Function &F, const DominatorTree &DT,
+                                   const PostDominatorTree &PDT,
+                                   const LoopInfo &LI,
+                                   const llvm::TargetLibraryInfo *TLI,
+                                   MAIROptimizationConfig Config);
 
   static ProgramPointListType MAIRGraph::*getSublistAccess(ProgramPoint *) {
     return &MAIRGraph::ProgramPoints;

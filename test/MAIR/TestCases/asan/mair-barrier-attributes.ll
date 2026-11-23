@@ -1,8 +1,8 @@
 ; The nosync nofree callees below write only through a pointer to an ordinary
-; stack slot. Those writes preserve ASan shadow. A later check can cover an
-; earlier access if the call also returns (willreturn and nounwind).
-; SanitizerCoverage callbacks preserve shadow, while container annotations
-; change it.
+; stack slot. Those writes preserve ASan shadow, so a later check can cover an
+; earlier access regardless of whether the call returns. See the TODO in
+; mair::classifyBarrier. SanitizerCoverage callbacks preserve shadow, while
+; container annotations change it.
 ;
 ; A loop whose iterations make the call is checked once after its exit only if
 ; the call is no barrier in either direction.
@@ -71,13 +71,12 @@ exit:
   ret i64 %r
 }
 
-; The call may not return, so the exit is not certain to run after an
-; iteration: the loop is not summarized.
+; The call is no barrier in either direction, so the loop is summarized.
 define i64 @loop_nosync_nofree(ptr %p, i64 %n) #0 {
 ; CHECK-LABEL: define {{.*}} @loop_nosync_nofree(
-; CHECK: call void @__asan_report_load8(
-; CHECK: load i64, ptr %addr,
 ; CHECK: call void @nosync_nofree(
+; CHECK: call void @__asan_loadN(
+; CHECK: {{^}$}}
 entry:
   %slot = alloca i8
   %guard = icmp sgt i64 %n, 0
@@ -183,13 +182,13 @@ exit:
   ret i64 %r
 }
 
-; Straight-line code: a call that may not return still lets an earlier check
-; stand in for a later access of the same bytes. Volatile retains both loads.
+; Straight-line code: the later check covers the earlier access of the same
+; bytes, whether the call returns or not.
 define i64 @forward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @forward_nosync_nofree(
-; CHECK: call void @__asan_report_load8(
 ; CHECK: load volatile i64, ptr %p,
 ; CHECK: call void @nosync_nofree(
+; CHECK: call void @__asan_report_load8(
 ; CHECK: load volatile i64, ptr %p,
 ; CHECK: ret i64
 entry:
@@ -201,11 +200,9 @@ entry:
   ret i64 %r
 }
 
-; But a later check cannot stand in for an earlier access across that call:
-; the 4-byte check stays.
+; The 4-byte read is covered by the later 8-byte check as well.
 define i64 @backward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @backward_nosync_nofree(
-; CHECK: call void @__asan_report_load4(
 ; CHECK: load volatile i32, ptr %hi,
 ; CHECK: call void @nosync_nofree(
 ; CHECK: call void @__asan_report_load8(
@@ -222,7 +219,7 @@ entry:
   ret i64 %r
 }
 
-; It can when the call returns.
+; A returning call changes nothing either.
 define i64 @backward_nosync_nofree_willreturn(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @backward_nosync_nofree_willreturn(
 ; CHECK: load volatile i32, ptr %hi,

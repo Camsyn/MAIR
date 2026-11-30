@@ -3,13 +3,15 @@
 // touches, in at most 8-byte loads, and checks the partial granule at the end
 // by ASan's rule. Only if it fails does __asan_loadN/storeN run, which finds
 // the poisoned byte and reports it as before. Callbacks mode, and ranges above
-// -as-mair-max-inline-range-size, call the runtime directly.
+// -as-mair-max-inline-range-size, call the runtime directly. The checks are
+// on the fast path as ASan emits it, before MAIRPostOptPass cleans it up
+// (-mair-post-opt=false).
 //
-// RUN: env MAIR=1 %clang -asan -O1 -fno-slp-vectorize -S -emit-llvm %s -o - | FileCheck %s
-// RUN: env MAIR=1 %clang -asan -O1 -fno-slp-vectorize -S -emit-llvm %s -o - \
+// RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O1 -fno-slp-vectorize -S -emit-llvm %s -o - | FileCheck %s
+// RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O1 -fno-slp-vectorize -S -emit-llvm %s -o - \
 // RUN:   -mllvm -as-instrumentation-with-call-threshold=0 \
 // RUN:   | FileCheck %s --check-prefix=CALLS
-// RUN: env MAIR=1 %clang -asan -O1 -fno-slp-vectorize -S -emit-llvm %s -o - \
+// RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O1 -fno-slp-vectorize -S -emit-llvm %s -o - \
 // RUN:   -mllvm -as-mair-max-inline-range-size=0 \
 // RUN:   | FileCheck %s --check-prefix=CALLS
 

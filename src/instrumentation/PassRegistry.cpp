@@ -1,5 +1,6 @@
 #include "PassRegistry.h"
 #include "AttributeTaggingPass.hpp"
+#include "MAIR/MAIRPostOpt.h"
 #include "MAIR/MAOpt.h"
 #include "PatchCore.h"
 #include "UbsanInstTagging.hpp"
@@ -324,14 +325,18 @@ void addMsanToMPM(ModulePassManager &MPM, llvm::OptimizationLevel Level) {
 #endif
 }
 
+// The opt pipeline has no level (O0): MAIRPostOptPass only removes the marks
+// MAIR leaves, which would otherwise stay in the output.
 static void addAsanOptPasses(ModulePassManager &MPM, OptimizationLevel Level) {
   MPM.addPass(AttributeTaggingPass(SanitizerType::ASan));
   addAsanToMPM(MPM, Level);
+  MPM.addPass(mair::MAIRPostOptPass(Level));
 }
 
 static void addTsanOptPasses(ModulePassManager &MPM, OptimizationLevel Level) {
   MPM.addPass(AttributeTaggingPass(SanitizerType::TSan));
   addTsanToMPM(MPM, Level);
+  MPM.addPass(mair::MAIRPostOptPass(Level));
 }
 
 static void addMsanOptPasses(ModulePassManager &MPM, OptimizationLevel Level) {
@@ -563,7 +568,9 @@ public:
 /// Clang's sanitizer position. At -O0 the sanitizers do not use MAIR: the
 /// output is the native one. The level is the pipeline's, so this holds with
 /// -disable-O0-optnone as well. The opt pipeline (registerPassIntoOpt) has no
-/// level and is left as it is; mair-opt runs no sanitizer.
+/// level: there MAIRPostOptPass only removes MAIR's marks; mair-opt runs no
+/// sanitizer. Above O0, MAIRPostOptPass cleans up the functions MAIR lowered
+/// observations into.
 template <void (*AddSanitizer)(ModulePassManager &, OptimizationLevel)>
 void addSanitizerForClang(ModulePassManager &MPM, OptimizationLevel Level) {
   mair::ClangMAIRMode Mode;
@@ -573,11 +580,13 @@ void addSanitizerForClang(ModulePassManager &MPM, OptimizationLevel Level) {
     Mode = mair::ClangMAIRMode::O3;
   else {
     AddSanitizer(MPM, Level);
+    MPM.addPass(mair::MAIRPostOptPass(Level));
     return;
   }
   ModulePassManager Sanitizer;
   AddSanitizer(Sanitizer, Level);
   MPM.addPass(ClangMAIRModePass(std::move(Sanitizer), Mode));
+  MPM.addPass(mair::MAIRPostOptPass(Level));
 }
 
 } // namespace

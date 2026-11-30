@@ -20,14 +20,14 @@ static struct S s = {1, 2, 3, 4};
 
 __attribute__((noinline)) int read_pair(struct S *p) { return p->x + p->y; }
 // IR-LABEL: define {{.*}} @read_pair(
-// IR: call void @__tsan_{{(unaligned_)?}}read8(ptr %p)
+// IR: call void @__tsan_{{(unaligned_)?}}read8(ptr {{(nonnull )?}}%p)
 
 __attribute__((noinline)) void write_zw(struct S *p) {
   p->z = 5;
   p->w = 6;
 }
 // IR-LABEL: define {{.*}} @write_zw(
-// IR: call void @__tsan_{{(unaligned_)?}}write8(ptr %{{.*}})
+// IR: call void @__tsan_{{(unaligned_)?}}write8(ptr {{(nonnull )?}}%{{.*}})
 
 static void *worker(void *arg) {
   int v = read_pair(&s);

@@ -14,7 +14,7 @@ target triple = "x86_64-unknown-linux-gnu"
 ; 8 bytes at an 8-aligned start: the aligned 8-byte entry.
 define <2 x i32> @vec8(ptr %p) sanitize_thread {
 ; CHECK-LABEL: define {{.*}} @vec8(
-; CHECK:       call void @__tsan_read8(ptr %p)
+; CHECK:       call void @__tsan_read8(ptr {{(nonnull )?}}%p)
 ; CHECK:       ret <2 x i32>
 entry:
   %v = load <2 x i32>, ptr %p, align 8
@@ -24,7 +24,7 @@ entry:
 ; 16 bytes whose start is only 4-aligned may span three shadow cells.
 define void @vec16_unaligned(ptr %p) sanitize_thread {
 ; CHECK-LABEL: define {{.*}} @vec16_unaligned(
-; CHECK:       call void @__tsan_unaligned_write16(ptr %p)
+; CHECK:       call void @__tsan_unaligned_write16(ptr {{(nonnull )?}}%p)
 ; CHECK:       ret void
 entry:
   store <4 x i32> zeroinitializer, ptr %p, align 4
@@ -35,7 +35,7 @@ entry:
 ; recorded as a range of their bytes.
 define <8 x i32> @vec32(ptr %p) sanitize_thread {
 ; CHECK-LABEL: define {{.*}} @vec32(
-; CHECK:       call void @__tsan_read_range(ptr %p, i64 32)
+; CHECK:       call void @__tsan_read_range(ptr {{(nonnull )?}}%p, i64 32)
 ; CHECK:       ret <8 x i32>
 entry:
   %v = load <8 x i32>, ptr %p, align 32
@@ -44,7 +44,7 @@ entry:
 
 define <3 x i32> @vec12(ptr %p) sanitize_thread {
 ; CHECK-LABEL: define {{.*}} @vec12(
-; CHECK:       call void @__tsan_read_range(ptr %p, i64 12)
+; CHECK:       call void @__tsan_read_range(ptr {{(nonnull )?}}%p, i64 12)
 ; CHECK:       ret <3 x i32>
 entry:
   %v = load <3 x i32>, ptr %p, align 4
@@ -56,7 +56,7 @@ entry:
 define void @vec_scalar_merged(ptr %p, <2 x i32> %v, i64 %x) sanitize_thread {
 ; CHECK-LABEL: define {{.*}} @vec_scalar_merged(
 ; CHECK-NOT:   call void @__tsan_write8(
-; CHECK:       call void @__tsan_write16(ptr %p)
+; CHECK:       call void @__tsan_write16(ptr {{(nonnull )?}}%p)
 ; CHECK-NOT:   call void @__tsan_write
 ; CHECK:       ret void
 entry:
@@ -70,8 +70,8 @@ entry:
 ; merge with the load of the field after it.
 define i64 @vptr_then_fields(ptr %obj) sanitize_thread {
 ; CHECK-LABEL: define {{.*}} @vptr_then_fields(
-; CHECK:       call void @__tsan_vptr_read(ptr %obj)
-; CHECK:       call void @__tsan_read16(ptr %obj)
+; CHECK:       call void @__tsan_vptr_read(ptr {{(nonnull )?}}%obj)
+; CHECK:       call void @__tsan_read16(ptr {{(nonnull )?}}%obj)
 ; CHECK-NOT:   call void @__tsan_{{read|write|unaligned|vptr}}
 ; CHECK:       ret i64
 entry:
@@ -88,7 +88,7 @@ entry:
 define void @vptr_vector_store(ptr %obj, <2 x ptr> %vtables) sanitize_thread {
 ; CHECK-LABEL: define {{.*}} @vptr_vector_store(
 ; CHECK:       %[[FIRST:.*]] = extractelement <2 x ptr> %vtables, i32 0
-; CHECK:       call void @__tsan_vptr_update(ptr %obj, ptr %[[FIRST]])
+; CHECK:       call void @__tsan_vptr_update(ptr {{(nonnull )?}}%obj, ptr %[[FIRST]])
 ; CHECK-NOT:   call void @__tsan_{{read|write|unaligned|vptr}}
 ; CHECK:       ret void
 entry:

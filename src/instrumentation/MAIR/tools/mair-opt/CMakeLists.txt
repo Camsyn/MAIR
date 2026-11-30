@@ -3,7 +3,10 @@ include(AddLLVM)
 set(LLVM_LINK_COMPONENTS
   Analysis
   Core
+  InstCombine
   IRReader
+  Passes
+  ScalarOpts
   TransformUtils
   Support
 )

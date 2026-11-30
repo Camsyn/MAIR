@@ -1,14 +1,16 @@
-; RUN: env MAIR=1 %clang -asan -O3 -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,PART
-; RUN: env MAIR=1 %clang -asan -O2 -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
-; RUN: env MAIR=1 %clang -asan -O1 -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
-; RUN: env MAIR=1 %clang -asan -Og -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
-; RUN: env MAIR=1 %clang -asan -Os -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
-; RUN: env MAIR=1 %clang -asan -Oz -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
-; RUN: env MAIR=1 %clang -asan -O0 -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
-; RUN: env MAIR=1 %clang -asan -O3 -mllvm -as-instrumentation-with-call-threshold=0 -S -emit-llvm %s -o - | FileCheck %s --check-prefix=CALLS --implicit-check-not='call void @__asan_load'
-; RUN: env MAIR=1 %clang -asan -O3 -mllvm -as-instrumentation-with-call-threshold=1 -S -emit-llvm %s -o - | FileCheck %s --check-prefix=CALLS --implicit-check-not='call void @__asan_load'
-; RUN: env MAIR=1 %clang -asan -O3 -mllvm -as-instrumentation-with-call-threshold=1 -mllvm -as-optimize-callbacks -S -emit-llvm %s -o - | FileCheck %s --check-prefix=INTRINSIC
-; RUN: env MAIR=1 %clang -asan -O3 -fsanitize=address,alignment -v -S -emit-llvm %s -o %t.mixed.ll 2> %t.cc1
+; These checks are on the fast paths ASan emits, before MAIRPostOptPass
+; cleans them up (-mair-post-opt=false).
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O3 -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,PART
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O2 -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O1 -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -Og -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -Os -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -Oz -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O0 -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=COMMON,FULL
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O3 -mllvm -as-instrumentation-with-call-threshold=0 -S -emit-llvm %s -o - | FileCheck %s --check-prefix=CALLS --implicit-check-not='call void @__asan_load'
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O3 -mllvm -as-instrumentation-with-call-threshold=1 -S -emit-llvm %s -o - | FileCheck %s --check-prefix=CALLS --implicit-check-not='call void @__asan_load'
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O3 -mllvm -as-instrumentation-with-call-threshold=1 -mllvm -as-optimize-callbacks -S -emit-llvm %s -o - | FileCheck %s --check-prefix=INTRINSIC
+; RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O3 -fsanitize=address,alignment -v -S -emit-llvm %s -o %t.mixed.ll 2> %t.cc1
 ; RUN: FileCheck %s --check-prefix=MIXED-CC1 --input-file=%t.cc1
 ; RUN: FileCheck %s --check-prefixes=COMMON,FULL --input-file=%t.mixed.ll
 

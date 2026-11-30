@@ -16,7 +16,7 @@ void write_pair(struct S *p, int a, int b) {
 }
 // CHECK-LABEL: define {{.*}} @write_pair(
 // CHECK-NOT: call void @__tsan_{{read|write|unaligned}}
-// CHECK: call void @__tsan_write8(ptr %p)
+// CHECK: call void @__tsan_write8(ptr {{(nonnull )?}}%p)
 // CHECK-NOT: call void @__tsan_{{read|write|unaligned}}
 // CHECK: ret void
 
@@ -26,7 +26,7 @@ void write_y(struct S *p, int b) { p->y = b; }
 int read_pair(struct S *p) { return p->x + p->y; }
 // CHECK-LABEL: define {{.*}} @read_pair(
 // CHECK-NOT: call void @__tsan_{{read|write|unaligned}}
-// CHECK: call void @__tsan_read8(ptr %p)
+// CHECK: call void @__tsan_read8(ptr {{(nonnull )?}}%p)
 // CHECK-NOT: call void @__tsan_{{read|write|unaligned}}
 // CHECK: ret i32
 
@@ -34,7 +34,7 @@ int read_pair(struct S *p) { return p->x + p->y; }
 long read_all(struct S *p) { return p->x + p->y + p->z; }
 // CHECK-LABEL: define {{.*}} @read_all(
 // CHECK-NOT: call void @__tsan_{{read|write|unaligned}}
-// CHECK: call void @__tsan_read16(ptr %p)
+// CHECK: call void @__tsan_read16(ptr {{(nonnull )?}}%p)
 // CHECK-NOT: call void @__tsan_{{read|write|unaligned}}
 // CHECK: ret i64
 
@@ -46,7 +46,7 @@ void write_symbolic(int *a, long i) {
 }
 // CHECK-LABEL: define {{.*}} @write_symbolic(
 // CHECK-NOT: call void @__tsan_{{read|write|unaligned}}
-// CHECK: call void @__tsan_unaligned_write8(ptr %arrayidx)
+// CHECK: call void @__tsan_unaligned_write8(ptr {{(nonnull )?}}%arrayidx)
 // CHECK-NOT: call void @__tsan_{{read|write|unaligned}}
 // CHECK: ret void
 
@@ -54,13 +54,13 @@ void write_symbolic(int *a, long i) {
 // would report races on bytes the code never touched.
 long read_gap(struct S *p) { return p->x + p->z; }
 // CHECK-LABEL: define {{.*}} @read_gap(
-// CHECK-DAG: call void @__tsan_read4(ptr %p)
-// CHECK-DAG: call void @__tsan_read8(ptr %{{.*}})
+// CHECK-DAG: call void @__tsan_read4(ptr {{(nonnull )?}}%p)
+// CHECK-DAG: call void @__tsan_read8(ptr {{(nonnull )?}}%{{.*}})
 // CHECK: ret i64
 
 // A read and a write are never merged; the read is not upgraded to a write.
 void copy_x_to_y(struct S *p) { p->y = p->x; }
 // CHECK-LABEL: define {{.*}} @copy_x_to_y(
-// CHECK-DAG: call void @__tsan_read4(ptr %p)
-// CHECK-DAG: call void @__tsan_write4(ptr %{{.*}})
+// CHECK-DAG: call void @__tsan_read4(ptr {{(nonnull )?}}%p)
+// CHECK-DAG: call void @__tsan_write4(ptr {{(nonnull )?}}%{{.*}})
 // CHECK: ret void

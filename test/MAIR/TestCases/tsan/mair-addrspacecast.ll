@@ -44,7 +44,7 @@ define i8 @dynamic_gep(ptr addrspace(1) %src, i64 %i) sanitize_thread {
 ; TSAN-LABEL: define {{.*}}@dynamic_gep(
 ; TSAN: %[[DST:[^ ]+]] = addrspacecast ptr addrspace(1) %src to ptr
 ; TSAN: %[[ADDR:mair\.[^ ]+]] = getelementptr {{.*}}i8, ptr %[[DST]], i64 %i
-; TSAN: call void @__tsan_read1(ptr %[[ADDR]])
+; TSAN: call void @__tsan_read1(ptr {{(nonnull )?}}%[[ADDR]])
   %dst = addrspacecast ptr addrspace(1) %src to ptr
   %addr = getelementptr i8, ptr %dst, i64 %i
   %v = load i8, ptr %addr, align 1

@@ -15,6 +15,7 @@ set(MAIR_SOURCES
   MAIRGraphBuilder.cpp
   MAIRObservation.cpp
   MAIRPasses.cpp
+  MAIRPostOpt.cpp
   MAIRRegion.cpp
   MAIRStatLog.cpp
   Materialization/MAIRMaterialization.cpp

@@ -31,7 +31,7 @@ __attribute__((noinline)) int read_pair(struct S *p) {
 // The test is only meaningful if the two reads are one access.
 // IR-LABEL: define {{.*}} @read_pair(
 // IR-NOT: call void @__tsan_read4
-// IR: call void @__tsan_read8(ptr %p)
+// IR: call void @__tsan_read8(ptr {{(nonnull )?}}%p)
 // IR-NOT: call void @__tsan_read4
 // IR: {{^}$}}
 

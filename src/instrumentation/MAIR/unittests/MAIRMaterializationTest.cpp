@@ -1,6 +1,7 @@
 #include "MAIR/Materialization/MAIRMaterialization.h"
 #include "MAIR/Analysis/LoopAnalysis.h"
 #include "MAIR/MAIR.h"
+#include "MAIR/MAIRPostOpt.h"
 #include "MAIR/Transforms/LoopPeriodicObservationCombinePass.h"
 #include "MAIRHierarchyTestUtil.h"
 #include "MAIRPassTestUtil.h"
@@ -23,6 +24,9 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "gtest/gtest.h"
+
+#include <optional>
+#include <string>
 
 using namespace llvm;
 using namespace mair;
@@ -163,6 +167,114 @@ entry:
   EXPECT_TRUE(Backend.SawCompletePlan);
   EXPECT_FALSE(verifyModule(*M, &errs()));
   EXPECT_NE(printModule(*M).find("mair.test.mask"), std::string::npos);
+}
+
+/// Emits each observation through a fresh entry-block stack slot, as a
+/// lowering that spills a value would. With \p Escape the slot's address
+/// escapes, so mem2reg cannot promote it.
+class StackSlotBackend final : public MAIRObservationBackend {
+public:
+  bool Escape = false;
+
+  Error prepare(const MAIRMaterializationPlan &) override {
+    return Error::success();
+  }
+
+  void emit(const MaterializedProgramPoint &ProgramPoint,
+            IRBuilderBase &Builder) override {
+    Function &F = *Builder.GetInsertBlock()->getParent();
+    for (const MaterializedObservation &Obs : ProgramPoint.Observations) {
+      IRBuilder<> Entry(&F.getEntryBlock(), F.getEntryBlock().begin());
+      AllocaInst *Slot = Entry.CreateAlloca(Obs.Address->getType());
+      Builder.CreateStore(Obs.Address, Slot);
+      Builder.CreateLoad(Obs.Address->getType(), Slot, "mair.test.reload");
+      if (Escape)
+        Builder.CreateStore(Slot, Obs.Address);
+    }
+  }
+};
+
+std::optional<std::string> postOptMark(const Function &F) {
+  Attribute Mark = F.getFnAttribute(MAIRPostOptAttr);
+  if (!Mark.isValid())
+    return std::nullopt;
+  return Mark.getValueAsString().str();
+}
+
+TEST(MAIRMaterialization, MarksLoweredFunctionForPostOpt) {
+  LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p) {
+entry:
+  %slot = alloca i32, align 4
+  %v = load i32, ptr %p, align 4
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  MAIRGraph Graph = buildGraph(F);
+
+  PassInstrumentationCallbacks PIC;
+  FunctionAnalysisManager FAM;
+  registerMaterializationAnalyses(FAM, PIC);
+  RecordingBackend Backend;
+  auto Result = Graph.instantiate(FAM, Backend);
+  ASSERT_TRUE(!!Result) << toString(Result.takeError());
+
+  // The user's promotable %slot was there before: no mem2reg for it.
+  EXPECT_EQ(postOptMark(F), std::string());
+}
+
+TEST(MAIRMaterialization, AsksForMem2RegOnlyForNewPromotableSlots) {
+  for (bool Escape : {false, true}) {
+    LLVMContext Ctx;
+    auto M = parseModule(R"IR(
+define void @f(ptr %p) {
+entry:
+  %v = load i32, ptr %p, align 4
+  ret void
+}
+)IR",
+                         Ctx);
+    ASSERT_TRUE(M);
+    Function &F = *M->getFunction("f");
+    MAIRGraph Graph = buildGraph(F);
+
+    PassInstrumentationCallbacks PIC;
+    FunctionAnalysisManager FAM;
+    registerMaterializationAnalyses(FAM, PIC);
+    StackSlotBackend Backend;
+    Backend.Escape = Escape;
+    auto Result = Graph.instantiate(FAM, Backend);
+    ASSERT_TRUE(!!Result) << toString(Result.takeError());
+    EXPECT_EQ(postOptMark(F),
+              Escape ? std::string() : MAIRPostOptMem2Reg.str());
+  }
+}
+
+TEST(MAIRMaterialization, LeavesFunctionUnmarkedWithoutLowering) {
+  LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p) {
+entry:
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+  MAIRGraph Graph = buildGraph(F);
+
+  PassInstrumentationCallbacks PIC;
+  FunctionAnalysisManager FAM;
+  registerMaterializationAnalyses(FAM, PIC);
+  RecordingBackend Backend;
+  auto Result = Graph.instantiate(FAM, Backend);
+  ASSERT_TRUE(!!Result) << toString(Result.takeError());
+  EXPECT_EQ(Result->LoweredProgramPoints, 0u);
+  EXPECT_EQ(postOptMark(F), std::nullopt);
 }
 
 TEST(MAIRMaterialization, BackendRejectionLeavesModuleAndGraphLive) {

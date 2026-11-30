@@ -23,7 +23,9 @@
 // RUN: not %t r64-part 2>&1 | FileCheck %s --check-prefix=R64-PART
 // RUN: not %t r128-end 2>&1 | FileCheck %s --check-prefix=R128-END
 // RUN: not %t r128-mid 2>&1 | FileCheck %s --check-prefix=R128-MID
-// RUN: env MAIR=1 %clang -asan -O1 -fno-slp-vectorize -S -emit-llvm %s -o - | FileCheck %s --check-prefix=IR
+// The fast path as ASan emits it, before MAIRPostOptPass cleans it up; the
+// runs above test it cleaned up.
+// RUN: env MAIR=1 %clang -asan -mllvm -mair-post-opt=false -O1 -fno-slp-vectorize -S -emit-llvm %s -o - | FileCheck %s --check-prefix=IR
 
 #include <sanitizer/asan_interface.h>
 #include <stdlib.h>

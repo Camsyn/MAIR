@@ -7,6 +7,9 @@ set(LLVM_LINK_COMPONENTS
   Analysis
   AsmParser
   Core
+  InstCombine
+  Passes
+  ScalarOpts
   TransformUtils
   Support
 )
@@ -19,6 +22,7 @@ if(EXISTS ${MAIR_GTEST_DIR}/src/gtest-all.cc)
     MAIRGraphTest.cpp
     MAIRLoopHierarchyTest.cpp
     MAIRMaterializationTest.cpp
+    MAIRPostOptTest.cpp
     RandomizedSoundnessTest.cpp
     CommonObservationMotionPassTest.cpp
     LocationMergePassTest.cpp
@@ -40,6 +44,7 @@ else()
     MAIRGraphTest.cpp
     MAIRLoopHierarchyTest.cpp
     MAIRMaterializationTest.cpp
+    MAIRPostOptTest.cpp
     RandomizedSoundnessTest.cpp
     CommonObservationMotionPassTest.cpp
     LocationMergePassTest.cpp

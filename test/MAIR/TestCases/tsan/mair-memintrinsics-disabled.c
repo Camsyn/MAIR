@@ -18,6 +18,6 @@ long f(char *d, const char *s) {
 // OFF-LABEL: define {{.*}} @f(
 // OFF-NOT: call ptr @__tsan_memcpy
 // OFF: call void @llvm.memcpy
-// OFF: call void @__tsan_read1(ptr %{{.*}})
-// OFF: call void @__tsan_read1(ptr %{{.*}})
+// OFF: call void @__tsan_read1(ptr {{(nonnull )?}}%{{.*}})
+// OFF: call void @__tsan_read1(ptr {{(nonnull )?}}%{{.*}})
 // OFF: ret i64

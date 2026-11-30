@@ -21,7 +21,7 @@ declare void @__tsan_release(ptr)
 define i64 @loop_nosync_nofree_willreturn(ptr %p, i64 %n) #0 {
 ; CHECK-LABEL: define {{.*}} @loop_nosync_nofree_willreturn(
 ; CHECK-NOT: call void @__tsan_read8
-; CHECK: call void @__tsan_read_range(ptr %p, i64 %{{.*}})
+; CHECK: call void @__tsan_read_range(ptr {{(nonnull )?}}%p, i64 %{{.*}})
 ; CHECK-NOT: call void @__tsan_read8
 ; CHECK: {{^}$}}
 entry:
@@ -47,7 +47,7 @@ exit:
 define i64 @loop_sancov(ptr %p, i64 %n, i64 %k) #0 {
 ; CHECK-LABEL: define {{.*}} @loop_sancov(
 ; CHECK-NOT: call void @__tsan_read8
-; CHECK: call void @__tsan_read_range(ptr %p, i64 %{{.*}})
+; CHECK: call void @__tsan_read_range(ptr {{(nonnull )?}}%p, i64 %{{.*}})
 ; CHECK-NOT: call void @__tsan_read8
 ; CHECK: {{^}$}}
 entry:
@@ -186,7 +186,7 @@ define i64 @forward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @forward_nosync_nofree(
 ; CHECK: call void @nosync_nofree()
 ; CHECK-NOT: call void @__tsan_read
-; CHECK: call void @__tsan_read8(ptr %p)
+; CHECK: call void @__tsan_read8(ptr {{(nonnull )?}}%p)
 ; CHECK: ret i64
 entry:
   %a = load i64, ptr %p, align 8
@@ -200,7 +200,7 @@ entry:
 define i64 @backward_nosync_nofree(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @backward_nosync_nofree(
 ; CHECK: call void @nosync_nofree()
-; CHECK: call void @__tsan_read8(ptr %p)
+; CHECK: call void @__tsan_read8(ptr {{(nonnull )?}}%p)
 ; CHECK: ret i64
 entry:
   %hi = getelementptr inbounds i8, ptr %p, i64 4
@@ -216,7 +216,7 @@ entry:
 define i64 @backward_nosync_nofree_willreturn(ptr %p) #0 {
 ; CHECK-LABEL: define {{.*}} @backward_nosync_nofree_willreturn(
 ; CHECK-NOT: call void @__tsan_read4(
-; CHECK: call void @__tsan_read8(ptr %p)
+; CHECK: call void @__tsan_read8(ptr {{(nonnull )?}}%p)
 ; CHECK-NOT: call void @__tsan_read4(
 ; CHECK: ret i64
 entry:

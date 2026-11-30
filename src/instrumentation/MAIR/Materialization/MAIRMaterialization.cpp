@@ -1,4 +1,5 @@
 #include "MAIR/Materialization/MAIRMaterialization.h"
+#include "MAIR/MAIRPostOpt.h"
 #include "MAIR/MAIRStatLog.h"
 
 #include "llvm/ADT/Statistic.h"
@@ -9,6 +10,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
 #include <optional>
@@ -430,6 +432,13 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
   if (Error Err = Backend.prepare(Plan))
     return std::move(Err);
 
+  // mem2reg promotes only the allocas of the entry block. Those there now
+  // are the user's, which the pipeline has already promoted where it could.
+  SmallPtrSet<const AllocaInst *, 8> UserAllocas;
+  for (const Instruction &I : F.getEntryBlock())
+    if (const auto *AI = dyn_cast<AllocaInst>(&I))
+      UserAllocas.insert(AI);
+
   DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Eager);
   // The cursor of each split edge is the terminator of its new exit block.
   SmallDenseMap<std::pair<const BasicBlock *, const BasicBlock *>,
@@ -503,6 +512,16 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
                                 Point.Guarded, Point.Observations};
     Backend.emit(PP, Builder);
     ++Result.LoweredProgramPoints;
+  }
+
+  // Ask MAIRPostOptPass to clean up what was lowered, starting with mem2reg
+  // if the lowering left a stack slot it can promote.
+  if (Result.LoweredProgramPoints) {
+    bool NeedsMem2Reg = any_of(F.getEntryBlock(), [&](const Instruction &I) {
+      const auto *AI = dyn_cast<AllocaInst>(&I);
+      return AI && !UserAllocas.contains(AI) && isAllocaPromotable(AI);
+    });
+    F.addFnAttr(MAIRPostOptAttr, NeedsMem2Reg ? MAIRPostOptMem2Reg : "");
   }
 
 #ifndef NDEBUG

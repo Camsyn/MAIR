@@ -43,31 +43,6 @@ bool isPatchBLoopExit(const BasicBlock &From, const BasicBlock &To,
   return false;
 }
 
-// A backedge count reads the counter phi apply inserts into the header, so
-// the header must be a loop header with room for it that dominates the use.
-bool backedgeCountAvailableAt(const BasicBlock &Header, const Instruction &At,
-                              DominatorTree &DT, LoopInfo &LI) {
-  return Header.getParent() == At.getFunction() && LI.isLoopHeader(&Header) &&
-         Header.getFirstInsertionPt() != Header.end() &&
-         DT.dominates(&Header, At.getParent());
-}
-
-bool expressionAvailableAt(const MAIRScalarExpr &Expr, const Instruction &At,
-                           DominatorTree &DT, LoopInfo &LI) {
-  if (!Expr.isValid())
-    return false;
-  if (Expr.getKind() == MAIRScalarExpr::Kind::LLVMValue &&
-      !isValueAvailableAt(*Expr.getLLVMValue(), At, DT))
-    return false;
-  if (Expr.getKind() == MAIRScalarExpr::Kind::BackedgeCount &&
-      (!Expr.getType()->isIntegerTy() ||
-       !backedgeCountAvailableAt(*Expr.getLoopHeader(), At, DT, LI)))
-    return false;
-  return llvm::all_of(Expr.operands(), [&](const MAIRScalarExpr &Operand) {
-    return expressionAvailableAt(Operand, At, DT, LI);
-  });
-}
-
 Error validateGuard(const ProgramPoint &PP, const Instruction &Target) {
   const auto *Guard = std::get_if<AnyProvenanceExecutedGuard>(&PP.getGuard());
   if (!Guard)
@@ -103,7 +78,7 @@ Error validateObservation(const Observation &Obs, const Instruction &Target,
                                      Size.getSymbol()->getType()->isIntegerTy();
     bool SizeAvailable =
         Region.hasSizeExpr()
-            ? expressionAvailableAt(Region.getSizeExpr(), Target, DT, LI)
+            ? isValueAvailableAt(Region.getSizeExpr(), Target, DT, LI)
             : isValueAvailableAt(Size, Target, DT);
     if (!Base || !Base->getType()->isPointerTy() ||
         (!OffsetIsCompletePointer && !isValueAvailableAt(*Base, Target, DT)) ||
@@ -128,10 +103,10 @@ Error validateObservation(const Observation &Obs, const Instruction &Target,
 
   const PeriodicRegion *Region = Obs.getPeriodicRegion();
   if (!Region || !Region->getBase() ||
-      !expressionAvailableAt(Region->getStart(), Target, DT, LI) ||
-      !expressionAvailableAt(Region->getStride(), Target, DT, LI) ||
-      !expressionAvailableAt(Region->getAccessSize(), Target, DT, LI) ||
-      !expressionAvailableAt(Region->getTripCount(), Target, DT, LI))
+      !isValueAvailableAt(Region->getStart(), Target, DT, LI) ||
+      !isValueAvailableAt(Region->getStride(), Target, DT, LI) ||
+      !isValueAvailableAt(Region->getAccessSize(), Target, DT, LI) ||
+      !isValueAvailableAt(Region->getTripCount(), Target, DT, LI))
     return createStringError(
         "periodic region has an unavailable or invalid expression");
   return Error::success();

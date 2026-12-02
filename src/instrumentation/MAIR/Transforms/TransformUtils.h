@@ -4,14 +4,16 @@
 
 namespace mair {
 
-/// Observations are equivalent only when moving and merging them preserves
-/// every property shared by CommonObservationMotion and
-/// LoopInvariantObservationMotion.
-inline bool isEquivalentMovableObservation(const Observation &LHS,
+inline bool haveCompatibleMotionProperties(const Observation &LHS,
                                            const Observation &RHS) {
   return &LHS.getMemoryObject() == &RHS.getMemoryObject() &&
          LHS.isMergeable() && RHS.isMergeable() && LHS.isMovable() &&
-         RHS.isMovable() && LHS.getLevel() == RHS.getLevel() &&
+         RHS.isMovable() && LHS.getLevel() == RHS.getLevel();
+}
+
+inline bool isEquivalentMovableObservation(const Observation &LHS,
+                                           const Observation &RHS) {
+  return haveCompatibleMotionProperties(LHS, RHS) &&
          LHS.getRegion() == RHS.getRegion();
 }
 

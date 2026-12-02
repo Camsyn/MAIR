@@ -27,19 +27,36 @@ namespace mair {
 
 namespace {
 
-bool isObservationAvailableAt(const Observation &Obs,
-                              const ProgramPoint &Target,
-                              const DominatorTree &DT) {
+Observation *findCommonObservation(ProgramPoint &PP,
+                                   const Observation &Needle) {
+  const AbstractAccess &Bounds = *Needle.getContiguousRegion();
+  if (!Bounds.hasSizeExpr())
+    return findEquivalentMovableObservation(PP, Needle);
+  for (Observation &Other : PP) {
+    const AbstractAccess *Access = Other.getContiguousRegion();
+    if (Access && haveCompatibleMotionProperties(Other, Needle) &&
+        Bounds.hasSameExpressionBounds(*Access))
+      return &Other;
+  }
+  return nullptr;
+}
+
+bool isRegionAvailableAt(const AbstractAccess &Location,
+                         const ProgramPoint &Target) {
   const Instruction &Anchor = Target.getAnchor();
-  const AbstractAccess *Location = Obs.getContiguousRegion();
-  if (!Location || Location->hasSizeExpr())
-    return false;
+  const MAIRGraph &Graph = *Target.getParent();
+  const DominatorTree &DT = Graph.getDominatorTree();
   // An unknown offset or size names no value, so it constrains nothing here.
   auto IsAvailable = [&](const AbstractValue &V) {
     return !V.isSymbol() || isValueAvailableAt(*V.getSymbol(), Anchor, DT);
   };
-  return isValueAvailableAt(*Location->getBase(), Anchor, DT) &&
-         IsAvailable(Location->getOffset()) && IsAvailable(Location->getSize());
+  if (!isValueAvailableAt(*Location.getBase(), Anchor, DT) ||
+      !IsAvailable(Location.getOffset()))
+    return false;
+  if (Location.hasSizeExpr())
+    return isValueAvailableAt(Location.getSizeExpr(), Anchor, DT,
+                              Graph.getLoopInfo());
+  return IsAvailable(Location.getSize());
 }
 
 enum class MotionDirection { Hoist, Sink };
@@ -77,20 +94,14 @@ bool findCommonObservations(ArrayRef<ProgramPoint *> NeighborPPs,
 
     Matches.assign({&Candidate});
     for (ProgramPoint *Neighbor : drop_begin(NeighborPPs)) {
-      Observation *Match =
-          findEquivalentMovableObservation(*Neighbor, Candidate);
+      Observation *Match = findCommonObservation(*Neighbor, Candidate);
       if (!Match)
         break;
       Matches.push_back(Match);
     }
-    if (Matches.size() != NeighborPPs.size())
-      continue;
-    // All copies are shared by every neighbor, so their SSA operands must be
-    // visible at the common target in a valid, materializable graph.
-    assert(isObservationAvailableAt(Candidate, Target,
-                                    Target.getParent()->getDominatorTree()) &&
-           "common observation operands must be available at target");
-    return true;
+    if (Matches.size() == NeighborPPs.size() &&
+        isRegionAvailableAt(*Candidate.getContiguousRegion(), Target))
+      return true;
   }
   return false;
 }
@@ -106,8 +117,7 @@ void moveObservationsToTarget(ProgramPoint &Target,
   Align OutputAlign = Matches.front()->getContiguousRegion()->getAlign();
   for (const Observation *Obs : drop_begin(Matches))
     OutputAlign = std::min(OutputAlign, Obs->getContiguousRegion()->getAlign());
-  Observation *Accumulator =
-      findEquivalentMovableObservation(Target, *Matches.front());
+  Observation *Accumulator = findCommonObservation(Target, *Matches.front());
   if (Accumulator) {
     OutputAlign =
         std::max(OutputAlign, Accumulator->getContiguousRegion()->getAlign());

@@ -39,15 +39,8 @@ bool MAIRLoopInfo::isValueAvailableAt(const AbstractValue &V,
 
 bool MAIRLoopInfo::isValueAvailableAt(const MAIRScalarExpr &Expr,
                                       const ProgramPointSite &Site) const {
-  if (!isAvailable())
-    return false;
-  if (Expr.getKind() == MAIRScalarExpr::Kind::LLVMValue)
-    return isValueAvailableAt(*Expr.getLLVMValue(), Site);
-  if (Expr.getKind() == MAIRScalarExpr::Kind::BackedgeCount)
-    return DT->dominates(Expr.getLoopHeader(), Site.getBasicBlock());
-  return llvm::all_of(Expr.operands(), [&](const MAIRScalarExpr &Operand) {
-    return isValueAvailableAt(Operand, Site);
-  });
+  return isAvailable() &&
+         mair::isValueAvailableAt(Expr, Site.getAnchor(), *DT, *LI);
 }
 
 bool MAIRLoopInfo::executesOncePerRelevantIteration(const ProgramPoint &PP,

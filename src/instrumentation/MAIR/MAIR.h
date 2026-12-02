@@ -337,6 +337,11 @@ public:
     Size = AbstractValue();
   }
 
+  bool hasSameExpressionBounds(const AbstractAccess &Other) const {
+    return hasSizeExpr() && Other.hasSizeExpr() && Base == Other.Base &&
+           Offset == Other.Offset && SizeExpr == Other.SizeExpr;
+  }
+
   /// Whether every byte of \p Other is a byte of this access. Symbols are
   /// compared as the values they denote at both accesses, as coverage does
   /// (SPEC: the dynamic instances paired by coverage). Two constant-sized
@@ -401,6 +406,8 @@ bool isValueAvailableAt(const Value &V, const Instruction &At,
 /// unknown value nowhere.
 bool isValueAvailableAt(const AbstractValue &V, const Instruction &At,
                         const DominatorTree &DT);
+bool isValueAvailableAt(const MAIRScalarExpr &Expr, const Instruction &At,
+                        const DominatorTree &DT, const LoopInfo &LI);
 
 /// A physical placement for one program point. Edge sites remain virtual
 /// until instantiate() creates a dedicated CFG block in a later stage.

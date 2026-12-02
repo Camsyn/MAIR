@@ -184,6 +184,24 @@ bool isValueAvailableAt(const AbstractValue &V, const Instruction &At,
   return V.isSymbol() && isValueAvailableAt(*V.getSymbol(), At, DT);
 }
 
+bool isValueAvailableAt(const MAIRScalarExpr &Expr, const Instruction &At,
+                        const DominatorTree &DT, const LoopInfo &LI) {
+  if (!Expr.isValid())
+    return false;
+  if (Expr.getKind() == MAIRScalarExpr::Kind::LLVMValue)
+    return isValueAvailableAt(*Expr.getLLVMValue(), At, DT);
+  if (Expr.getKind() == MAIRScalarExpr::Kind::BackedgeCount) {
+    const BasicBlock *Header = Expr.getLoopHeader();
+    return Expr.getType()->isIntegerTy() &&
+           Header->getParent() == At.getFunction() && LI.isLoopHeader(Header) &&
+           Header->getFirstInsertionPt() != Header->end() &&
+           DT.dominates(Header, At.getParent());
+  }
+  return llvm::all_of(Expr.operands(), [&](const MAIRScalarExpr &Operand) {
+    return isValueAvailableAt(Operand, At, DT, LI);
+  });
+}
+
 namespace {
 const Value *getBaseWithinAddressSpace(const Value *Ptr, const DataLayout &DL,
                                        APInt *ConstantOffset = nullptr) {
@@ -280,12 +298,8 @@ bool AbstractAccess::contains(const AbstractAccess &Other,
     return true;
   if (Base != Other.Base)
     return false;
-  // Equal lengths computed for different loops are separate expression
-  // nodes, so compare their structure here. operator== keeps comparing node
-  // identity, which merging and motion use to pick a result.
   if (hasSizeExpr() || Other.hasSizeExpr())
-    return hasSizeExpr() && Other.hasSizeExpr() && Offset == Other.Offset &&
-           SizeExpr == Other.SizeExpr;
+    return hasSameExpressionBounds(Other);
   if (!Size.isConstant() || !Other.Size.isConstant())
     return false;
   if (!Offset.isConstant() || !Other.Offset.isConstant()) {

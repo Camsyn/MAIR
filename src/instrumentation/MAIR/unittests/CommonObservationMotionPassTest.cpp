@@ -1,6 +1,8 @@
 #include "MAIR/Transforms/CommonObservationMotionPass.h"
 #include "MAIRPassTestUtil.h"
 
+#include "llvm/IR/Verifier.h"
+
 using namespace mair;
 
 namespace {
@@ -168,6 +170,171 @@ void moveProgramPointObservationsTo(MAIRGraph &Graph, llvm::StringRef BlockName,
     Target.addObservation(Obs);
     Source->erase(Obs);
   }
+}
+
+void placeReadWithSize(ProgramPoint &Boundary, MAIRScalarExpr Size) {
+  auto *Source = findMutableMemoryProgramPoint(
+      *Boundary.getParent(), Boundary.getBasicBlock()->getName());
+  ASSERT_NE(Source, nullptr);
+  ASSERT_EQ(Source->size(), 1u);
+  auto &Read = *Source->begin();
+  AbstractAccess Region = *Read.getContiguousRegion();
+  if (Size.isValid())
+    Region.setSizeExpr(Size);
+  Boundary.addObservation(Observation(Read.getInstructions(), Region,
+                                      Read.getKind(), Read.getProperties()));
+  Source->erase(Read);
+}
+
+enum class SizePair { Shared, Independent, AtTarget, Mixed, Different };
+
+void checkSizePair(bool Sink, SizePair Pair) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p, i1 %choose) {
+entry:
+  %two = freeze i64 2
+  %before = load i32, ptr %p
+  br i1 %choose, label %left, label %right
+left:
+  %first = load i32, ptr %p
+  br label %exit
+right:
+  %second = load i32, ptr %p
+  br label %exit
+exit:
+  %after = load i32, ptr %p
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  auto &F = *M->begin();
+  auto &Entry = F.getEntryBlock();
+  MAIRGraph Graph = buildGraph(F);
+  auto BranchBoundary = [&](llvm::BasicBlock &BB) -> ProgramPoint & {
+    return Sink ? Graph.getBBExitRepresentative(BB)
+                : Graph.getBBEntryRepresentative(BB);
+  };
+  auto &Left = BranchBoundary(*std::next(F.begin()));
+  auto &Right = BranchBoundary(*std::next(F.begin(), 2));
+  auto &Target = Sink ? Graph.getBBEntryRepresentative(F.back())
+                      : Graph.getBBExitRepresentative(Entry);
+  using Kind = MAIRScalarExpr::Kind;
+  auto MakeSize = [&](Kind Op) {
+    auto Two = Graph.createValueExpr(Entry.front());
+    return Graph.createBinaryExpr(
+        Op, *Two.getType(), Two,
+        Graph.createConstantExpr(*Two.getType(), llvm::APInt(64, 2)));
+  };
+  auto Width = MakeSize(Kind::Mul);
+  MAIRScalarExpr Other;
+  if (Pair == SizePair::Shared)
+    Other = Width;
+  else if (Pair != SizePair::Mixed) {
+    Other = MakeSize(Pair == SizePair::Different ? Kind::Add : Kind::Mul);
+    ASSERT_NE(Width.getOpaqueNode(), Other.getOpaqueNode());
+  }
+  ASSERT_NO_FATAL_FAILURE(placeReadWithSize(Left, Width));
+  ASSERT_NO_FATAL_FAILURE(placeReadWithSize(Right, Other));
+  const Observation *Existing = nullptr;
+  if (Pair == SizePair::AtTarget) {
+    ASSERT_NO_FATAL_FAILURE(placeReadWithSize(Target, MakeSize(Kind::Mul)));
+    Existing = &*Target.begin();
+  }
+  const auto *TargetLoad = Existing ? Existing->getInstruction() : nullptr;
+  ASSERT_TRUE(Graph.verify());
+  MAIRGraphAnalysisManager AM;
+  bool Preserved =
+      CommonObservationMotionPass().run(Graph, AM).areAllPreserved();
+  EXPECT_TRUE(Graph.verify());
+  if (Pair == SizePair::Mixed || Pair == SizePair::Different) {
+    EXPECT_TRUE(Preserved);
+    EXPECT_TRUE(Target.empty());
+    EXPECT_EQ(Left.size(), 1u);
+    EXPECT_EQ(Right.size(), 1u);
+    return;
+  }
+  EXPECT_FALSE(Preserved);
+  EXPECT_TRUE(Left.empty());
+  EXPECT_TRUE(Right.empty());
+  ASSERT_EQ(Target.size(), 1u);
+  const auto &Moved = *Target.begin();
+  ASSERT_NE(Moved.getContiguousRegion(), nullptr);
+  ASSERT_TRUE(Moved.getContiguousRegion()->hasSizeExpr());
+  EXPECT_EQ(Moved.getContiguousRegion()->getSizeExpr(), Width);
+  auto Origins = Moved.getInstructions();
+  EXPECT_EQ(Origins.size(), Existing ? 3u : 2u);
+  EXPECT_TRUE(llvm::is_contained(Origins, &Left.getBasicBlock()->front()));
+  EXPECT_TRUE(llvm::is_contained(Origins, &Right.getBasicBlock()->front()));
+  if (Existing) {
+    EXPECT_EQ(&Moved, Existing);
+    EXPECT_TRUE(llvm::is_contained(Origins, TargetLoad));
+  }
+}
+
+class CommonSizeExprMotion : public ::testing::TestWithParam<bool> {};
+INSTANTIATE_TEST_SUITE_P(HoistAndSink, CommonSizeExprMotion,
+                         ::testing::Values(false, true));
+
+TEST_P(CommonSizeExprMotion, Shared) {
+  checkSizePair(GetParam(), SizePair::Shared);
+}
+TEST_P(CommonSizeExprMotion, Independent) {
+  checkSizePair(GetParam(), SizePair::Independent);
+}
+TEST_P(CommonSizeExprMotion, ReusesExistingTarget) {
+  checkSizePair(GetParam(), SizePair::AtTarget);
+}
+TEST_P(CommonSizeExprMotion, RejectsMixed) {
+  checkSizePair(GetParam(), SizePair::Mixed);
+}
+TEST_P(CommonSizeExprMotion, RejectsDifferent) {
+  checkSizePair(GetParam(), SizePair::Different);
+}
+
+TEST(CommonObservationMotionPass, KeepsSizeDependingOnTheBranchTerminator) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p) {
+entry:
+  %two = callbr i64 asm "", "=r,0,!i"(i64 2) nosync memory(none)
+      to label %left [label %right]
+left:
+  %a = load i32, ptr %p
+  ret void
+right:
+  %b = load i32, ptr %p
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  auto &F = *M->begin();
+  ASSERT_FALSE(llvm::verifyFunction(F, &llvm::errs()));
+  MAIRGraph Graph = buildGraph(F);
+  auto &Target = Graph.getBBExitRepresentative(F.getEntryBlock());
+  auto &Branch = *F.getEntryBlock().getTerminator();
+  auto Two = Graph.createValueExpr(Branch);
+  auto Width = Graph.createBinaryExpr(MAIRScalarExpr::Kind::Mul, *Two.getType(),
+                                      Two, Two);
+  const auto &DT = Graph.getDominatorTree();
+  ASSERT_FALSE(isValueAvailableAt(Branch, Target.getAnchor(), DT));
+  for (auto &BB : llvm::drop_begin(F)) {
+    auto &Boundary = Graph.getBBEntryRepresentative(BB);
+    ASSERT_NO_FATAL_FAILURE(placeReadWithSize(Boundary, Width));
+    ASSERT_TRUE(isValueAvailableAt(Branch, Boundary.getAnchor(), DT));
+    auto *Edge = Boundary.findParent(Target, PPEdgeKind::Dom);
+    ASSERT_NE(Edge, nullptr);
+    ASSERT_TRUE(Edge->isOpenTo(*Boundary.begin()));
+  }
+  ASSERT_TRUE(Graph.verify());
+  MAIRGraphAnalysisManager AM;
+  EXPECT_TRUE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
+  EXPECT_TRUE(Target.empty());
+  EXPECT_EQ(observationCount(Graph, "left"), 1u);
+  EXPECT_EQ(observationCount(Graph, "right"), 1u);
+  EXPECT_TRUE(Graph.verify());
 }
 
 // The branches are exclusive, so the hoisted read can only claim the weaker
@@ -479,7 +646,7 @@ right:
   EXPECT_TRUE(Graph.verify());
 }
 
-TEST(MAIRGraphPass, CommonObservationMotionAssertsUnavailableCommonAccess) {
+TEST(MAIRGraphPass, CommonObservationMotionKeepsUnavailableCommonAccess) {
   llvm::LLVMContext Ctx;
   auto M = parseModule(R"IR(
 define void @f(ptr %p, i1 %cond) {
@@ -509,10 +676,11 @@ right:
 
   MAIRGraphAnalysisManager AM;
   CommonObservationMotionPass Pass;
-#ifndef NDEBUG
-  EXPECT_DEATH_IF_SUPPORTED((void)Pass.run(Graph, AM),
-                            "common observation operands must be available");
-#endif
+  EXPECT_TRUE(Pass.run(Graph, AM).areAllPreserved());
+  EXPECT_TRUE(Graph.getBBExitRepresentative(F.getEntryBlock()).empty());
+  EXPECT_EQ(LeftBoundary.size(), 1u);
+  EXPECT_EQ(RightBoundary.size(), 1u);
+  EXPECT_TRUE(Graph.verify());
 }
 
 TEST(MAIRGraphPass, CommonObservationMotionSinksToEntryAndPreservesProvenance) {

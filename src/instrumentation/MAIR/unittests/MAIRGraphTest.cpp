@@ -78,14 +78,7 @@ TEST(MAOpt, BuildsOptimizesAndExposesProgramPointObservations) {
 
   llvm::PassInstrumentationCallbacks PIC;
   llvm::FunctionAnalysisManager FAM;
-  FAM.registerPass([&] { return llvm::PassInstrumentationAnalysis(&PIC); });
-  FAM.registerPass([] { return llvm::TargetLibraryAnalysis(); });
-  FAM.registerPass([] { return llvm::TargetIRAnalysis(); });
-  FAM.registerPass([] { return llvm::AssumptionAnalysis(); });
-  FAM.registerPass([] { return llvm::DominatorTreeAnalysis(); });
-  FAM.registerPass([] { return llvm::PostDominatorTreeAnalysis(); });
-  FAM.registerPass([] { return llvm::LoopAnalysis(); });
-  FAM.registerPass([] { return llvm::ScalarEvolutionAnalysis(); });
+  registerLoopAnalyses(FAM, PIC);
 
   MAOpt Opt(F, FAM, &PIC, /*KeepFullDebug=*/true);
   MAIRGraph &Graph = Opt.build();
@@ -126,14 +119,7 @@ TEST(MAOpt, RetainsSelectedObservations) {
 
   llvm::PassInstrumentationCallbacks PIC;
   llvm::FunctionAnalysisManager FAM;
-  FAM.registerPass([&] { return llvm::PassInstrumentationAnalysis(&PIC); });
-  FAM.registerPass([] { return llvm::TargetLibraryAnalysis(); });
-  FAM.registerPass([] { return llvm::TargetIRAnalysis(); });
-  FAM.registerPass([] { return llvm::AssumptionAnalysis(); });
-  FAM.registerPass([] { return llvm::DominatorTreeAnalysis(); });
-  FAM.registerPass([] { return llvm::PostDominatorTreeAnalysis(); });
-  FAM.registerPass([] { return llvm::LoopAnalysis(); });
-  FAM.registerPass([] { return llvm::ScalarEvolutionAnalysis(); });
+  registerLoopAnalyses(FAM, PIC);
 
   MAOpt Opt(F, FAM, &PIC, /*KeepFullDebug=*/true);
   MAIRGraph &Graph = Opt.build();

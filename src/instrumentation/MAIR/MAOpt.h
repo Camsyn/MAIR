@@ -57,17 +57,8 @@ public:
 
   void retainObservations(
       const llvm::SmallPtrSetImpl<const Observation *> &Targets) {
-    assert(Graph && "MAOpt graph has not been built");
-
-    for (ProgramPoint *Point : Graph->allProgramPoints()) {
-      ProgramPoint &PP = *Point;
-      for (auto It = PP.begin(); It != PP.end();) {
-        if (Targets.contains(&*It))
-          ++It;
-        else
-          It = PP.erase(It);
-      }
-    }
+    eraseObservationsIf(
+        [&](const Observation &Obs) { return !Targets.contains(&Obs); });
   }
 
   /// Drop the observations \p Unwanted selects. Before optimization, a

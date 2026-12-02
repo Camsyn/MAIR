@@ -136,8 +136,7 @@ MAIROptimizationConfig
 MAIROptimizationConfig::generic(bool DistinguishVolatile) {
   return MAIROptimizationConfig(/*ReadLevel=*/1, /*WriteLevel=*/2,
                                 /*ReadWriteLevel=*/3,
-                                /*IgnoreAtomic=*/false, DistinguishVolatile,
-                                /*AllowRelocation=*/true);
+                                /*IgnoreAtomic=*/false, DistinguishVolatile);
 }
 
 /// ASan checks a volatile access like any other.
@@ -145,18 +144,14 @@ MAIROptimizationConfig MAIROptimizationConfig::forAddressSanitizer() {
   return MAIROptimizationConfig(/*ReadLevel=*/1, /*WriteLevel=*/1,
                                 /*ReadWriteLevel=*/1,
                                 /*IgnoreAtomic=*/true,
-                                /*DistinguishVolatile=*/false,
-                                /*AllowRelocation=*/true);
+                                /*DistinguishVolatile=*/false);
 }
 
 /// TSan reports volatile accesses separately only under
 /// -ts-distinguish-volatile.
 MAIROptimizationConfig
 MAIROptimizationConfig::forThreadSanitizer(bool DistinguishVolatile) {
-  return MAIROptimizationConfig(/*ReadLevel=*/1, /*WriteLevel=*/2,
-                                /*ReadWriteLevel=*/3,
-                                /*IgnoreAtomic=*/false, DistinguishVolatile,
-                                /*AllowRelocation=*/true);
+  return generic(DistinguishVolatile);
 }
 
 uint8_t MAIROptimizationConfig::getLevel(AccessKind Kind) const {
@@ -177,16 +172,14 @@ void MAIROptimizationConfig::initializeObservation(Observation &Obs) const {
   const bool IsComparable = (!Contiguous || Contiguous->hasKnownSize()) &&
                             (!Masked || Masked->isComparable());
   const bool KeepVolatile = DistinguishVolatile && Obs.isVolatile();
-  // TODO: CallLike observations, currently modeled memory intrinsics, should
-  // become movable and mergeable. They remain pinned until that is proven.
-  const bool CanMerge = !KeepVolatile && !Obs.isCallLike() &&
-                        IsComparable &&
-                        (IgnoreAtomic || !Obs.isAtomic());
-  // A volatile access stays where it is, but its observation may move even
-  // when volatile is distinguished.
-  const bool CanMove = AllowRelocation && !Obs.isCallLike() && !Obs.isAtomic();
   const bool CanDelete =
       !KeepVolatile && !Obs.isCallLike() && (IgnoreAtomic || !Obs.isAtomic());
+  // TODO: CallLike observations, currently modeled memory intrinsics, should
+  // become movable and mergeable. They remain pinned until that is proven.
+  const bool CanMerge = CanDelete && IsComparable;
+  // A volatile access stays where it is, but its observation may move even
+  // when volatile is distinguished.
+  const bool CanMove = !Obs.isCallLike() && !Obs.isAtomic();
   Obs.setOptimizationProperties(CanMerge, CanMove, CanDelete,
                                 getLevel(Obs.getKind()));
 }
@@ -378,13 +371,11 @@ bool Observation::mergeWith(const Observation &Other, ScalarEvolution *SE) {
     const auto *OtherMasked = Other.getMaskedRegion();
     if (!OtherMasked)
       return false;
-    const bool ThisContainsOther = ThisMasked->contains(*OtherMasked);
-    const bool OtherContainsThis = OtherMasked->contains(*ThisMasked);
     std::optional<MaskedRegion> Merged =
         MaskedRegion::merge(*ThisMasked, *OtherMasked);
     if (!Merged)
       return false;
-    PrependOther = OtherContainsThis && !ThisContainsOther;
+    PrependOther = *Merged == *OtherMasked && *Merged != *ThisMasked;
     Region = std::move(*Merged);
   } else {
     const auto *ThisPeriodic = getPeriodicRegion();

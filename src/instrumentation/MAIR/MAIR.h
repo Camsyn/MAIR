@@ -130,17 +130,14 @@ class MAIROptimizationConfig {
   uint8_t ReadWriteLevel = 3;
   bool IgnoreAtomic = false;
   bool DistinguishVolatile = false;
-  bool AllowRelocation = true;
   MAIRBarrierPolicy BarrierPolicy;
 
   explicit MAIROptimizationConfig(uint8_t ReadLevel, uint8_t WriteLevel,
                                   uint8_t ReadWriteLevel, bool IgnoreAtomic,
-                                  bool DistinguishVolatile,
-                                  bool AllowRelocation)
+                                  bool DistinguishVolatile)
       : ReadLevel(ReadLevel), WriteLevel(WriteLevel),
         ReadWriteLevel(ReadWriteLevel), IgnoreAtomic(IgnoreAtomic),
-        DistinguishVolatile(DistinguishVolatile),
-        AllowRelocation(AllowRelocation) {}
+        DistinguishVolatile(DistinguishVolatile) {}
 
 public:
   MAIROptimizationConfig() = default;

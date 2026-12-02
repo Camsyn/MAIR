@@ -182,14 +182,13 @@ Expected<MAIRMaterializationPlan> buildPlan(const MAIRGraph &Graph, Function &F,
 
     if (Error Err = validateGuard(PP, *Target))
       return std::move(Err);
-    for (const Observation &Obs : PP)
+    MaterializationUnit Unit{&PP, PP.getSite(), PP.getGuard(), {}};
+    for (const Observation &Obs : PP) {
       if (Error Err = validateObservation(Obs, *Target, DT, LI))
         return std::move(Err);
-
-    MaterializationUnit Unit{&PP, PP.getSite(), PP.getGuard(), {}};
-    for (const Observation &Obs : PP)
       Unit.Observations.push_back(
           {&Obs, Obs.getKind(), Obs.getProperties(), Obs.getRegion()});
+    }
     Plan.addUnit(std::move(Unit));
   }
   return Plan;
@@ -339,8 +338,7 @@ bool provenanceExecutesWithTarget(const AnyProvenanceExecutedGuard &Guard,
 Value *materializeGuard(const AnyProvenanceExecutedGuard &Guard,
                         BasicBlock *Target, Function &F) {
   LLVMContext &Ctx = F.getContext();
-  SmallVector<PHINode *, 8> InsertedPhis;
-  SSAUpdater Updater(&InsertedPhis);
+  SSAUpdater Updater;
   Updater.Initialize(Type::getInt1Ty(Ctx), "mair.executed");
   SmallPtrSet<BasicBlock *, 8> Seen;
   BasicBlock *Reset = const_cast<BasicBlock *>(Guard.getResetBlock());

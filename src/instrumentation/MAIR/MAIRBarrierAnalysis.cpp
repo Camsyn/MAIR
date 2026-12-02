@@ -87,7 +87,6 @@ BarrierCause classifyBarrier(const Instruction &I, SyncDirection Sync) {
 MAIRBarrierSites::MAIRBarrierSites(const Function &F,
                                    const MAIRBarrierPolicy &Policy) {
   for (const BasicBlock &BB : F) {
-    UnmatchedEvents Events;
     BarrierCause ForwardCauses = BarrierCause::None;
     BarrierCause BackwardCauses = BarrierCause::None;
     // The reductions below cancel, so a block that starts and ends a lifetime
@@ -104,7 +103,6 @@ MAIRBarrierSites::MAIRBarrierSites(const Function &F,
       Own.append(Forward);
       Site S{Forward, BarrierSummary(Forward.Causes, blocks(Own, true)),
              BarrierSummary(Backward.Causes, blocks(Own, false))};
-      Events.append(Forward);
       AnyOpen |= Forward.Opens > 0 || Forward.PersistentOpen;
       AnyClose |= Forward.Closes > 0;
       ForwardCauses |= Forward.Causes;
@@ -230,22 +228,18 @@ MAIRBarrierSites::paths(const BasicBlock &Witness,
       Search(depth_first_ext(Block, Region));
   }
 
-  // Walk the region in the function's block order, so that the facts of a
-  // summary come out in the same order on every run.
-  SmallVector<const BasicBlock *, 32> Ordered;
-  for (const BasicBlock &BB : *Witness.getParent())
-    if (Region.contains(&BB))
-      Ordered.push_back(&BB);
-
   // Reaching[B] holds the barriers that reach B by a nonempty path in R.
   // Sent[B] is what B has passed on, so that a block that runs again sends
   // only what it learned since.
   DenseMap<const BasicBlock *, BarrierSummary> Reaching;
   DenseMap<const BasicBlock *, BarrierSummary> Sent;
+  // Walk the region in the function's block order, so that the facts of a
+  // summary come out in the same order on every run.
   SmallVector<const BasicBlock *, 32> Worklist;
-  for (const BasicBlock *Block : Ordered)
-    if (Block != &Witness && !inBlock(*Block, Forward).isNone())
-      Worklist.push_back(Block);
+  for (const BasicBlock &BB : *Witness.getParent())
+    if (Region.contains(&BB) && &BB != &Witness &&
+        !inBlock(BB, Forward).isNone())
+      Worklist.push_back(&BB);
   while (!Worklist.empty()) {
     const BasicBlock *Block = Worklist.pop_back_val();
     // A block's own events come after anything that reached it in the forward
@@ -269,8 +263,7 @@ MAIRBarrierSites::paths(const BasicBlock &Witness,
   }
 
   for (auto [Index, Block] : enumerate(Covered))
-    if (auto It = Reaching.find(Block); It != Reaching.end())
-      Result[Index] = It->second;
+    Result[Index] = Reaching.lookup(Block);
   return Result;
 }
 

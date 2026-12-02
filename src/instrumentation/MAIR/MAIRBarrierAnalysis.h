@@ -117,10 +117,7 @@ public:
   /// a block newly contributes to its successors.
   static BarrierSummary growth(const BarrierSummary &Now,
                                const BarrierSummary &Before) {
-    BarrierSummary Delta(Now.Causes & ~Before.Causes);
-    if (Now.Fact && !Before.Fact)
-      Delta.Fact = true;
-    return Delta;
+    return {Now.Causes & ~Before.Causes, Now.Fact && !Before.Fact};
   }
 
   friend bool operator==(const BarrierSummary &Left,
@@ -193,16 +190,14 @@ private:
   template <class Trait, class LocalTrait>
   static BarrierEffect classifyByTraits(const llvm::Instruction &I,
                                         bool Forward) {
-    if (!isBarrierOf<Trait>(I, Forward)) {
-      if constexpr (!std::is_same_v<Trait, LocalTrait>)
-        return {isBarrierOf<LocalTrait>(I, Forward) ? BarrierCause::Always
-                                                    : BarrierCause::None};
-      return {BarrierCause::None};
+    const bool GlobalBarrier = isBarrierOf<Trait>(I, Forward);
+    if constexpr (std::is_same_v<Trait, LocalTrait>) {
+      return {GlobalBarrier ? BarrierCause::Always : BarrierCause::None};
+    } else {
+      if (isBarrierOf<LocalTrait>(I, Forward))
+        return {BarrierCause::Always};
+      return {GlobalBarrier ? BarrierCause::Sync : BarrierCause::None};
     }
-    if constexpr (!std::is_same_v<Trait, LocalTrait>)
-      if (!isBarrierOf<LocalTrait>(I, Forward))
-        return {BarrierCause::Sync};
-    return {BarrierCause::Always};
   }
 };
 

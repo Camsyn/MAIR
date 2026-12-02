@@ -529,22 +529,17 @@ buildContiguousAggregate(MAIRGraph &ExprGraph, const Observation &Obs,
   // range starts at the first trip upward and at the last one downward.
   const Align TripAlign = Location->getAlign();
   if (Count) {
-    if (StartOffset->isConstant()) {
+    if (StepValue.isNegative()) {
+      if (!StartOffset->isConstant())
+        return std::nullopt;
       uint64_t RangeOffset = StartOffset->getConstant();
-      if (StepValue.isNegative()) {
-        // The last trip starts one access short of the whole range below
-        // the first.
-        uint64_t Distance = RangeSize - AccessSize;
-        if (RangeOffset < Distance)
-          return std::nullopt;
-        RangeOffset -= Distance;
-      }
-      return AbstractAccess(Location->getBase(),
-                            AbstractValue::constant(RangeOffset),
-                            AbstractValue::constant(RangeSize), TripAlign);
+      // The last trip starts one access short of the whole range below
+      // the first.
+      uint64_t Distance = RangeSize - AccessSize;
+      if (RangeOffset < Distance)
+        return std::nullopt;
+      StartOffset = AbstractValue::constant(RangeOffset - Distance);
     }
-    if (StepValue.isNegative())
-      return std::nullopt;
     return AbstractAccess(Location->getBase(), *StartOffset,
                           AbstractValue::constant(RangeSize), TripAlign);
   }
@@ -666,34 +661,31 @@ std::optional<NarrowIndex> matchNarrowIndex(const SCEV *Address, const Loop &L,
   const auto *Add = dyn_cast_or_null<SCEVAddExpr>(Address);
   if (!Add || !Add->getType()->isPointerTy())
     return std::nullopt;
-  const SCEV *Term = nullptr;
-  SmallVector<const SCEV *, 4> Invariant;
-  for (const SCEV *Operand : Add->operands()) {
-    if (SE.isLoopInvariant(Operand, &L)) {
-      Invariant.push_back(Operand);
-      continue;
+  auto SplitInvariantOperands =
+      [&](ArrayRef<const SCEV *> Operands,
+          SmallVectorImpl<const SCEV *> &Invariant) -> const SCEV * {
+    const SCEV *Variant = nullptr;
+    for (const SCEV *Operand : Operands) {
+      if (SE.isLoopInvariant(Operand, &L)) {
+        Invariant.push_back(Operand);
+        continue;
+      }
+      if (Variant)
+        return nullptr;
+      Variant = Operand;
     }
-    if (Term)
-      return std::nullopt;
-    Term = Operand;
-  }
+    return Variant;
+  };
+  SmallVector<const SCEV *, 4> Invariant;
+  const SCEV *Term = SplitInvariantOperands(Add->operands(), Invariant);
   if (!Term || !Term->getType()->isIntegerTy())
     return std::nullopt;
   // Term is ext(Index) or a product of it and invariant factors.
   const SCEV *Scale = SE.getOne(Term->getType());
   const SCEV *Extended = Term;
   if (const auto *Mul = dyn_cast<SCEVMulExpr>(Term)) {
-    Extended = nullptr;
     SmallVector<const SCEV *, 4> Factors;
-    for (const SCEV *Factor : Mul->operands()) {
-      if (SE.isLoopInvariant(Factor, &L)) {
-        Factors.push_back(Factor);
-        continue;
-      }
-      if (Extended)
-        return std::nullopt;
-      Extended = Factor;
-    }
+    Extended = SplitInvariantOperands(Mul->operands(), Factors);
     if (!Extended || Factors.empty())
       return std::nullopt;
     Scale = SE.getMulExpr(Factors);
@@ -786,7 +778,6 @@ struct AggregatePlan {
   // Null if the parent graph has no unguarded program point at the site yet.
   ProgramPoint *Target = nullptr;
   MemoryRegion Region;
-  bool IsRange = false;
   // The trip count was read off induction variables at the exit, or counts
   // the backedges with a counter materialization inserts.
   bool UsesExitTrip = false;
@@ -886,7 +877,6 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
   // A constant recurrence that fits the contiguous MAIR abstraction keeps the
   // compact range form. Everything else must survive as an explicit periodic
   // region with no later dependence on LLVM SCEV objects.
-  bool IsRangeAggregate = false;
   if (IsNested) {
     std::optional<AbstractAccess> Range =
         Periodic ? buildNestedPeriodicAggregate(*G.getParent(), Obs, *Periodic,
@@ -898,12 +888,10 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
     if (!Range)
       return std::nullopt;
     Aggregate = *Range;
-    IsRangeAggregate = true;
   } else if (std::optional<AbstractAccess> Range = buildContiguousAggregate(
                  *G.getParent(), Obs, *Recurrence, ExecutionCount, AccessSize,
                  SE, Loops, *TargetSite, Counted)) {
     Aggregate = *Range;
-    IsRangeAggregate = true;
   } else {
     const SCEV *Start = Recurrence->getStart();
     const SCEV *Stride = Recurrence->getStepRecurrence(SE);
@@ -935,7 +923,6 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
       *TargetSite,
       Loops.findExitPoint(RelevantLoop, *TargetSite, AlwaysGuard{}),
       std::move(Aggregate),
-      IsRangeAggregate,
       UsesExitTrip,
       UsesExitCounter,
       Narrow.has_value()};
@@ -956,7 +943,7 @@ void commitAggregate(MAIRGraph &G, Observation &Obs, AggregatePlan Plan,
     MAIRStatScope::add(MAIRStatField::ExitCounter);
   if (Plan.UsesWrapIndex)
     MAIRStatScope::add(MAIRStatField::WrapIndex);
-  if (Plan.IsRange) {
+  if (std::holds_alternative<AbstractAccess>(Plan.Region)) {
     ++NumRangeAggregates;
     MAIRStatScope::add(MAIRStatField::Range);
   } else {

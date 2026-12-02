@@ -100,6 +100,14 @@ bool hasSameMergeClass(const Observation &LHS, const Observation &RHS) {
          getMergeClass(LHS) == getMergeClass(RHS);
 }
 
+ObservationIterator eraseMergedObservation(ProgramPoint &PP,
+                                           ObservationIterator Position) {
+  ObservationIterator Next = PP.erase(Position);
+  ++NumMergedObservations;
+  MAIRStatScope::add(MAIRStatField::Merged);
+  return Next;
+}
+
 bool mergeConcreteRange(ProgramPoint &PP, ObservationIterator Begin,
                         ObservationIterator End, ScalarEvolution *SE) {
   if (Begin == End)
@@ -112,10 +120,8 @@ bool mergeConcreteRange(ProgramPoint &PP, ObservationIterator Begin,
       Current = Next++;
       continue;
     }
-    Next = PP.erase(Next);
+    Next = eraseMergedObservation(PP, Next);
     Changed = true;
-    ++NumMergedObservations;
-    MAIRStatScope::add(MAIRStatField::Merged);
   }
   return Changed;
 }
@@ -130,11 +136,9 @@ bool mergeNonConcreteRange(ProgramPoint &PP, ObservationIterator Begin,
         ++Next;
         continue;
       }
-      PP.erase(Next);
+      eraseMergedObservation(PP, Next);
       Next = std::next(Current);
       Changed = true;
-      ++NumMergedObservations;
-      MAIRStatScope::add(MAIRStatField::Merged);
     }
   }
   return Changed;
@@ -214,11 +218,8 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
       ++Current;
       continue;
     }
-    for (ObservationIterator It : Members) {
-      PP.erase(It);
-      ++NumMergedObservations;
-      MAIRStatScope::add(MAIRStatField::Merged);
-    }
+    for (ObservationIterator It : Members)
+      eraseMergedObservation(PP, It);
     Changed = true;
     // The merged region has a smaller stride and may interleave again.
   }

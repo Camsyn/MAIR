@@ -247,30 +247,25 @@ const SCEV *getSCEV(ScalarEvolution &SE, const MAIRScalarExpr &Expr) {
       return SE.getAddExpr(Pointer, Offset);
     }
     return AllOfType(Ty) ? SE.getAddExpr(Operands[0], Operands[1]) : nullptr;
+  default:
+    break;
+  }
+
+  if (Operands.size() != 2 || !Ty->isIntegerTy() || !AllOfType(Ty))
+    return nullptr;
+  switch (Expr.getKind()) {
   case Kind::Mul:
-    return Operands.size() == 2 && Ty->isIntegerTy() && AllOfType(Ty)
-               ? SE.getMulExpr(Operands[0], Operands[1])
-               : nullptr;
+    return SE.getMulExpr(Operands[0], Operands[1]);
   case Kind::UDiv:
-    return Operands.size() == 2 && Ty->isIntegerTy() && AllOfType(Ty)
-               ? SE.getUDivExpr(Operands[0], Operands[1])
-               : nullptr;
+    return SE.getUDivExpr(Operands[0], Operands[1]);
   case Kind::SMin:
+    return SE.getSMinExpr(Operands[0], Operands[1]);
   case Kind::UMin:
+    return SE.getUMinExpr(Operands[0], Operands[1]);
   case Kind::SMax:
+    return SE.getSMaxExpr(Operands[0], Operands[1]);
   case Kind::UMax:
-    if (Operands.size() != 2 || !Ty->isIntegerTy() || !AllOfType(Ty))
-      return nullptr;
-    switch (Expr.getKind()) {
-    case Kind::SMin:
-      return SE.getSMinExpr(Operands[0], Operands[1]);
-    case Kind::UMin:
-      return SE.getUMinExpr(Operands[0], Operands[1]);
-    case Kind::SMax:
-      return SE.getSMaxExpr(Operands[0], Operands[1]);
-    default:
-      return SE.getUMaxExpr(Operands[0], Operands[1]);
-    }
+    return SE.getUMaxExpr(Operands[0], Operands[1]);
   default:
     return nullptr;
   }
@@ -382,14 +377,6 @@ bool isWithinObject(const Observation &Obs, uint64_t ObjectSize,
   return false;
 }
 
-/// The instruction where the checks of \p PP would run.
-Instruction &getContext(const ProgramPoint &PP) {
-  const ProgramPointSite &Site = PP.getSite();
-  if (Site.isAnchored())
-    return const_cast<Instruction &>(Site.getAnchor());
-  return *const_cast<BasicBlock *>(Site.getEdgeFrom())->getTerminator();
-}
-
 } // namespace
 
 PreservedAnalyses
@@ -409,7 +396,7 @@ ObjectBoundsEliminationPass::run(MAIRGraph &G, MAIRGraphAnalysisManager &AM) {
 
   SmallVector<Observation *, 8> Eliminated;
   for (ProgramPoint &PP : G) {
-    Instruction &Context = getContext(PP);
+    Instruction &Context = const_cast<Instruction &>(PP.getAnchor());
     const Loop *ContextLoop = G.getLoopInfo().getLoopFor(Context.getParent());
     for (Observation &Obs : PP) {
       if (!Obs.isDeletable() || !Obs.getBase())

@@ -118,20 +118,18 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
                              ProgramPoint::iterator End,
                              SmallVectorImpl<Observation *> &Redundant,
                              ScalarEvolution *SE) {
-  SmallVector<Observation *, 8> Run;
-  for (auto It = Begin; It != End; ++It)
-    Run.push_back(&*It);
+  auto Run = make_range(Begin, End);
   SmallPtrSet<const Observation *, 8> Deleted, Witnesses;
-  for (Observation *Target : reverse(Run)) {
-    if (Witnesses.contains(Target))
+  for (Observation &Target : reverse(Run)) {
+    if (Witnesses.contains(&Target))
       continue;
-    for (Observation *Witness : Run) {
-      if (Witness == Target || Deleted.contains(Witness) ||
-          !Witness->covers(*Target, SE).isFull())
+    for (Observation &Witness : Run) {
+      if (&Witness == &Target || Deleted.contains(&Witness) ||
+          !Witness.covers(Target, SE).isFull())
         continue;
-      Deleted.insert(Target);
-      Witnesses.insert(Witness);
-      Redundant.push_back(Target);
+      Deleted.insert(&Target);
+      Witnesses.insert(&Witness);
+      Redundant.push_back(&Target);
       break;
     }
   }
@@ -302,19 +300,18 @@ unsigned narrowPartialOverlaps(MAIRGraph &G) {
   if (!G.hasLoopInfo())
     return 0;
   const DominatorTree &DT = G.getDominatorTree();
-  SmallPtrSet<const Instruction *, 16> SharedSources;
-  bool CheckedSharing = false;
+  std::optional<SmallPtrSet<const Instruction *, 16>> SharedSources;
   auto HasSharedSource = [&](const Observation &Obs) {
-    if (!CheckedSharing) {
+    if (!SharedSources) {
+      SharedSources.emplace();
       SmallPtrSet<const Instruction *, 32> Seen;
       for (const ProgramPoint *PP : G.getRoot().allProgramPoints())
         for (const Observation &Other : *PP)
           for (const Instruction *Source : Other.getInstructions())
             if (!Seen.insert(Source).second)
-              SharedSources.insert(Source);
-      CheckedSharing = true;
+              SharedSources->insert(Source);
     }
-    return SharedSources.contains(Obs.getInstruction());
+    return SharedSources->contains(Obs.getInstruction());
   };
 
   // Propagate only the nearest retained load through empty points on a single

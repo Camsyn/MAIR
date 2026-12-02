@@ -40,13 +40,17 @@ std::string printModule(const Module &M) {
   return OS.str();
 }
 
-void registerMaterializationAnalyses(FunctionAnalysisManager &FAM,
-                                     PassInstrumentationCallbacks &PIC) {
-  FAM.registerPass([&] { return PassInstrumentationAnalysis(&PIC); });
-  FAM.registerPass([] { return DominatorTreeAnalysis(); });
-  FAM.registerPass([] { return PostDominatorTreeAnalysis(); });
-  FAM.registerPass([] { return llvm::LoopAnalysis(); });
-}
+struct MaterializationAnalyses {
+  PassInstrumentationCallbacks PIC;
+  FunctionAnalysisManager FAM;
+
+  MaterializationAnalyses() {
+    FAM.registerPass([&] { return PassInstrumentationAnalysis(&PIC); });
+    FAM.registerPass([] { return DominatorTreeAnalysis(); });
+    FAM.registerPass([] { return PostDominatorTreeAnalysis(); });
+    FAM.registerPass([] { return llvm::LoopAnalysis(); });
+  }
+};
 
 class RecordingBackend final : public MAIRObservationBackend {
 public:
@@ -116,11 +120,9 @@ entry:
   MAIRGraph Graph = buildGraph(F);
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -153,11 +155,9 @@ entry:
   MAIRGraph Graph = buildGraph(F);
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -216,11 +216,9 @@ entry:
   Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph(F);
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_TRUE(!!Result) << toString(Result.takeError());
 
   // The user's promotable %slot was there before: no mem2reg for it.
@@ -242,12 +240,10 @@ entry:
     Function &F = *M->getFunction("f");
     MAIRGraph Graph = buildGraph(F);
 
-    PassInstrumentationCallbacks PIC;
-    FunctionAnalysisManager FAM;
-    registerMaterializationAnalyses(FAM, PIC);
+    MaterializationAnalyses Environment;
     StackSlotBackend Backend;
     Backend.Escape = Escape;
-    auto Result = Graph.instantiate(FAM, Backend);
+    auto Result = Graph.instantiate(Environment.FAM, Backend);
     ASSERT_TRUE(!!Result) << toString(Result.takeError());
     EXPECT_EQ(postOptMark(F),
               Escape ? std::string() : MAIRPostOptMem2Reg.str());
@@ -267,11 +263,9 @@ entry:
   Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph(F);
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_TRUE(!!Result) << toString(Result.takeError());
   EXPECT_EQ(Result->LoweredProgramPoints, 0u);
   EXPECT_EQ(postOptMark(F), std::nullopt);
@@ -292,14 +286,12 @@ entry:
   MAIRGraph Graph = buildGraph(F);
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
   Backend.Reject = true;
   std::string Before = printModule(*M);
 
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_FALSE(Result);
   EXPECT_NE(toString(Result.takeError()).find("recording backend rejected"),
             std::string::npos);
@@ -325,12 +317,10 @@ entry:
   Graph.createInstProgramPoint(Entry, Entry.front());
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
   std::string Before = printModule(*M);
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_FALSE(Result);
   EXPECT_NE(toString(Result.takeError()).find("mutable Function"),
             std::string::npos);
@@ -361,13 +351,11 @@ exit:
   PP.addObservation(Observation::fromInstruction(Load, M->getDataLayout()));
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
   std::string Before = printModule(*M);
 
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_FALSE(Result);
   EXPECT_NE(toString(Result.takeError()).find("unsupported edge site"),
             std::string::npos);
@@ -418,12 +406,10 @@ merge:
       {}, PeriodicRegion(F.getArg(0), P, BadExpr, One, One), AccessKind::Read));
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
   std::string Before = printModule(*M);
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_FALSE(Result);
   EXPECT_NE(toString(Result.takeError()).find("unavailable"),
             std::string::npos);
@@ -465,16 +451,14 @@ entry:
 
 #ifndef NDEBUG
   // Only assertion-enabled builds verify the whole graph before lowering.
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
   std::string BeforeModule = printModule(*Module);
   std::string BeforeGraph;
   raw_string_ostream BeforeGraphStream(BeforeGraph);
   Graph.print(BeforeGraphStream);
 
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_FALSE(Result);
   EXPECT_NE(toString(Result.takeError()).find("invalid MAIRGraph"),
             std::string::npos);
@@ -526,12 +510,10 @@ merge:
                                 AccessKind::Read));
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
   std::string Before = printModule(*M);
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_FALSE(Result);
   EXPECT_NE(toString(Result.takeError()).find("unavailable"),
             std::string::npos);
@@ -617,13 +599,11 @@ exit:
       Observation::fromInstruction(*LoadB, M->getDataLayout()));
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend RejectingBackend;
   RejectingBackend.Reject = true;
   std::string Before = printModule(*M);
-  auto Rejected = Graph.instantiate(FAM, RejectingBackend);
+  auto Rejected = Graph.instantiate(Environment.FAM, RejectingBackend);
   ASSERT_FALSE(Rejected);
   EXPECT_NE(toString(Rejected.takeError()).find("recording backend rejected"),
             std::string::npos);
@@ -635,7 +615,7 @@ exit:
   ASSERT_TRUE(Graph.verify());
 
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -747,11 +727,9 @@ entry:
   PP.addObservation(Observation({}, MemoryRegion(Region), AccessKind::Write));
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -821,11 +799,9 @@ entry:
   PP.addObservation(Observation({}, Range, AccessKind::Read));
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -869,11 +845,9 @@ entry:
   Always.addObservation(Observation::fromInstruction(Load, M->getDataLayout()));
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -971,10 +945,8 @@ finish:
     }
   } Backend;
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
-  auto Result = Graph.instantiate(FAM, Backend);
+  MaterializationAnalyses Environment;
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -1038,10 +1010,8 @@ exit:
     }
   } Backend;
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
-  auto Result = Graph.instantiate(FAM, Backend);
+  MaterializationAnalyses Environment;
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -1076,14 +1046,12 @@ entry:
   MAIRGraph Graph =
       MAIRGraph::build(F, std::move(DT), std::move(PDT), std::move(LI));
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
-  (void)FAM.getResult<DominatorTreeAnalysis>(F);
-  ASSERT_NE(FAM.getCachedResult<DominatorTreeAnalysis>(F), nullptr);
+  MaterializationAnalyses Environment;
+  (void)Environment.FAM.getResult<DominatorTreeAnalysis>(F);
+  ASSERT_NE(Environment.FAM.getCachedResult<DominatorTreeAnalysis>(F), nullptr);
 
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -1092,11 +1060,11 @@ entry:
   EXPECT_EQ(Result->GuardBranches, 0u);
   EXPECT_EQ(Result->LoweredProgramPoints, 1u);
   EXPECT_FALSE(Result->CFGChanged);
-  EXPECT_EQ(FAM.getCachedResult<DominatorTreeAnalysis>(F), nullptr);
+  EXPECT_EQ(Environment.FAM.getCachedResult<DominatorTreeAnalysis>(F), nullptr);
   EXPECT_TRUE(Graph.isConsumed());
   EXPECT_FALSE(Graph.verify());
 
-  auto Second = Graph.instantiate(FAM, Backend);
+  auto Second = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_FALSE(Second);
   EXPECT_NE(toString(Second.takeError()).find("already consumed"),
             std::string::npos);
@@ -1135,11 +1103,9 @@ exit:
   MAIRGraph Graph = buildGraph(F);
   auto Graphs = Graph.graphs();
   ASSERT_EQ(Graphs.size(), 3u);
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -1218,11 +1184,9 @@ exit:
       AnyProvenanceExecutedGuard({Load}, Reset));
   Point.addObservation(Observation::fromInstruction(*Load, M->getDataLayout()));
   ASSERT_TRUE(Graph.verify());
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -1274,11 +1238,9 @@ exit:
       AnyProvenanceExecutedGuard({&Load}, &F.getEntryBlock()));
   Point.addObservation(Observation::fromInstruction(Load, M->getDataLayout()));
   ASSERT_TRUE(Graph.verify());
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -1305,11 +1267,9 @@ entry:
   MAIRGraph Graph = buildGraph(F);
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -1336,11 +1296,9 @@ entry:
   MAIRGraph Graph = buildGraph(F);
   ASSERT_TRUE(Graph.verify());
 
-  PassInstrumentationCallbacks PIC;
-  FunctionAnalysisManager FAM;
-  registerMaterializationAnalyses(FAM, PIC);
+  MaterializationAnalyses Environment;
   RecordingBackend Backend;
-  auto Result = Graph.instantiate(FAM, Backend);
+  auto Result = Graph.instantiate(Environment.FAM, Backend);
   if (!Result) {
     ADD_FAILURE() << toString(Result.takeError());
     return;
@@ -1503,11 +1461,9 @@ entry:
       Point.addObservation(
           Observation({}, MemoryRegion(*Merged), AccessKind::Read));
       ASSERT_TRUE(Graph.verify());
-      PassInstrumentationCallbacks Callbacks;
-      FunctionAnalysisManager Analyses;
-      registerMaterializationAnalyses(Analyses, Callbacks);
+      MaterializationAnalyses Environment;
       ConstantSizeBackend Backend;
-      auto Result = Graph.instantiate(Analyses, Backend);
+      auto Result = Graph.instantiate(Environment.FAM, Backend);
       if (!Result) {
         ADD_FAILURE() << toString(Result.takeError());
         continue;

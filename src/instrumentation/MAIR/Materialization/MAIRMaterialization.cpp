@@ -326,27 +326,23 @@ Value *lowerContiguous(const AbstractAccess &Region, IRBuilder<> &Builder) {
 // A basic block has no internal control flow. If every provenance instruction
 // is in the insertion block, that block's execution is exactly the guard, so
 // the branch would be constant true and should not be created.
-bool provenanceExecutesWithTarget(const ProgramPointGuard &Guard,
-                                  const BasicBlock *Target) {
-  const auto *Executed = std::get_if<AnyProvenanceExecutedGuard>(&Guard);
-  if (!Executed || !Target)
-    return false;
-  ArrayRef<Instruction *> Provenance = Executed->getProvenance();
+bool provenanceExecutesWithTarget(const AnyProvenanceExecutedGuard &Guard,
+                                  const BasicBlock &Target) {
+  ArrayRef<Instruction *> Provenance = Guard.getProvenance();
   if (Provenance.empty())
     return false;
   return llvm::all_of(Provenance, [&](const Instruction *I) {
-    return I && I->getParent() == Target;
+    return I && I->getParent() == &Target;
   });
 }
 
-Value *materializeGuard(const ProgramPointGuard &PPGuard, BasicBlock *Target,
-                        Function &F) {
+Value *materializeGuard(const AnyProvenanceExecutedGuard &Guard,
+                        BasicBlock *Target, Function &F) {
   LLVMContext &Ctx = F.getContext();
   SmallVector<PHINode *, 8> InsertedPhis;
   SSAUpdater Updater(&InsertedPhis);
   Updater.Initialize(Type::getInt1Ty(Ctx), "mair.executed");
   SmallPtrSet<BasicBlock *, 8> Seen;
-  const auto &Guard = std::get<AnyProvenanceExecutedGuard>(PPGuard);
   BasicBlock *Reset = const_cast<BasicBlock *>(Guard.getResetBlock());
   if (Reset) {
     Updater.AddAvailableValue(Reset, ConstantInt::getFalse(Ctx));
@@ -481,13 +477,12 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
 
     Instruction *InsertPt = Cursor;
     BasicBlock *Head = Cursor->getParent();
-    bool IsGuarded =
-        std::holds_alternative<AnyProvenanceExecutedGuard>(Unit.Guard) &&
-        !provenanceExecutesWithTarget(Unit.Guard, Head);
+    const auto *Guard = std::get_if<AnyProvenanceExecutedGuard>(&Unit.Guard);
+    bool IsGuarded = Guard && !provenanceExecutesWithTarget(*Guard, *Head);
     if (IsGuarded) {
-      Value *Guard = materializeGuard(Unit.Guard, Head, F);
-      InsertPt = SplitBlockAndInsertIfThen(Guard, Cursor, /*Unreachable=*/false,
-                                           nullptr, &DTU, &LI);
+      Value *Condition = materializeGuard(*Guard, Head, F);
+      InsertPt = SplitBlockAndInsertIfThen(
+          Condition, Cursor, /*Unreachable=*/false, nullptr, &DTU, &LI);
       // The split moves Cursor into the tail block. Earlier points pending at
       // Cursor emit at the head's new branch, ahead of this guard.
       for (PendingProgramPoint &Point : Pending)

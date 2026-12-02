@@ -14,46 +14,36 @@ set(LLVM_LINK_COMPONENTS
   Support
 )
 
+set(MAIR_TEST_SOURCES
+  MAIRBarrierAnalysisTest.cpp
+  MAIRBarrierObjectTest.cpp
+  MAIRGraphTest.cpp
+  MAIRLoopHierarchyTest.cpp
+  MAIRMaterializationTest.cpp
+  MAIRPostOptTest.cpp
+  RandomizedSoundnessTest.cpp
+  CommonObservationMotionPassTest.cpp
+  LocationMergePassTest.cpp
+  LoopInvariantObservationMotionPassTest.cpp
+  LoopPeriodicObservationCombinePassTest.cpp
+  ObjectBoundsEliminationPassTest.cpp
+  RedundantObservationEliminationPassTest.cpp
+  SimplifyGraphPassTest.cpp
+  $<TARGET_OBJECTS:MAIRCore>
+)
+
 set(MAIR_GTEST_DIR ${LLVM_MAIN_SRC_DIR}/../third-party/unittest/googletest)
 if(EXISTS ${MAIR_GTEST_DIR}/src/gtest-all.cc)
   add_llvm_executable(MAIRGraphTest
-    MAIRBarrierAnalysisTest.cpp
-    MAIRBarrierObjectTest.cpp
-    MAIRGraphTest.cpp
-    MAIRLoopHierarchyTest.cpp
-    MAIRMaterializationTest.cpp
-    MAIRPostOptTest.cpp
-    RandomizedSoundnessTest.cpp
-    CommonObservationMotionPassTest.cpp
-    LocationMergePassTest.cpp
-    LoopInvariantObservationMotionPassTest.cpp
-    LoopPeriodicObservationCombinePassTest.cpp
-    ObjectBoundsEliminationPassTest.cpp
-    RedundantObservationEliminationPassTest.cpp
-    SimplifyGraphPassTest.cpp
+    ${MAIR_TEST_SOURCES}
     ${MAIR_GTEST_DIR}/src/gtest-all.cc
     ${MAIR_GTEST_DIR}/src/gtest_main.cc
-    $<TARGET_OBJECTS:MAIRCore>
   )
   target_link_libraries(MAIRGraphTest PRIVATE ${LLVM_PTHREAD_LIB})
   add_dependencies(MAIRUnitTests MAIRGraphTest)
 else()
   add_unittest(MAIRUnitTests MAIRGraphTest
-    MAIRBarrierAnalysisTest.cpp
-    MAIRBarrierObjectTest.cpp
-    MAIRGraphTest.cpp
-    MAIRLoopHierarchyTest.cpp
-    MAIRMaterializationTest.cpp
-    MAIRPostOptTest.cpp
-    RandomizedSoundnessTest.cpp
-    CommonObservationMotionPassTest.cpp
-    LocationMergePassTest.cpp
-    LoopInvariantObservationMotionPassTest.cpp
-    LoopPeriodicObservationCombinePassTest.cpp
-    ObjectBoundsEliminationPassTest.cpp
-    RedundantObservationEliminationPassTest.cpp
-    SimplifyGraphPassTest.cpp
-    $<TARGET_OBJECTS:MAIRCore>
+    ${MAIR_TEST_SOURCES}
   )
 endif()
 

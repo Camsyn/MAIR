@@ -236,19 +236,16 @@ MAIRGraph MAIRGraph::buildWithPolicy(Function &F, const DominatorTree &DT,
   // ===========================================================
   // 3. Connect program point edges across blocks via DT/PDT
   // ===========================================================
-  auto GetIDom = [](auto &DT, const BasicBlock &BB) -> const BasicBlock * {
-    if (const DomTreeNode *Node = DT.getNode(&BB))
-      if (const DomTreeNode *IDom = Node->getIDom())
-        return IDom->getBlock();
-    return nullptr;
-  };
   // The nearest strict (post-)dominator of BB in the scope of BB.
   auto GetIDomInScope = [&](auto &Tree,
                             const BasicBlock &BB) -> const BasicBlock * {
-    const BasicBlock *IDom = GetIDom(Tree, BB);
-    while (IDom && &ScopeFor(*IDom) != &ScopeFor(BB))
-      IDom = GetIDom(Tree, *IDom);
-    return IDom;
+    const DomTreeNode *Node = Tree.getNode(&BB);
+    while (Node && (Node = Node->getIDom())) {
+      const BasicBlock *IDom = Node->getBlock();
+      if (!IDom || &ScopeFor(*IDom) == &ScopeFor(BB))
+        return IDom;
+    }
+    return nullptr;
   };
   // Blocks with the same witness share one barrier search, so collect the
   // queries per witness first.

@@ -144,6 +144,8 @@ static const Function &getFunctionForDump(const MAIRGraph &Graph) {
   const Function *F = Graph.getFunction();
   if (!F)
     report_fatal_error("cannot dump LLVM for a MAIRGraph without a function");
+  if (!F->getParent())
+    report_fatal_error("cannot dump LLVM for a function without a module");
   return *F;
 }
 
@@ -191,8 +193,6 @@ void dumpDOT(const MAIRGraph &Graph, raw_ostream &OS) {
 void dumpLLVM(const MAIRGraph &Graph, raw_ostream &OS) {
   const MAIRGraph *Graphs[] = {&Graph};
   const Function &F = getFunctionForDump(Graph);
-  if (!F.getParent())
-    report_fatal_error("cannot dump LLVM for a function without a module");
   MAIRLLVMWriter Writer(*F.getParent(), Graphs);
   F.print(OS, &Writer);
 }
@@ -203,8 +203,6 @@ void dumpLLVM(ArrayRef<const MAIRGraph *> Graphs, raw_ostream &OS) {
   if (!Graphs.front())
     report_fatal_error("cannot dump LLVM module with a null MAIR graph");
   const Module *M = getFunctionForDump(*Graphs.front()).getParent();
-  if (!M)
-    report_fatal_error("cannot dump LLVM for a function without a module");
   MAIRLLVMWriter Writer(*M, Graphs);
   M->print(OS, &Writer);
 }

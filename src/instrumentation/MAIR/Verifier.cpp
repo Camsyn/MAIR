@@ -99,16 +99,14 @@ struct MAIRVerifierSupport {
 
 class MAIRVerifier : public MAIRVerifierSupport {
   struct EdgeCounts {
-    unsigned Dom = 0;
-    unsigned PostDom = 0;
+    unsigned Children = 0;
+    unsigned Parents = 0;
+  };
 
-    void add(PPEdgeKind Kind) {
-      if (Kind == PPEdgeKind::Dom)
-        ++Dom;
-      else
-        ++PostDom;
-    }
-    unsigned get(PPEdgeKind Kind) const {
+  struct TypedEdgeCounts {
+    EdgeCounts Dom, PostDom;
+
+    EdgeCounts &get(PPEdgeKind Kind) {
       return Kind == PPEdgeKind::Dom ? Dom : PostDom;
     }
   };
@@ -117,8 +115,7 @@ class MAIRVerifier : public MAIRVerifierSupport {
 
   const MAIRGraph *Graph = nullptr;
   DenseSet<const ProgramPoint *> LiveProgramPoints;
-  DenseMap<EdgeKey, EdgeCounts> ChildEdgeCounts;
-  DenseMap<EdgeKey, EdgeCounts> ParentEdgeCounts;
+  DenseMap<EdgeKey, TypedEdgeCounts> EdgeIndex;
   std::optional<DominatorTree> LocalDominance;
   SmallPtrSet<const void *, 16> VisitedScalarExprs;
 
@@ -146,15 +143,6 @@ private:
                                     const ProgramPoint *Representative,
                                     bool IsEntry);
   void buildEdgeIndex();
-
-  unsigned countChildEdge(const ProgramPoint &From, const ProgramPoint &To,
-                          PPEdgeKind Kind) const {
-    return ChildEdgeCounts.lookup({&From, &To}).get(Kind);
-  }
-  unsigned countParentEdge(const ProgramPoint &To, const ProgramPoint &From,
-                           PPEdgeKind Kind) const {
-    return ParentEdgeCounts.lookup({&From, &To}).get(Kind);
-  }
 };
 
 bool MAIRVerifier::verify(const MAIRGraph &G) {
@@ -272,14 +260,13 @@ void MAIRVerifier::verifyLoopProgramPoint(const LoopProgramPoint &PP) {
 
 void MAIRVerifier::buildEdgeIndex() {
   LiveProgramPoints.clear();
-  ChildEdgeCounts.clear();
-  ParentEdgeCounts.clear();
+  EdgeIndex.clear();
   for (const ProgramPoint &PP : Graph->ProgramPoints) {
     LiveProgramPoints.insert(&PP);
     for (const ProgramPointEdge &Edge : PP.Children)
-      ChildEdgeCounts[{&PP, &Edge.getNode()}].add(Edge.getKind());
+      ++EdgeIndex[{&PP, &Edge.getNode()}].get(Edge.getKind()).Children;
     for (const ProgramPointEdge &Edge : PP.Parents)
-      ParentEdgeCounts[{&Edge.getNode(), &PP}].add(Edge.getKind());
+      ++EdgeIndex[{&Edge.getNode(), &PP}].get(Edge.getKind()).Parents;
   }
 }
 
@@ -662,9 +649,9 @@ void MAIRVerifier::verifyChildEdge(const ProgramPoint &From,
           "child edge destination program point does not belong to graph",
           From))
     return;
-  Check(countChildEdge(From, To, Edge.getKind()) == 1,
-        "child edge appears more than once", From);
-  Check(countParentEdge(To, From, Edge.getKind()) == 1,
+  const EdgeCounts Counts = EdgeIndex.lookup({&From, &To}).get(Edge.getKind());
+  Check(Counts.Children == 1, "child edge appears more than once", From);
+  Check(Counts.Parents == 1,
         "child edge is missing from destination parent list", From);
   Check(Edge.isPostDom() || !Edge.getIteratedCycle(),
         "dominance edge iterates a cycle", From);
@@ -683,10 +670,10 @@ void MAIRVerifier::verifyParentEdge(const ProgramPoint &To,
           From.getParent() == Graph,
           "parent edge source program point does not belong to graph", To))
     return;
-  Check(countParentEdge(To, From, Edge.getKind()) == 1,
-        "parent edge appears more than once", To);
-  Check(countChildEdge(From, To, Edge.getKind()) == 1,
-        "parent edge is missing from source child list", To);
+  const EdgeCounts Counts = EdgeIndex.lookup({&From, &To}).get(Edge.getKind());
+  Check(Counts.Parents == 1, "parent edge appears more than once", To);
+  Check(Counts.Children == 1, "parent edge is missing from source child list",
+        To);
 }
 
 void MAIRVerifier::verifyCounters() {

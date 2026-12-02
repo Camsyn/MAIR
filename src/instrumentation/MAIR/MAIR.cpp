@@ -714,14 +714,13 @@ MAIRGraph::iterator MAIRGraph::erase(ProgramPoint &PP) {
   PP.Children.clear();
   PP.Parents.clear();
 
-  for (const BasicBlock *BB : PP.RepresentedBlocks) {
-    auto EntryIt = BBEntryRepresentatives.find(BB);
-    if (EntryIt != BBEntryRepresentatives.end() && EntryIt->second == &PP)
-      BBEntryRepresentatives.erase(EntryIt);
-    auto ExitIt = BBExitRepresentatives.find(BB);
-    if (ExitIt != BBExitRepresentatives.end() && ExitIt->second == &PP)
-      BBExitRepresentatives.erase(ExitIt);
-  }
+  for (const BasicBlock *BB : PP.RepresentedBlocks)
+    for (auto *Representatives :
+         {&BBEntryRepresentatives, &BBExitRepresentatives}) {
+      auto It = Representatives->find(BB);
+      if (It != Representatives->end() && It->second == &PP)
+        Representatives->erase(It);
+    }
   for (Observation &Obs : PP.Observations)
     Obs.clearMemoryObject();
   auto Next = ProgramPoints.erase(PP.getIterator());
@@ -802,14 +801,13 @@ void MAIRGraph::replaceProgramPoint(ProgramPoint &From, ProgramPoint &Into) {
   assert(Into.hasCompatibleMergeSemantics(From) &&
          "replacement program points have incompatible semantics");
   Into.RepresentedBlocks.insert_range(From.RepresentedBlocks);
-  for (const BasicBlock *BB : From.RepresentedBlocks) {
-    auto EntryIt = BBEntryRepresentatives.find(BB);
-    if (EntryIt != BBEntryRepresentatives.end() && EntryIt->second == &From)
-      EntryIt->second = &Into;
-    auto ExitIt = BBExitRepresentatives.find(BB);
-    if (ExitIt != BBExitRepresentatives.end() && ExitIt->second == &From)
-      ExitIt->second = &Into;
-  }
+  for (const BasicBlock *BB : From.RepresentedBlocks)
+    for (auto *Representatives :
+         {&BBEntryRepresentatives, &BBExitRepresentatives}) {
+      auto It = Representatives->find(BB);
+      if (It != Representatives->end() && It->second == &From)
+        It->second = &Into;
+    }
 }
 
 void MAIRGraph::contractProgramPoint(ProgramPoint &Into, ProgramPoint &From) {

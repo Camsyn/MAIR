@@ -4350,14 +4350,13 @@ void XsanAddressSanitizer::instrumentMAIRObservation(
          is_contained(Obs.Source->getInstructions(), FirstSource) &&
          "the first source must be one of the observation's sources");
   ArrayRef<Instruction *> Sources = Obs.Source->getInstructions();
-  Instruction *First = FirstSource;
   // ASan checks reads and writes alike, so MAIR merges them, and of two that
   // cover each other keeps the earlier. Native ASan reports the access it
   // checks first; so is the range, with the kind and the location of the
   // source that runs first: READ for the load of x[i]++.
-  const DataLayout &DL = First->getDataLayout();
-  bool IsWrite = isa<StoreInst>(First);
-  DebugLoc Loc = First->getStableDebugLoc();
+  const DataLayout &DL = FirstSource->getDataLayout();
+  bool IsWrite = isa<StoreInst>(FirstSource);
+  DebugLoc Loc = FirstSource->getStableDebugLoc();
   assert(Builder.GetInsertBlock() &&
          Builder.GetInsertPoint() != Builder.GetInsertBlock()->end());
   Instruction *InsertBefore = &*Builder.GetInsertPoint();
@@ -4371,7 +4370,7 @@ void XsanAddressSanitizer::instrumentMAIRObservation(
     std::string Name = ClMemoryAccessCallbackPrefix +
                        (IsWrite ? "store" : "load") + "_periodic" +
                        (Recover ? "_noabort" : "");
-    FunctionCallee Callback = First->getModule()->getOrInsertFunction(
+    FunctionCallee Callback = FirstSource->getModule()->getOrInsertFunction(
         Name, IRB.getVoidTy(), IntptrTy, IntptrTy, IntptrTy, IntptrTy);
     RTCI.createRuntimeCall(IRB, Callback,
                            {IRB.CreatePointerCast(Obs.Address, IntptrTy),
@@ -4386,7 +4385,7 @@ void XsanAddressSanitizer::instrumentMAIRObservation(
   Align Alignment = Obs.Source->getContiguousRegion()->getAlign();
   const auto *Size = dyn_cast<ConstantInt>(Obs.AccessSize);
   if (Obs.Source->isPartiallyCovered()) {
-    auto *Load = cast<LoadInst>(First);
+    auto *Load = cast<LoadInst>(FirstSource);
     const auto OriginalBits = DL.getTypeStoreSizeInBits(Load->getType());
     assert(Sources.size() == 1 &&
            &Obs.Source->getParent()->getAnchor() == Load && Load->isSimple() &&
@@ -4432,17 +4431,18 @@ void XsanAddressSanitizer::instrumentMAIRObservation(
   if (Size && Size->getValue().getActiveBits() <= 32) {
     uint64_t Bytes = Size->getZExtValue();
     // A single unmerged access is checked exactly as native ASan would.
-    bool IsOneAccess = Sources.size() == 1 &&
-                       Bytes == DL.getTypeStoreSize(getLoadStoreType(First));
+    bool IsOneAccess =
+        Sources.size() == 1 &&
+        Bytes == DL.getTypeStoreSize(getLoadStoreType(FirstSource));
     // Up to 16 bytes, the inline check is as precise as for one access of that
     // size: one shadow load if the range is aligned, else its first and last
     // byte. The bytes between them span at most one granule, and ASan's own
     // redzones are never that narrow.
     if (IsOneAccess || Bytes <= 16) {
-      doInstrumentAddress(this, First, InsertBefore, Obs.Address, Alignment,
-                          1U << Mapping.Scale, TypeSize::getFixed(Bytes * 8),
-                          IsWrite, nullptr, UseCalls, ClForceExperiment, RTCI,
-                          Loc);
+      doInstrumentAddress(this, FirstSource, InsertBefore, Obs.Address,
+                          Alignment, 1U << Mapping.Scale,
+                          TypeSize::getFixed(Bytes * 8), IsWrite, nullptr,
+                          UseCalls, ClForceExperiment, RTCI, Loc);
       return;
     }
   }
@@ -4474,26 +4474,18 @@ void XsanAddressSanitizer::instrumentMAIRObservation(
 bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
     Function &F, FunctionAnalysisManager &FAM, const TargetLibraryInfo *TLI,
     const TargetTransformInfo *TTI) {
-  if (shouldSkipFunction(F))
+  // Do not apply any instrumentation for skipped or naked functions.
+  if (shouldSkipFunction(F) || F.hasFnAttribute(Attribute::Naked))
     return false;
-
-  bool FunctionModified = false;
-
-  // Do not apply any instrumentation for naked functions.
-  if (F.hasFnAttribute(Attribute::Naked))
-    return FunctionModified;
 
   // If needed, insert __asan_init before checking for SanitizeAddress attr.
   // This function needs to be called even if the function body is not
   // instrumented.
-  if (maybeInsertAsanInitAtFunctionEntry(F))
-    FunctionModified = true;
+  bool FunctionModified = maybeInsertAsanInitAtFunctionEntry(F);
 
   // Leave if the function doesn't need instrumentation.
-  if (!F.hasFnAttribute(Attribute::SanitizeAddress))
-    return FunctionModified;
-
-  if (F.hasFnAttribute(Attribute::DisableSanitizerInstrumentation))
+  if (!F.hasFnAttribute(Attribute::SanitizeAddress) ||
+      F.hasFnAttribute(Attribute::DisableSanitizerInstrumentation))
     return FunctionModified;
 
   LLVM_DEBUG(dbgs() << "ASAN instrumenting:\n" << F << "\n");
@@ -4513,6 +4505,7 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
   const DataLayout &DL = F.getDataLayout();
   ObjectSizeOffsetVisitor ObjSizeVis(DL, TLI, F.getContext());
 
+  // 1. Configure and build the MAIR graph for this function.
   mair::MAIROptimizationConfig Config =
       mair::MAIROptimizationConfig::forAddressSanitizer();
   // The globals whose accesses instrumentMop elides when it can prove them in
@@ -4544,50 +4537,21 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
   Opt.build();
   FunctionModified |= Opt.hasModifiedIR();
 
+  // 2. Drop observations that native ASan elides or caps before optimization.
   auto IsElidedByNativeAsanOpt = [&](Instruction &Source) {
-    auto *LI = dyn_cast<LoadInst>(&Source);
-    auto *SI = dyn_cast<StoreInst>(&Source);
-    Value *Addr = LI ? LI->getPointerOperand() : SI->getPointerOperand();
-    Type *AccessTy = LI ? LI->getType() : SI->getValueOperand()->getType();
-    TypeSize StoreSize = DL.getTypeStoreSize(AccessTy);
-    if (ClOpt && ClOptGlobals) {
-      GlobalVariable *G = dyn_cast<GlobalVariable>(getUnderlyingObject(Addr));
-      if (G && (!ClInitializers || GlobalIsLinkerInitialized(G)) &&
-          isSafeAccess(ObjSizeVis, Addr, StoreSize))
-        return true;
-    }
-    if (ClOpt && ClOptStack) {
-      if (isa<AllocaInst>(getUnderlyingObject(Addr)) &&
-          isSafeAccess(ObjSizeVis, Addr, StoreSize))
-        return true;
-    }
-    return false;
+    Value *Addr = getLoadStorePointerOperand(&Source);
+    if (!Addr || !ClOpt || (!ClOptGlobals && !ClOptStack))
+      return false;
+    TypeSize StoreSize = DL.getTypeStoreSize(getLoadStoreType(&Source));
+    Value *Obj = getUnderlyingObject(Addr);
+    if (ClOptGlobals)
+      if (auto *G = dyn_cast<GlobalVariable>(Obj))
+        if ((!ClInitializers || GlobalIsLinkerInitialized(G)) &&
+            isSafeAccess(ObjSizeVis, Addr, StoreSize))
+          return true;
+    return ClOptStack && isa<AllocaInst>(Obj) &&
+           isSafeAccess(ObjSizeVis, Addr, StoreSize);
   };
-
-  // Drop the loads and stores native ASan never checks before optimization
-  // (MAOpt::eraseObservationsIf). Kept, such an access would merge with
-  // checked ones and send them all back to native checks, or cover a checked
-  // one and, falling back unchecked itself, take that check with it. These
-  // are the accesses native ASan ignores (reads or writes disabled by the
-  // instrumentation flags, accesses to promotable or stack-safe allocas, ...)
-  // and the safe stack and global accesses instrumentMop elides. isSafeAccess
-  // depends only on the address and the access size, not on where the access
-  // runs, so the latter are safe wherever their check would end up.
-  Opt.eraseObservationsIf([&](const mair::Observation &Obs) {
-    ArrayRef<Instruction *> Sources = Obs.getInstructions();
-    return !Obs.isCallLike() && !Sources.empty() &&
-           all_of(Sources, [&](Instruction *Source) {
-             // Masked loads and stores are asked too: with reads or writes
-             // disabled, an unchecked masked load could otherwise cover the
-             // masked store after it.
-             SmallVector<InterestingMemoryOperand, 1> InterestingOperands;
-             getInterestingMemoryOperands(Source, InterestingOperands, TTI);
-             if (InterestingOperands.empty())
-               return true;
-             return isa<LoadInst, StoreInst>(Source) &&
-                    IsElidedByNativeAsanOpt(*Source);
-           });
-  });
 
   // Native ASan stops instrumenting a block once ClMaxInsnsToInstrumentPerBB
   // accesses and memory intrinsics are collected (collectTargetsToIntrument),
@@ -4615,15 +4579,31 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
     return It->second && It->second->comesBefore(&MI);
   };
 
-  // A memory intrinsic native ASan leaves unchecked would stand in for the
-  // accesses after it: drop it too.
+  // Drop the accesses native ASan never checks before optimization
+  // (MAOpt::eraseObservationsIf). Kept, an unchecked load or store would merge
+  // with checked ones and send them all back to native checks, or cover a
+  // checked one and, falling back unchecked itself, take that check with it;
+  // an unchecked memory intrinsic past the per-block cap would stand in for
+  // the accesses after it. Safe stack and global accesses elided by
+  // instrumentMop depend only on address and access size, so they stay safe
+  // wherever their check would end up.
   Opt.eraseObservationsIf([&](const mair::Observation &Obs) {
-    return Obs.isCallLike() &&
-           all_of(Obs.getInstructions(), [&](Instruction *Source) {
-             return isa<MemIntrinsic>(Source) && MayBePastNativeCap(*Source);
-           });
+    ArrayRef<Instruction *> Sources = Obs.getInstructions();
+    if (Obs.isCallLike())
+      return all_of(Sources, [&](Instruction *Source) {
+        return isa<MemIntrinsic>(Source) && MayBePastNativeCap(*Source);
+      });
+    return !Sources.empty() && all_of(Sources, [&](Instruction *Source) {
+      // Masked loads and stores are asked too: with reads or writes
+      // disabled, an unchecked masked load could otherwise cover the
+      // masked store after it.
+      SmallVector<InterestingMemoryOperand, 1> InterestingOperands;
+      getInterestingMemoryOperands(Source, InterestingOperands, TTI);
+      return InterestingOperands.empty() || IsElidedByNativeAsanOpt(*Source);
+    });
   });
 
+  // 3. Optimize the MAIR graph and select observations lowerable via MAIR.
   auto MAIRModeledSources = mair::collectModeledSources(Opt.getGraph());
 
   const bool AllowPartialCoverage =
@@ -4666,21 +4646,14 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
       return false;
     }
 
-    for (Instruction *Source : Obs.getInstructions()) {
-      auto *LI = dyn_cast<LoadInst>(Source);
-      auto *SI = dyn_cast<StoreInst>(Source);
-      if (!LI && !SI)
-        return false;
-
-      // Native ASan checks every load and store left in the graph: those it
-      // leaves unchecked were dropped before optimization.
-
-      // A fixed vector is one access of its store size, as for native ASan.
-      Type *AccessTy = LI ? LI->getType() : SI->getValueOperand()->getType();
-      if (AccessTy->isScalableTy())
-        return false;
-    }
-    return !Obs.getInstructions().empty();
+    // Native ASan checks every load and store left in the graph: those it
+    // leaves unchecked were dropped before optimization. A fixed vector is one
+    // access of its store size, as for native ASan.
+    return !Obs.getInstructions().empty() &&
+           all_of(Obs.getInstructions(), [](Instruction *Source) {
+             return isa<LoadInst, StoreInst>(Source) &&
+                    !getLoadStoreType(Source)->isScalableTy();
+           });
   };
 
   auto MAIRSelection = mair::selectMaterializableObservations(
@@ -4706,6 +4679,8 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
                           IntrinToInstrument.size() >
           (unsigned)InstrumentationWithCallsThreshold;
 
+  // 4. Instantiate MAIR checks and fall back to native ASan for remaining
+  // targets.
   int NumInstrumented = 0;
   if (!MAIRSelection.Targets.empty()) {
     // Materialization and the checks emitted before change the CFG without

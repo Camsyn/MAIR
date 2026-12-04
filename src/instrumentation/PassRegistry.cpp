@@ -573,19 +573,16 @@ public:
 /// observations into.
 template <void (*AddSanitizer)(ModulePassManager &, OptimizationLevel)>
 void addSanitizerForClang(ModulePassManager &MPM, OptimizationLevel Level) {
-  mair::ClangMAIRMode Mode;
-  if (Level == OptimizationLevel::O0)
-    Mode = mair::ClangMAIRMode::Disabled;
-  else if (Level == OptimizationLevel::O3)
-    Mode = mair::ClangMAIRMode::O3;
-  else {
+  if (Level == OptimizationLevel::O0 || Level == OptimizationLevel::O3) {
+    mair::ClangMAIRMode Mode = Level == OptimizationLevel::O0
+                                   ? mair::ClangMAIRMode::Disabled
+                                   : mair::ClangMAIRMode::O3;
+    ModulePassManager Sanitizer;
+    AddSanitizer(Sanitizer, Level);
+    MPM.addPass(ClangMAIRModePass(std::move(Sanitizer), Mode));
+  } else {
     AddSanitizer(MPM, Level);
-    MPM.addPass(mair::MAIRPostOptPass(Level));
-    return;
   }
-  ModulePassManager Sanitizer;
-  AddSanitizer(Sanitizer, Level);
-  MPM.addPass(ClangMAIRModePass(std::move(Sanitizer), Mode));
   MPM.addPass(mair::MAIRPostOptPass(Level));
 }
 

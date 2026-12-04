@@ -203,7 +203,7 @@ struct XsanThreadSanitizer : public ThreadSanitizer {
                                const TargetLibraryInfo &TLI);
   bool instrumentMAIRObservation(const mair::MaterializedObservation &Obs,
                                  Instruction *FirstSource,
-                                 IRBuilderBase &Builder, const DataLayout &DL);
+                                 IRBuilderBase &Builder);
 #endif
   bool collectTargetsToIntrument(Function &F, const TargetLibraryInfo &TLI,
                                  __xsan::TsanToInstrument &Targets);
@@ -1037,8 +1037,7 @@ getContiguousPeriodicShape(const mair::PeriodicRegion &Region) {
   // stride span at least as many bytes as there are trips, so a real count
   // fits in the address space.
   if (Stride.getKind() != Kind::Constant ||
-      AccessSize.getKind() != Kind::Constant ||
-      !Region.getTripCount().getType()->isIntegerTy())
+      AccessSize.getKind() != Kind::Constant)
     return std::nullopt;
   const APInt &StrideValue = Stride.getConstant();
   const APInt &SizeValue = AccessSize.getConstant();
@@ -1059,7 +1058,7 @@ getContiguousPeriodicShape(const mair::PeriodicRegion &Region) {
 // a race on the observation is reported at it.
 bool XsanThreadSanitizer::instrumentMAIRObservation(
     const mair::MaterializedObservation &Obs, Instruction *FirstSource,
-    IRBuilderBase &Builder, const DataLayout &DL) {
+    IRBuilderBase &Builder) {
   if (!Obs.Source)
     report_fatal_error("TSan MAIR observation has no source");
 
@@ -1069,38 +1068,22 @@ bool XsanThreadSanitizer::instrumentMAIRObservation(
 
   assert(FirstSource && is_contained(SelectedSources, FirstSource) &&
          "the first source must be one of the observation's sources");
-  auto useOriginalAccessDebugLoc = [&](IRBuilderBase &IRB) {
-    if (DebugLoc Loc = FirstSource->getStableDebugLoc())
-      IRB.SetCurrentDebugLocation(Loc);
-  };
 
-  Instruction *Source = SelectedSources.front();
-  if (isa<AnyMemIntrinsic>(Source)) {
-    // TODO: Unused while call-like observations are skipped. Memory intrinsics
-    // currently go through ThreadSanitizer::instrumentMemIntrinsic.
-    if (!Obs.Address || !Obs.AccessSize)
-      return false;
-    __xsan::InstrumentationIRBuilder IRB(Builder);
-    useOriginalAccessDebugLoc(IRB);
-    Value *Size = Obs.AccessSize;
-    if (Size->getType() != IntptrTy)
-      Size = IRB.CreateIntCast(Size, IntptrTy, /*isSigned=*/false);
-    const bool IsWrite = Obs.Kind != mair::AccessKind::Read;
-    IRB.CreateCall(IsWrite ? TsanWriteRange : TsanReadRange,
-                   {Obs.Address, Size});
-    if (Obs.Kind == mair::AccessKind::ReadWrite)
-      IRB.CreateCall(TsanReadRange, {Obs.Address, Size});
+  // A volatile source reaches here only when volatile is not distinguished;
+  // it is then recorded like a plain access (CanInstrumentViaMAIR).
+  __xsan::InstrumentationIRBuilder IRB(Builder);
+  if (DebugLoc Loc = FirstSource->getStableDebugLoc())
+    IRB.SetCurrentDebugLocation(Loc);
+
+  const bool IsWrite = Obs.Kind != mair::AccessKind::Read;
+  auto RecordAccess = [&] {
     if (IsWrite)
       NumInstrumentedWrites++;
     if (Obs.Kind != mair::AccessKind::Write)
       NumInstrumentedReads++;
     return true;
-  }
+  };
 
-  // A volatile source reaches here only when volatile is not distinguished;
-  // it is then recorded like a plain access (CanInstrumentViaMAIR).
-  __xsan::InstrumentationIRBuilder IRB(Builder);
-  useOriginalAccessDebugLoc(IRB);
   Value *Addr = Obs.Address;
   Value *Size = Obs.AccessSize;
   Align StartAlign(1);
@@ -1110,16 +1093,11 @@ bool XsanThreadSanitizer::instrumentMAIRObservation(
     if (!Shape) {
       // Gaps between the trips, or a stride known only at run time: the
       // runtime records each trip on its own, so no gap byte is recorded.
-      const bool IsWrite = Obs.Kind != mair::AccessKind::Read;
       IRB.CreateCall(IsWrite ? TsanWritePeriodic : TsanReadPeriodic,
                      {Addr, IRB.CreateSExtOrTrunc(Obs.Stride, IntptrTy),
                       IRB.CreateZExtOrTrunc(Obs.AccessSize, IntptrTy),
                       IRB.CreateZExtOrTrunc(Obs.TripCount, IntptrTy)});
-      if (IsWrite)
-        NumInstrumentedWrites++;
-      if (Obs.Kind != mair::AccessKind::Write)
-        NumInstrumentedReads++;
-      return true;
+      return RecordAccess();
     }
     // The trips cover contiguous bytes, recorded as one range:
     // [Start, Start + (Trips - 1) * Stride + AccessSize) for an upward
@@ -1142,8 +1120,6 @@ bool XsanThreadSanitizer::instrumentMAIRObservation(
     StartAlign = Obs.Source->getContiguousRegion()->getAlign();
   }
 
-  const bool IsCompoundRW = Obs.Kind == mair::AccessKind::ReadWrite;
-  const bool IsWrite = Obs.Kind != mair::AccessKind::Read;
   auto *ConstantSize = dyn_cast<ConstantInt>(Size);
   if (ConstantSize && ConstantSize->isZero())
     return false;
@@ -1152,16 +1128,19 @@ bool XsanThreadSanitizer::instrumentMAIRObservation(
     // The same choice native TSan makes for a single access of this width.
     uint64_t Bytes = ConstantSize->getZExtValue();
     size_t Idx = llvm::countr_zero(Bytes);
+    bool IsAligned = StartAlign >= Align(8) || StartAlign.value() % Bytes == 0;
     FunctionCallee OnAccessFunc;
-    if (StartAlign >= Align(8) || StartAlign.value() % Bytes == 0) {
-      if (IsCompoundRW)
-        OnAccessFunc = TsanCompoundRW[Idx];
-      else
-        OnAccessFunc = IsWrite ? TsanWrite[Idx] : TsanRead[Idx];
-    } else if (IsCompoundRW) {
-      OnAccessFunc = TsanUnalignedCompoundRW[Idx];
-    } else {
-      OnAccessFunc = IsWrite ? TsanUnalignedWrite[Idx] : TsanUnalignedRead[Idx];
+    switch (Obs.Kind) {
+    case mair::AccessKind::Read:
+      OnAccessFunc = IsAligned ? TsanRead[Idx] : TsanUnalignedRead[Idx];
+      break;
+    case mair::AccessKind::Write:
+      OnAccessFunc = IsAligned ? TsanWrite[Idx] : TsanUnalignedWrite[Idx];
+      break;
+    case mair::AccessKind::ReadWrite:
+      OnAccessFunc =
+          IsAligned ? TsanCompoundRW[Idx] : TsanUnalignedCompoundRW[Idx];
+      break;
     }
     IRB.CreateCall(OnAccessFunc, Addr);
   } else {
@@ -1177,11 +1156,7 @@ bool XsanThreadSanitizer::instrumentMAIRObservation(
     IRB.CreateCall(IsWrite ? TsanWriteRange : TsanReadRange,
                    {Addr, IRB.CreateZExtOrTrunc(Size, IntptrTy)});
   }
-  if (IsWrite)
-    NumInstrumentedWrites++;
-  if (Obs.Kind != mair::AccessKind::Write)
-    NumInstrumentedReads++;
-  return true;
+  return RecordAccess();
 }
 
 bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
@@ -1195,9 +1170,10 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
   bool SanitizeFunction = F.hasFnAttribute(Attribute::SanitizeThread);
   const DataLayout &DL = F.getParent()->getDataLayout();
   mair::MAIRObservationSelection MAIRSelection;
-  std::unique_ptr<mair::MAOpt> Opt;
+  std::optional<mair::MAOpt> Opt;
 
   if (ClInstrumentMemoryAccesses && SanitizeFunction) {
+    // 1. Configure and build the MAIR graph when memory accesses are sanitized.
     auto Config =
         mair::MAIROptimizationConfig::forThreadSanitizer(ClDistinguishVolatile);
     // TSan reports races between threads whatever the object, so every
@@ -1207,11 +1183,12 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
                              IgnoreFree ? tsanIgnoresFree : nullptr,
                              /*FactsRestrict=*/nullptr,
                              /*AssumeCaptured=*/true});
-    Opt = std::make_unique<mair::MAOpt>(F, FAM, nullptr,
-                                        /*KeepFullDebug=*/false, Config);
+    Opt.emplace(F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
     Opt->build();
     Res |= Opt->hasModifiedIR();
 
+    // 2. Drop observations that native TSan omits or lowers via vptr and
+    // memintrinsic paths before optimization.
     auto PointsToConstantData = [](Value *Addr) {
       if (auto *GEP = dyn_cast<GetElementPtrInst>(Addr))
         Addr = GEP->getPointerOperand();
@@ -1227,27 +1204,28 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
     // instrumentLoadOrStore): it never records such an access. They depend
     // only on the access and its address, not on where it runs.
     auto NativeTsanOmits = [&](Instruction *Source) {
-      auto *LI = dyn_cast<LoadInst>(Source);
-      auto *SI = dyn_cast<StoreInst>(Source);
-      if (!LI && !SI)
+      Value *Addr = getLoadStorePointerOperand(Source);
+      if (!Addr)
         return false;
       if (__xsan::DelegateToXSan::is(*Source))
         return true;
       if (isTsanAtomic(Source))
         return false;
-      Value *Addr = LI ? LI->getPointerOperand() : SI->getPointerOperand();
       if (Addr->isSwiftError() ||
           !shouldInstrumentReadWriteFromAddress(Source->getModule(), Addr) ||
-          (LI && PointsToConstantData(Addr)))
+          (isa<LoadInst>(Source) && PointsToConstantData(Addr)))
         return true;
+      if (!ClOmitNonCaptured)
+        return false;
       const AllocaInst *AI = findAllocaForValue(Addr);
-      return AI && ClOmitNonCaptured &&
-             !PointerMayBeCaptured(AI, /*ReturnCaptures=*/true);
+      return AI && !PointerMayBeCaptured(AI, /*ReturnCaptures=*/true);
     };
 
     // Drop the accesses native TSan never records before optimization
     // (MAOpt::eraseObservationsIf). Kept, such an access would merge with
-    // recorded ones and send them all back to native lowering.
+    // recorded ones and send them all back to native lowering; with
+    // -ts-instrument-memintrinsics=0, an unrecorded memory intrinsic would
+    // stand in for the accesses after it.
     //
     // Vtable pointer accesses are dropped too, and native TSan lowers them
     // as before: __tsan_vptr_{read,update} tag the access so that a race on
@@ -1256,24 +1234,18 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
     // never covers a plain access nor merges with one.
     Opt->eraseObservationsIf([&](const mair::Observation &Obs) {
       ArrayRef<Instruction *> Sources = Obs.getInstructions();
-      return !Obs.isCallLike() && !Sources.empty() &&
-             all_of(Sources, [&](Instruction *Source) {
-               return NativeTsanOmits(Source) ||
-                      (isa<LoadInst, StoreInst>(Source) &&
-                       isVtableAccess(Source));
-             });
-    });
-
-    // With -ts-instrument-memintrinsics=0 native TSan records no memory
-    // intrinsic. Kept, one would stand in for the accesses after it.
-    if (!ClInstrumentMemIntrinsics)
-      Opt->eraseObservationsIf([](const mair::Observation &Obs) {
-        return Obs.isCallLike() &&
-               all_of(Obs.getInstructions(), [](Instruction *Source) {
+      if (Obs.isCallLike())
+        return !ClInstrumentMemIntrinsics &&
+               all_of(Sources, [](Instruction *Source) {
                  return isa<MemIntrinsic>(Source);
                });
+      return !Sources.empty() && all_of(Sources, [&](Instruction *Source) {
+        return NativeTsanOmits(Source) ||
+               (isa<LoadInst, StoreInst>(Source) && isVtableAccess(Source));
       });
+    });
 
+    // 3. Optimize the MAIR graph and select observations lowerable via MAIR.
     auto MAIRModeledSources = mair::collectModeledSources(Opt->getGraph());
 
     if (Error Err = Opt->optimize())
@@ -1317,17 +1289,7 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
         if (Region->getOffset().isUnknown() ||
             (!Region->hasSizeExpr() && !Region->getSize().isConstant()))
           return false;
-      } else if (const mair::PeriodicRegion *Periodic =
-                     Obs.getPeriodicRegion()) {
-        // A contiguous periodic region becomes one range access, any other
-        // one a __tsan_{read,write}_periodic call. Both need integer
-        // operands to pass to the runtime.
-        for (const mair::MAIRScalarExpr *E :
-             {&Periodic->getStride(), &Periodic->getAccessSize(),
-              &Periodic->getTripCount()})
-          if (!E->getType() || !E->getType()->isIntegerTy())
-            return false;
-      } else {
+      } else if (!Obs.isPeriodic()) {
         return false;
       }
       return all_of(Obs.getInstructions(), CanInstrumentSource);
@@ -1344,7 +1306,8 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
 
   auto &[AllLoadsAndStores, AtomicAccesses, MemIntrinCalls, HasCalls] = Targets;
 
-  // The native load/store list is fallback-only. Optimized Observation
+  // 4. Instantiate MAIR checks and lower remaining accesses through native
+  // TSan. The native load/store list is fallback-only; optimized Observation
   // objects from MAOpt own the primary instrumentation target set.
   if (ClInstrumentMemoryAccesses && SanitizeFunction) {
     if (!MAIRSelection.Targets.empty()) {
@@ -1358,15 +1321,13 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
       class ThreadSanitizerBackend final : public mair::MAIRObservationBackend {
         XsanThreadSanitizer &TSan;
         const DenseMap<const mair::Observation *, Instruction *> &FirstSources;
-        const DataLayout &DL;
         bool Changed = false;
 
       public:
         ThreadSanitizerBackend(XsanThreadSanitizer &TSan,
                                const DenseMap<const mair::Observation *,
-                                              Instruction *> &FirstSources,
-                               const DataLayout &DL)
-            : TSan(TSan), FirstSources(FirstSources), DL(DL) {}
+                                              Instruction *> &FirstSources)
+            : TSan(TSan), FirstSources(FirstSources) {}
 
         Error prepare(const mair::MAIRMaterializationPlan &) override {
           return Error::success();
@@ -1376,11 +1337,11 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
                   IRBuilderBase &Builder) override {
           for (const mair::MaterializedObservation &Obs : PP.Observations)
             Changed |= TSan.instrumentMAIRObservation(
-                Obs, FirstSources.lookup(Obs.Source), Builder, DL);
+                Obs, FirstSources.lookup(Obs.Source), Builder);
         }
 
         bool changed() const { return Changed; }
-      } Backend(*this, FirstSources, DL);
+      } Backend(*this, FirstSources);
 
       Expected<mair::MAIRInstantiationResult> Result =
           Opt->instantiate(Backend);

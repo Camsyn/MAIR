@@ -29,12 +29,12 @@ llvm::PreservedAnalyses runPassOnGraphTree(PassType &&Pass,
   return Result;
 }
 
-template <class BarrierTrait = mair::DefaultBarrierTrait>
+template <class... BarrierTraits>
 mair::MAIRGraph
 createGraphWithFunctionAnalyses(llvm::Function &Function,
                                 llvm::FunctionAnalysisManager &FAM,
                                 mair::MAIROptimizationConfig Config =
                                     mair::MAIROptimizationConfig::generic()) {
   mair::normalizeMAIRLoops(Function, FAM);
-  return mair::MAIRGraph::build<BarrierTrait>(Function, FAM, Config);
+  return mair::MAIRGraph::build<BarrierTraits...>(Function, FAM, Config);
 }

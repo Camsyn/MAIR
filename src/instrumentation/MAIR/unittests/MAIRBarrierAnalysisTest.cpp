@@ -18,10 +18,14 @@ using namespace mair;
 
 namespace {
 
-bool isBarrierCall(const llvm::Instruction &I) {
+bool callsFunction(const llvm::Instruction &I, llvm::StringRef Name) {
   const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
   return Call && Call->getCalledFunction() &&
-         Call->getCalledFunction()->getName() == "barrier";
+         Call->getCalledFunction()->getName() == Name;
+}
+
+bool isBarrierCall(const llvm::Instruction &I) {
+  return callsFunction(I, "barrier");
 }
 
 BarrierEffect classifyBarrierCall(const llvm::Instruction &I, bool) {
@@ -34,26 +38,26 @@ BarrierEffect classifyBarrierCall(const llvm::Instruction &I, bool) {
 // from the witness to the covered block, backward from the covered block to
 // the witness.
 class BarrierPaths {
+  const llvm::Function &Func;
   MAIRBarrierSites Sites;
 
 public:
   explicit BarrierPaths(const llvm::Function &F)
-      : Sites(F, MAIRBarrierPolicy{classifyBarrierCall}) {}
+      : Func(F), Sites(F, MAIRBarrierPolicy{classifyBarrierCall}) {}
   bool fwd(const llvm::BasicBlock &From, const llvm::BasicBlock &To) const {
     return !Sites.paths(From, {&To}, /*Forward=*/true)[0].isNone();
   }
   bool bwd(const llvm::BasicBlock &From, const llvm::BasicBlock &To) const {
     return !Sites.paths(To, {&From}, /*Forward=*/false)[0].isNone();
   }
+  bool fwd(llvm::StringRef From, llvm::StringRef To) const {
+    return fwd(getBlock(Func, From), getBlock(Func, To));
+  }
+  bool bwd(llvm::StringRef From, llvm::StringRef To) const {
+    return bwd(getBlock(Func, From), getBlock(Func, To));
+  }
   const MAIRBarrierSites &sites() const { return Sites; }
 };
-
-const llvm::BasicBlock &block(const llvm::Function &F, llvm::StringRef Name) {
-  for (const llvm::BasicBlock &BB : F)
-    if (BB.getName() == Name)
-      return BB;
-  llvm_unreachable("missing block");
-}
 
 // The definition the analysis implements, searched separately for each pair.
 // Forward: a barrier block other than both ends reaches To without passing
@@ -115,13 +119,13 @@ exit:
   const llvm::Function &Once = *M->getFunction("once");
   BarrierPaths SelfBA(Self), OnceBA(Once);
   // A runs again before the next run of exit or after one of entry.
-  EXPECT_TRUE(SelfBA.fwd(block(Self, "entry"), block(Self, "A")));
-  EXPECT_TRUE(SelfBA.bwd(block(Self, "A"), block(Self, "exit")));
-  EXPECT_FALSE(OnceBA.fwd(block(Once, "entry"), block(Once, "A")));
-  EXPECT_FALSE(OnceBA.bwd(block(Once, "A"), block(Once, "exit")));
+  EXPECT_TRUE(SelfBA.fwd("entry", "A"));
+  EXPECT_TRUE(SelfBA.bwd("A", "exit"));
+  EXPECT_FALSE(OnceBA.fwd("entry", "A"));
+  EXPECT_FALSE(OnceBA.bwd("A", "exit"));
   // The witness block never counts, even on a cycle.
-  EXPECT_FALSE(SelfBA.fwd(block(Self, "A"), block(Self, "exit")));
-  EXPECT_FALSE(SelfBA.bwd(block(Self, "entry"), block(Self, "A")));
+  EXPECT_FALSE(SelfBA.fwd("A", "exit"));
+  EXPECT_FALSE(SelfBA.bwd("entry", "A"));
 }
 
 TEST(MAIRBarrierAnalysis, FollowsNestedLoopsInBothDirections) {
@@ -147,22 +151,19 @@ exit:
                        Ctx);
   ASSERT_TRUE(M);
   const llvm::Function &F = *M->getFunction("f");
-  auto B = [&](llvm::StringRef Name) -> const llvm::BasicBlock & {
-    return block(F, Name);
-  };
   BarrierPaths BA(F);
   // body reaches inner without passing outer.
-  EXPECT_TRUE(BA.fwd(B("outer"), B("inner")));
+  EXPECT_TRUE(BA.fwd("outer", "inner"));
   // body reaches latch only through inner.
-  EXPECT_FALSE(BA.fwd(B("inner"), B("latch")));
+  EXPECT_FALSE(BA.fwd("inner", "latch"));
   // The outer backedge leads around through the inner loop.
-  EXPECT_TRUE(BA.fwd(B("entry"), B("outer")));
-  EXPECT_TRUE(BA.fwd(B("entry"), B("exit")));
+  EXPECT_TRUE(BA.fwd("entry", "outer"));
+  EXPECT_TRUE(BA.fwd("entry", "exit"));
   // body is the covered block and does not run again before inner.
-  EXPECT_FALSE(BA.bwd(B("body"), B("inner")));
-  EXPECT_TRUE(BA.bwd(B("inner"), B("latch")));
-  EXPECT_TRUE(BA.bwd(B("latch"), B("exit")));
-  EXPECT_TRUE(BA.bwd(B("outer"), B("exit")));
+  EXPECT_FALSE(BA.bwd("body", "inner"));
+  EXPECT_TRUE(BA.bwd("inner", "latch"));
+  EXPECT_TRUE(BA.bwd("latch", "exit"));
+  EXPECT_TRUE(BA.bwd("outer", "exit"));
 }
 
 TEST(MAIRBarrierAnalysis, FollowsIrreducibleCycles) {
@@ -185,19 +186,16 @@ exit:
                        Ctx);
   ASSERT_TRUE(M);
   const llvm::Function &F = *M->getFunction("f");
-  auto B = [&](llvm::StringRef Name) -> const llvm::BasicBlock & {
-    return block(F, Name);
-  };
   BarrierPaths BA(F);
   // Y reaches X through its second entry.
-  EXPECT_TRUE(BA.fwd(B("entry"), B("X")));
-  EXPECT_TRUE(BA.fwd(B("entry"), B("exit")));
+  EXPECT_TRUE(BA.fwd("entry", "X"));
+  EXPECT_TRUE(BA.fwd("entry", "exit"));
   // Y itself is covered and runs again through X.
-  EXPECT_TRUE(BA.fwd(B("entry"), B("Y")));
-  EXPECT_TRUE(BA.bwd(B("X"), B("exit")));
-  EXPECT_TRUE(BA.bwd(B("Y"), B("exit")));
-  EXPECT_FALSE(BA.bwd(B("entry"), B("entry")));
-  EXPECT_FALSE(BA.fwd(B("Y"), B("Y")));
+  EXPECT_TRUE(BA.fwd("entry", "Y"));
+  EXPECT_TRUE(BA.bwd("X", "exit"));
+  EXPECT_TRUE(BA.bwd("Y", "exit"));
+  EXPECT_FALSE(BA.bwd("entry", "entry"));
+  EXPECT_FALSE(BA.fwd("Y", "Y"));
 }
 
 TEST(MAIRBarrierAnalysis, IgnoresBarriersOutsideTheRegion) {
@@ -222,14 +220,11 @@ after:
                        Ctx);
   ASSERT_TRUE(M);
   const llvm::Function &F = *M->getFunction("f");
-  auto B = [&](llvm::StringRef Name) -> const llvm::BasicBlock & {
-    return block(F, Name);
-  };
   BarrierPaths BA(F);
-  EXPECT_FALSE(BA.fwd(B("entry"), B("J")));
-  EXPECT_FALSE(BA.bwd(B("entry"), B("J")));
-  EXPECT_FALSE(BA.fwd(B("J"), B("after")));
-  EXPECT_FALSE(BA.bwd(B("J"), B("after")));
+  EXPECT_FALSE(BA.fwd("entry", "J"));
+  EXPECT_FALSE(BA.bwd("entry", "J"));
+  EXPECT_FALSE(BA.fwd("J", "after"));
+  EXPECT_FALSE(BA.bwd("J", "after"));
 }
 
 // Random graphs with self loops, irreducible cycles, unreachable blocks and
@@ -297,12 +292,6 @@ TEST(MAIRBarrierAnalysis, MatchesPerPairSearchOnRandomGraphs) {
       }
     }
   }
-}
-
-bool callsFunction(const llvm::Instruction &I, llvm::StringRef Name) {
-  const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-  return Call && Call->getCalledFunction() &&
-         Call->getCalledFunction()->getName() == Name;
 }
 
 bool restrictsEveryObject(const MemoryObject &) { return true; }

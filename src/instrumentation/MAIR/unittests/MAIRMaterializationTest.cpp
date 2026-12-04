@@ -33,13 +33,6 @@ using namespace mair;
 
 namespace {
 
-std::string printModule(const Module &M) {
-  std::string Text;
-  raw_string_ostream OS(Text);
-  M.print(OS, nullptr);
-  return OS.str();
-}
-
 struct MaterializationAnalyses {
   PassInstrumentationCallbacks PIC;
   FunctionAnalysisManager FAM;
@@ -454,9 +447,7 @@ entry:
   MaterializationAnalyses Environment;
   RecordingBackend Backend;
   std::string BeforeModule = printModule(*Module);
-  std::string BeforeGraph;
-  raw_string_ostream BeforeGraphStream(BeforeGraph);
-  Graph.print(BeforeGraphStream);
+  std::string BeforeGraph = Graph.toString();
 
   auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_FALSE(Result);
@@ -466,10 +457,7 @@ entry:
   EXPECT_EQ(Backend.PrepareCalls, 0u);
   EXPECT_EQ(Backend.EmittedProgramPoints, 0u);
   EXPECT_TRUE(Graph.isLive());
-  std::string AfterGraph;
-  raw_string_ostream AfterGraphStream(AfterGraph);
-  Graph.print(AfterGraphStream);
-  EXPECT_EQ(AfterGraph, BeforeGraph);
+  EXPECT_EQ(Graph.toString(), BeforeGraph);
 #endif
 }
 

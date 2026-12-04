@@ -620,17 +620,10 @@ exit:
 )IR",
                             Ctx);
   ASSERT_TRUE(Module);
-  auto Block = [](llvm::Function &F,
-                  llvm::StringRef Name) -> llvm::BasicBlock & {
-    for (llvm::BasicBlock &BB : F)
-      if (BB.getName() == Name)
-        return BB;
-    llvm_unreachable("missing block");
-  };
   auto PostDomEdge = [&](MAIRGraph &Graph, llvm::Function &F,
                          llvm::StringRef From, llvm::StringRef To) {
-    return Graph.getBBEntryRepresentative(Block(F, To))
-        .findChild(Graph.getBBExitRepresentative(Block(F, From)),
+    return Graph.getBBEntryRepresentative(getBlock(F, To))
+        .findChild(Graph.getBBExitRepresentative(getBlock(F, From)),
                    PPEdgeKind::PostDom);
   };
 

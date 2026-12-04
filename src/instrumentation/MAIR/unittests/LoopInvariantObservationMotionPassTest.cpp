@@ -146,10 +146,7 @@ exit:
   buildMAIRGraphO1Pipeline(PM);
   PM.run(Graph, AM);
   ASSERT_TRUE(Graph.verify());
-  unsigned Observations = 0;
-  for (ProgramPoint *Point : Graph.allProgramPoints())
-    Observations += Point->size();
-  ASSERT_EQ(Observations, 1u);
+  ASSERT_EQ(totalObservations(Graph), 1u);
   EXPECT_EQ(observationCount(Graph, "exit"), 1u);
 
   class Backend final : public MAIRObservationBackend {

@@ -46,13 +46,6 @@ struct Fixture {
   }
 };
 
-unsigned totalObservations(const MAIRGraph &Graph) {
-  unsigned Count = 0;
-  for (const ProgramPoint *PP : Graph.allProgramPoints())
-    Count += PP->size();
-  return Count;
-}
-
 constexpr llvm::StringLiteral ByteIndex = R"IR(
 define i8 @f(i8 %c) {
 entry:

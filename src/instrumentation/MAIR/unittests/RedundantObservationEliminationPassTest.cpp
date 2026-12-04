@@ -494,25 +494,19 @@ exit:
 
   ASSERT_EQ(Graph.children().size(), 1u);
   MAIRGraph &Body = *Graph.children().front();
-  auto Block = [&](llvm::StringRef Name) -> const llvm::BasicBlock & {
-    for (const llvm::BasicBlock &BB : F)
-      if (BB.getName() == Name)
-        return BB;
-    llvm_unreachable("missing block");
-  };
   // Post-dominance that holds only by starting another iteration names the
   // loop it iterates: H post-dominates A through the backedge.
   const ProgramPointEdge *AroundBackedge =
-      Body.getBBEntryRepresentative(Block("H"))
-          .findChild(Body.getBBExitRepresentative(Block("A")),
+      Body.getBBEntryRepresentative(getBlock(F, "H"))
+          .findChild(Body.getBBExitRepresentative(getBlock(F, "A")),
                      PPEdgeKind::PostDom);
   ASSERT_NE(AroundBackedge, nullptr);
   ASSERT_NE(AroundBackedge->getIteratedCycle(), nullptr);
-  EXPECT_EQ(AroundBackedge->getIteratedCycle()->getHeader(), &Block("H"));
+  EXPECT_EQ(AroundBackedge->getIteratedCycle()->getHeader(), &getBlock(F, "H"));
   // Post-dominance inside one iteration does not.
   const ProgramPointEdge *WithinIteration =
-      Body.getBBEntryRepresentative(Block("A"))
-          .findChild(Body.getBBExitRepresentative(Block("X")),
+      Body.getBBEntryRepresentative(getBlock(F, "A"))
+          .findChild(Body.getBBExitRepresentative(getBlock(F, "X")),
                      PPEdgeKind::PostDom);
   ASSERT_NE(WithinIteration, nullptr);
   EXPECT_EQ(WithinIteration->getIteratedCycle(), nullptr);
@@ -1021,15 +1015,6 @@ entry:
   EXPECT_EQ(Atomic.size(), 1u);
 }
 
-struct CallIsBarrier {
-  static bool isForwardBarrier(const llvm::Instruction &I) {
-    return llvm::isa<llvm::CallBase>(I);
-  }
-  static bool isBackwardBarrier(const llvm::Instruction &I) {
-    return isForwardBarrier(I);
-  }
-};
-
 TEST(MAIRBarrierAnalysis, CountsBarriersOfAnEndpointThatRunsAgain) {
   llvm::LLVMContext Ctx;
   // @latch_side: B post-dominates H, but H can run again before B does, and
@@ -1093,18 +1078,11 @@ exit:
 )IR",
                        Ctx);
   ASSERT_TRUE(M);
-  auto Block = [](llvm::Function &F,
-                  llvm::StringRef Name) -> const llvm::BasicBlock & {
-    for (const llvm::BasicBlock &BB : F)
-      if (BB.getName() == Name)
-        return BB;
-    llvm_unreachable("missing block");
-  };
   auto Run = [&](llvm::StringRef Name) {
     llvm::PassInstrumentationCallbacks PIC;
     llvm::FunctionAnalysisManager FAM;
     registerLoopAnalyses(FAM, PIC);
-    MAIRGraph Graph = createGraphWithFunctionAnalyses<CallIsBarrier>(
+    MAIRGraph Graph = createGraphWithFunctionAnalyses<CallBarrierTrait>(
         *M->getFunction(Name), FAM,
         MAIROptimizationConfig::forThreadSanitizer());
     EXPECT_TRUE(Graph.verify());
@@ -1116,22 +1094,23 @@ exit:
         observationCount(Graph, "B"));
   };
 
-  auto Policy = MAIRBarrierPolicy::fromTraits<CallIsBarrier>();
+  auto Policy = MAIRBarrierPolicy::fromTraits<CallBarrierTrait>();
   {
     llvm::Function &F = *M->getFunction("latch_side");
     MAIRBarrierSites Sites(F, Policy);
-    const llvm::BasicBlock *Covered = &Block(F, "H");
-    EXPECT_TRUE(Sites.paths(Block(F, "B"), {Covered}, false)[0].isAlways());
+    const llvm::BasicBlock *Covered = &getBlock(F, "H");
+    EXPECT_TRUE(Sites.paths(getBlock(F, "B"), {Covered}, false)[0].isAlways());
     // Dominance is unaffected: no call runs between a store in H and the
     // next store in B.
-    Covered = &Block(F, "B");
-    EXPECT_TRUE(Sites.paths(Block(F, "H"), {Covered}, true)[0].isNone());
+    Covered = &getBlock(F, "B");
+    EXPECT_TRUE(Sites.paths(getBlock(F, "H"), {Covered}, true)[0].isNone());
   }
   {
     llvm::Function &F = *M->getFunction("cycle_side");
     MAIRBarrierSites Sites(F, Policy);
-    const llvm::BasicBlock *Covered = &Block(F, "A");
-    EXPECT_TRUE(Sites.paths(Block(F, "entry"), {Covered}, true)[0].isAlways());
+    const llvm::BasicBlock *Covered = &getBlock(F, "A");
+    EXPECT_TRUE(
+        Sites.paths(getBlock(F, "entry"), {Covered}, true)[0].isAlways());
   }
   // The store in H stays; it covers the one in B by dominance.
   EXPECT_EQ(Run("latch_side"), std::make_pair(1u, 0u));
@@ -1186,10 +1165,7 @@ TEST(RedundantObservationEliminationPass, HandlesManyIteratedCycles) {
     ASSERT_TRUE(Graph.verify());
     MAIRGraphAnalysisManager AM;
     runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
-    unsigned Kept = 0;
-    for (const ProgramPoint &PP : testProgramPoints(Graph))
-      Kept += PP.size();
-    EXPECT_EQ(Kept, 2u) << "depth " << Depth;
+    EXPECT_EQ(totalObservations(Graph), 2u) << "depth " << Depth;
     EXPECT_TRUE(Graph.verify());
   }
 }

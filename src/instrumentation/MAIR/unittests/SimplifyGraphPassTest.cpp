@@ -1,6 +1,5 @@
 #include "MAIR/Transforms/SimplifyGraphPass.h"
 #include "MAIR/Analysis/MAIRStatAnalysis.h"
-#include "MAIR/MAIRDump.h"
 #include "MAIRPassTestUtil.h"
 
 #include "llvm/IR/IRBuilder.h"
@@ -556,21 +555,7 @@ exit:
   ProgramPoint *Second = findMutableMemoryProgramPoint(Graph, "loop.latch");
   ASSERT_NE(First, nullptr);
   ASSERT_NE(Second, nullptr);
-  MAIRGraph &Body = *First->getParent();
-  ASSERT_EQ(Second->getParent(), &Body);
-  Body.addEdge(*First, *Second, PPEdgeKind::Dom);
-  Body.addEdge(*Second, *First, PPEdgeKind::PostDom);
-  const size_t InitialSize = Body.size();
-  const std::string FirstName = First->getName().str();
-  ASSERT_TRUE(Graph.verify());
-
-  SimplifyGraphPass Pass;
-  MAIRGraphAnalysisManager AM;
-  EXPECT_FALSE(Pass.run(Body, AM).areAllPreserved());
-
-  EXPECT_EQ(Body.size(), InitialSize - 1);
-  EXPECT_EQ(Body.find(FirstName), nullptr);
-  EXPECT_TRUE(Graph.verify());
+  expectSimplifyGraphContractsMutualPair(Graph, *First, *Second);
 }
 
 TEST(MAIRGraphPass, SimplifyGraphAllowsPinnedAccessAtMotionTarget) {
@@ -892,13 +877,9 @@ TEST(SimplifyGraphPass, ContractsUntilNoPairRemainsOnRandomGraphs) {
     MAIRGraphAnalysisManager AM;
     runPassOnGraphTree(SimplifyGraphPass(), Graph, AM);
     ASSERT_TRUE(Graph.verify(&llvm::errs())) << "seed " << Seed;
-    for (const MAIRGraph *Scope : Graph.graphs()) {
-      std::string Text;
-      llvm::raw_string_ostream OS(Text);
-      dumpMAIR(Graph, OS);
+    for (const MAIRGraph *Scope : Graph.graphs())
       ASSERT_FALSE(offersContraction(*Scope)) << "seed " << Seed << "\n"
-                                              << Text;
-    }
+                                              << Graph.toString();
     Merged += Before - MAIRStat::compute(Graph).getNumProgramPoints();
   }
   // The graphs exercise many contractions, not just the empty case.

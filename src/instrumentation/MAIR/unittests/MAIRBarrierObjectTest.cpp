@@ -318,16 +318,6 @@ exit:
   }
 }
 
-void expectEdge(const ProgramPoint &From, const ProgramPoint &To,
-                PPEdgeKind Direction, BarrierSummary Kind) {
-  const ProgramPointEdge *Child = From.findChild(To, Direction);
-  const ProgramPointEdge *Parent = To.findParent(From, Direction);
-  ASSERT_NE(Child, nullptr);
-  ASSERT_NE(Parent, nullptr);
-  EXPECT_EQ(Child->getBarrier(), Kind);
-  EXPECT_EQ(Parent->getBarrier(), Kind);
-}
-
 TEST(MAIRBarrierObject, InAllocaInvokeBlocksItsSlotAndUnknownBases) {
   llvm::LLVMContext Ctx;
   auto Module = parseModule(R"IR(
@@ -364,11 +354,13 @@ join:
   const auto *Unwind = findBlockEntry(Graph, "unwind");
   const auto *Join = findBlockEntry(Graph, "join");
   ASSERT_TRUE(CallEntry && CallExit && Normal && Unwind && Join);
-  expectEdge(*CallEntry, *CallExit, PPEdgeKind::Dom, BarrierCause::None);
-  expectEdge(*CallExit, *CallEntry, PPEdgeKind::PostDom, BarrierCause::None);
+  expectEdgeBarrier(*CallEntry, *CallExit, PPEdgeKind::Dom, BarrierCause::None);
+  expectEdgeBarrier(*CallExit, *CallEntry, PPEdgeKind::PostDom,
+                    BarrierCause::None);
   for (const auto *Arm : {Normal, Unwind})
-    expectEdge(*Join, Graph.getBBExitRepresentative(*Arm->getBasicBlock()),
-               PPEdgeKind::PostDom, BarrierCause::None);
+    expectEdgeBarrier(*Join,
+                      Graph.getBBExitRepresentative(*Arm->getBasicBlock()),
+                      PPEdgeKind::PostDom, BarrierCause::None);
   const auto *Args = Function.getValueSymbolTable()->lookup("args");
   const auto *Other = Function.getValueSymbolTable()->lookup("other");
   ASSERT_TRUE(Args && Other);
@@ -605,10 +597,10 @@ entry:
         Second = &Edge.getNode();
     ASSERT_NE(Second, nullptr);
     ASSERT_EQ(Second->size(), 1u);
-    expectEdge(*First, *Second, PPEdgeKind::Dom,
-               Forward ? BarrierCause::Sync : BarrierCause::None);
-    expectEdge(*Second, *First, PPEdgeKind::PostDom,
-               Forward ? BarrierCause::None : BarrierCause::Sync);
+    expectEdgeBarrier(*First, *Second, PPEdgeKind::Dom,
+                      Forward ? BarrierCause::Sync : BarrierCause::None);
+    expectEdgeBarrier(*Second, *First, PPEdgeKind::PostDom,
+                      Forward ? BarrierCause::None : BarrierCause::Sync);
     MAIRGraphAnalysisManager AM;
     ASSERT_TRUE(SimplifyGraphPass().run(Graph, AM).areAllPreserved());
     RedundantObservationEliminationPass().run(Graph, AM);
@@ -659,8 +651,8 @@ join:
         SharedOnly ? BarrierCause::Sync : BarrierCause::Always;
     const auto &Before = Graph.getBBExitRepresentative(Function.front());
     const auto &After = Graph.getBBEntryRepresentative(Function.back());
-    expectEdge(Before, After, PPEdgeKind::Dom, Kind);
-    expectEdge(After, Before, PPEdgeKind::PostDom, Kind);
+    expectEdgeBarrier(Before, After, PPEdgeKind::Dom, Kind);
+    expectEdgeBarrier(After, Before, PPEdgeKind::PostDom, Kind);
     MAIRGraphAnalysisManager AM;
     SimplifyGraphPass().run(Graph, AM);
     RedundantObservationEliminationPass().run(Graph, AM);
@@ -712,8 +704,8 @@ join:
           Function, FAM);
   const ProgramPoint &Before = Graph.getBBExitRepresentative(Function.front());
   const ProgramPoint &After = Graph.getBBEntryRepresentative(Function.back());
-  expectEdge(Before, After, PPEdgeKind::Dom, BarrierCause::Always);
-  expectEdge(After, Before, PPEdgeKind::PostDom, BarrierCause::Sync);
+  expectEdgeBarrier(Before, After, PPEdgeKind::Dom, BarrierCause::Always);
+  expectEdgeBarrier(After, Before, PPEdgeKind::PostDom, BarrierCause::Sync);
   MAIRGraphAnalysisManager AM;
   RedundantObservationEliminationPass().run(Graph, AM);
   EXPECT_EQ(observationCount(Graph, "entry"), 0u);
@@ -855,9 +847,9 @@ exit:
   llvm::PassInstrumentationCallbacks PIC;
   llvm::FunctionAnalysisManager FAM;
   registerLoopAnalyses(FAM, PIC);
-  normalizeMAIRLoops(Function, FAM);
   MAIRGraph Graph =
-      MAIRGraph::build<CallBarrierTrait, DefaultBarrierTrait>(Function, FAM);
+      createGraphWithFunctionAnalyses<CallBarrierTrait, DefaultBarrierTrait>(
+          Function, FAM);
   MAIRGraphAnalysisManager AM;
   registerMAIRGraphAnalyses(AM, &PIC, &FAM);
   runPassOnGraphTree(LoopInvariantObservationMotionPass(), Graph, AM);
@@ -1059,10 +1051,7 @@ TEST(RedundantObservationAnalysis, SharesRelationsAmongAlikeObjects) {
   auto Module = parseModule(Out.str(), Ctx);
   ASSERT_TRUE(Module);
   auto &Function = *Module->getFunction("slots");
-  auto Config = MAIROptimizationConfig::generic();
-  Config.setBarrierPolicy({classifyLifetime, nullptr, lifetimeRestricts,
-                           /*AssumeCaptured=*/false});
-  MAIRGraph Graph = buildGraph(Function, Config);
+  MAIRGraph Graph = buildGraph(Function, stackLifetimeOnlyConfig());
   MAIRGraphAnalysisManager AM;
   auto Info = RedundantObservationAnalysis().run(Graph, AM);
   // The uncaptured stack slots share one relation, and the captured argument

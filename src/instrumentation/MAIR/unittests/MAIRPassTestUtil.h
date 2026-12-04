@@ -26,6 +26,28 @@ inline std::unique_ptr<llvm::Module> parseModule(llvm::StringRef IR,
   return llvm::parseAssemblyString(IR, Err, Ctx);
 }
 
+inline std::string printModule(const llvm::Module &M) {
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  M.print(OS, nullptr);
+  return Text;
+}
+
+inline const llvm::BasicBlock &getBlock(const llvm::Function &F,
+                                        llvm::StringRef Name) {
+  for (const llvm::BasicBlock &BB : F)
+    if (BB.getName() == Name)
+      return BB;
+  llvm_unreachable("missing block");
+}
+
+inline unsigned totalObservations(const mair::MAIRGraph &Graph) {
+  unsigned Count = 0;
+  for (const mair::ProgramPoint *PP : Graph.allProgramPoints())
+    Count += PP->size();
+  return Count;
+}
+
 /// Build a graph that owns its analyses, after normalizing the loops of \p F.
 template <class... BarrierTraits>
 mair::MAIRGraph buildGraph(llvm::Function &F,
@@ -55,13 +77,19 @@ inline unsigned observationCount(const mair::MAIRGraph &Graph,
   return Count;
 }
 
-inline mair::ProgramPoint *
-findMutableMemoryProgramPoint(mair::MAIRGraph &Graph, llvm::StringRef Block) {
-  for (mair::ProgramPoint &PP : testProgramPoints(Graph))
+inline const mair::ProgramPoint *
+findMemoryProgramPoint(const mair::MAIRGraph &Graph,
+                       llvm::StringRef BlockName) {
+  for (const mair::ProgramPoint &PP : testProgramPoints(Graph))
     if (PP.isMemoryInstSite() && PP.getBasicBlock() &&
-        PP.getBasicBlock()->getName() == Block)
+        PP.getBasicBlock()->getName() == BlockName)
       return &PP;
   return nullptr;
+}
+
+inline mair::ProgramPoint *
+findMutableMemoryProgramPoint(mair::MAIRGraph &Graph, llvm::StringRef Block) {
+  return const_cast<mair::ProgramPoint *>(findMemoryProgramPoint(Graph, Block));
 }
 
 inline void registerLoopAnalyses(llvm::FunctionAnalysisManager &FAM,
@@ -138,14 +166,19 @@ inline const mair::ProgramPoint *findBlockExit(const mair::MAIRGraph &Graph,
   return nullptr;
 }
 
-inline const mair::ProgramPoint *
-findMemoryProgramPoint(const mair::MAIRGraph &Graph,
-                       llvm::StringRef BlockName) {
-  for (const mair::ProgramPoint &PP : testProgramPoints(Graph))
-    if (PP.isMemoryInstSite() && PP.getBasicBlock() &&
-        PP.getBasicBlock()->getName() == BlockName)
-      return &PP;
-  return nullptr;
+inline void expectEdgeBarrier(const mair::ProgramPoint &From,
+                              const mair::ProgramPoint &To,
+                              mair::PPEdgeKind Kind,
+                              mair::BarrierSummary Expected) {
+  SCOPED_TRACE(::testing::Message()
+               << From.getName().str() << " -> " << To.getName().str() << " ("
+               << mair::getEdgeKindName(Kind).str() << ")");
+  const mair::ProgramPointEdge *Child = From.findChild(To, Kind);
+  const mair::ProgramPointEdge *Parent = To.findParent(From, Kind);
+  ASSERT_NE(Child, nullptr);
+  ASSERT_NE(Parent, nullptr);
+  EXPECT_EQ(Child->getBarrier(), Expected);
+  EXPECT_EQ(Parent->getBarrier(), Expected);
 }
 
 struct CallBarrierTrait {

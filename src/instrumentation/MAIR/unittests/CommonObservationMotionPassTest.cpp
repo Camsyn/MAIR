@@ -7,19 +7,26 @@ using namespace mair;
 
 namespace {
 
-void placeBranchReadsOnEntries(MAIRGraph &Graph, llvm::Function &F) {
-  llvm::BasicBlock &Left = *std::next(F.begin());
-  llvm::BasicBlock &Right = *std::next(F.begin(), 2);
-  ProgramPoint *LeftAccess = findMutableMemoryProgramPoint(Graph, "left");
-  ProgramPoint *RightAccess = findMutableMemoryProgramPoint(Graph, "right");
-  ASSERT_NE(LeftAccess, nullptr);
-  ASSERT_NE(RightAccess, nullptr);
-  ProgramPoint &LeftEntry = Graph.getBBEntryRepresentative(Left);
-  ProgramPoint &RightEntry = Graph.getBBEntryRepresentative(Right);
-  LeftEntry.addObservation(*LeftAccess->begin());
-  LeftAccess->erase(LeftAccess->begin());
-  RightEntry.addObservation(*RightAccess->begin());
-  RightAccess->erase(RightAccess->begin());
+void moveProgramPointObservationsTo(MAIRGraph &Graph, llvm::StringRef BlockName,
+                                    ProgramPoint &Target) {
+  ProgramPoint *Source = findMutableMemoryProgramPoint(Graph, BlockName);
+  ASSERT_NE(Source, nullptr);
+  while (!Source->empty()) {
+    Observation &Obs = *Source->begin();
+    Target.addObservation(Obs);
+    Source->erase(Obs);
+  }
+}
+
+void placeBranchReads(MAIRGraph &Graph, bool OnEntry = true) {
+  for (llvm::StringRef Branch : {"left", "right"}) {
+    ProgramPoint *Source = findMutableMemoryProgramPoint(Graph, Branch);
+    ASSERT_NE(Source, nullptr);
+    const llvm::BasicBlock &BB = *Source->getBasicBlock();
+    ProgramPoint &Target = OnEntry ? Graph.getBBEntryRepresentative(BB)
+                                   : Graph.getBBExitRepresentative(BB);
+    moveProgramPointObservationsTo(Graph, Branch, Target);
+  }
 }
 
 TEST(CommonObservationMotionPass, HoistsIdenticalReadsToTheDominatingBlock) {
@@ -42,7 +49,7 @@ exit:
   ASSERT_TRUE(M);
   llvm::Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph(F);
-  placeBranchReadsOnEntries(Graph, F);
+  placeBranchReads(Graph);
   MAIRGraphAnalysisManager AM;
   EXPECT_FALSE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
   EXPECT_EQ(observationCount(Graph, "left"), 0u);
@@ -71,7 +78,7 @@ exit:
   ASSERT_TRUE(M);
   llvm::Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph(F);
-  ASSERT_NO_FATAL_FAILURE(placeBranchReadsOnEntries(Graph, F));
+  ASSERT_NO_FATAL_FAILURE(placeBranchReads(Graph));
   MAIRGraphAnalysisManager AM;
   EXPECT_TRUE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
   EXPECT_EQ(observationCount(Graph, "left"), 1u);
@@ -104,7 +111,7 @@ exit:
       buildGraph(F, MAIROptimizationConfig::forAddressSanitizer());
   llvm::Instruction *LeftLoad = &std::next(F.begin())->front();
   llvm::Instruction *RightLoad = &std::next(F.begin(), 2)->front();
-  placeBranchReadsOnEntries(Graph, F);
+  placeBranchReads(Graph);
   MAIRGraphAnalysisManager AM;
   EXPECT_FALSE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
   EXPECT_EQ(observationCount(Graph, "left"), 0u);
@@ -142,34 +149,13 @@ exit:
   ASSERT_TRUE(M);
   llvm::Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph(F);
-  llvm::BasicBlock &Left = *std::next(F.begin());
-  ProgramPoint *LeftAccess = findMutableMemoryProgramPoint(Graph, "left");
-  ASSERT_NE(LeftAccess, nullptr);
-  ProgramPoint &LeftEntry = Graph.getBBEntryRepresentative(Left);
-  LeftEntry.addObservation(*LeftAccess->begin());
-  LeftAccess->erase(LeftAccess->begin());
+  moveProgramPointObservationsTo(
+      Graph, "left", Graph.getBBEntryRepresentative(getBlock(F, "left")));
   MAIRGraphAnalysisManager AM;
   EXPECT_TRUE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
   EXPECT_EQ(observationCount(Graph, "left"), 1u);
   EXPECT_EQ(observationCount(Graph, "entry"), 0u);
   EXPECT_TRUE(Graph.verify());
-}
-
-void moveProgramPointObservationsTo(MAIRGraph &Graph, llvm::StringRef BlockName,
-                                    ProgramPoint &Target) {
-  ProgramPoint *Source = nullptr;
-  for (ProgramPoint &PP : testProgramPoints(Graph))
-    if (PP.isMemoryInstSite() && PP.getBasicBlock() &&
-        PP.getBasicBlock()->getName() == BlockName) {
-      Source = &PP;
-      break;
-    }
-  ASSERT_NE(Source, nullptr);
-  while (!Source->empty()) {
-    Observation &Obs = *Source->begin();
-    Target.addObservation(Obs);
-    Source->erase(Obs);
-  }
 }
 
 void placeReadWithSize(ProgramPoint &Boundary, MAIRScalarExpr Size) {
@@ -357,7 +343,7 @@ right:
   ASSERT_TRUE(Module);
   auto &Function = *Module->getFunction("fork");
   MAIRGraph Graph = buildGraph(Function);
-  ASSERT_NO_FATAL_FAILURE(placeBranchReadsOnEntries(Graph, Function));
+  ASSERT_NO_FATAL_FAILURE(placeBranchReads(Graph));
   MAIRGraphAnalysisManager AM;
   EXPECT_FALSE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
   auto &Target = Graph.getBBExitRepresentative(Function.getEntryBlock());
@@ -480,15 +466,10 @@ right:
   ASSERT_TRUE(M);
 
   llvm::Function &F = *M->begin();
-  llvm::BasicBlock &Left = *std::next(F.begin());
-  llvm::BasicBlock &Right = *std::next(F.begin(), 2);
-  const llvm::Instruction *LeftLoad = &Left.front();
-  const llvm::Instruction *RightLoad = &Right.front();
+  const llvm::Instruction *LeftLoad = &getBlock(F, "left").front();
+  const llvm::Instruction *RightLoad = &getBlock(F, "right").front();
   MAIRGraph Graph = buildGraph(F);
-  moveProgramPointObservationsTo(Graph, "left",
-                                 Graph.getBBEntryRepresentative(Left));
-  moveProgramPointObservationsTo(Graph, "right",
-                                 Graph.getBBEntryRepresentative(Right));
+  placeBranchReads(Graph);
   const llvm::Value &Alloca = *F.getEntryBlock().begin();
   const MemoryObject *Object = Graph.getMemoryObject(Alloca);
   ASSERT_NE(Object, nullptr);
@@ -629,12 +610,7 @@ right:
 
   llvm::Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph(F);
-  llvm::BasicBlock &Left = *std::next(F.begin(), 2);
-  llvm::BasicBlock &Right = *std::next(F.begin(), 3);
-  moveProgramPointObservationsTo(Graph, "left",
-                                 Graph.getBBEntryRepresentative(Left));
-  moveProgramPointObservationsTo(Graph, "right",
-                                 Graph.getBBEntryRepresentative(Right));
+  placeBranchReads(Graph);
   CommonObservationMotionPass Pass;
   MAIRGraphAnalysisManager AM;
   EXPECT_FALSE(Pass.run(Graph, AM).areAllPreserved());
@@ -707,15 +683,10 @@ merge:
   ASSERT_TRUE(M);
 
   llvm::Function &F = *M->begin();
-  const llvm::Instruction *LeftLoad = &*std::next(F.begin(), 3)->begin();
-  const llvm::Instruction *RightLoad = &*std::next(F.begin(), 4)->begin();
+  const llvm::Instruction *LeftLoad = &getBlock(F, "left").front();
+  const llvm::Instruction *RightLoad = &getBlock(F, "right").front();
   MAIRGraph Graph = buildGraph(F);
-  llvm::BasicBlock &Left = *std::next(F.begin(), 3);
-  llvm::BasicBlock &Right = *std::next(F.begin(), 4);
-  moveProgramPointObservationsTo(Graph, "left",
-                                 Graph.getBBExitRepresentative(Left));
-  moveProgramPointObservationsTo(Graph, "right",
-                                 Graph.getBBExitRepresentative(Right));
+  placeBranchReads(Graph, /*OnEntry=*/false);
   const MemoryObject *Object = Graph.getMemoryObject(*F.getArg(0));
   ASSERT_NE(Object, nullptr);
   EXPECT_EQ(llvm::range_size(Object->users()), 2u);
@@ -790,14 +761,9 @@ right:
                        Ctx);
   ASSERT_TRUE(M);
 
-  llvm::Function &F = *std::next(M->begin());
+  llvm::Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph<CallBarrierTrait>(F);
-  llvm::BasicBlock &Left = *std::next(F.begin());
-  llvm::BasicBlock &Right = *std::next(F.begin(), 2);
-  moveProgramPointObservationsTo(Graph, "left",
-                                 Graph.getBBEntryRepresentative(Left));
-  moveProgramPointObservationsTo(Graph, "right",
-                                 Graph.getBBEntryRepresentative(Right));
+  placeBranchReads(Graph);
   MAIRGraphAnalysisManager AM;
   CommonObservationMotionPass Pass;
 
@@ -828,14 +794,9 @@ right:
                        Ctx);
   ASSERT_TRUE(M);
 
-  llvm::Function &F = *std::next(M->begin());
-  llvm::BasicBlock &Left = *std::next(F.begin());
-  llvm::BasicBlock &Right = *std::next(F.begin(), 2);
+  llvm::Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph<CallBarrierTrait>(F);
-  moveProgramPointObservationsTo(Graph, "left",
-                                 Graph.getBBEntryRepresentative(Left));
-  moveProgramPointObservationsTo(Graph, "right",
-                                 Graph.getBBEntryRepresentative(Right));
+  placeBranchReads(Graph);
 
   MAIRGraphAnalysisManager AM;
   CommonObservationMotionPass Pass;
@@ -866,20 +827,14 @@ merge:
                        Ctx);
   ASSERT_TRUE(M);
 
-  llvm::Function &F = *std::next(M->begin());
-  llvm::BasicBlock &Left = *std::next(F.begin());
-  llvm::BasicBlock &Right = *std::next(F.begin(), 2);
-  llvm::BasicBlock &Merge = *std::next(F.begin(), 3);
+  llvm::Function &F = *M->getFunction("f");
   MAIRGraph Graph = buildGraph<CallBarrierTrait>(F);
-  moveProgramPointObservationsTo(Graph, "left",
-                                 Graph.getBBExitRepresentative(Left));
-  moveProgramPointObservationsTo(Graph, "right",
-                                 Graph.getBBExitRepresentative(Right));
+  placeBranchReads(Graph, /*OnEntry=*/false);
 
   MAIRGraphAnalysisManager AM;
   CommonObservationMotionPass Pass;
   EXPECT_FALSE(Pass.run(Graph, AM).areAllPreserved());
-  EXPECT_EQ(Graph.getBBEntryRepresentative(Merge).size(), 1u);
+  EXPECT_EQ(Graph.getBBEntryRepresentative(getBlock(F, "merge")).size(), 1u);
   EXPECT_TRUE(Graph.verify());
 }
 

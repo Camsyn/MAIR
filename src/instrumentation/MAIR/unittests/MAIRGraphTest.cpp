@@ -143,10 +143,7 @@ TEST(MAOpt, RetainsSelectedObservations) {
   Targets.insert(Target);
   Opt.retainObservations(Targets);
 
-  size_t NumObservations = 0;
-  for (const ProgramPoint &PP : testProgramPoints(Graph))
-    NumObservations += PP.size();
-  EXPECT_EQ(NumObservations, 1u);
+  EXPECT_EQ(totalObservations(Graph), 1u);
   EXPECT_EQ(llvm::range_size(PObject->users()), 1u);
   EXPECT_EQ(llvm::range_size(QObject->users()), 0u);
   EXPECT_TRUE(Graph.verify());
@@ -1058,19 +1055,6 @@ merge:
   EXPECT_TRUE(hasSuccessor(Graph, *Merge, *EntryExit, PPEdgeKind::PostDom));
   EXPECT_FALSE(hasSuccessor(Graph, *MergeExit, *ThenExit, PPEdgeKind::PostDom));
   EXPECT_FALSE(hasSuccessor(Graph, *MergeExit, *ElseExit, PPEdgeKind::PostDom));
-}
-
-void expectEdgeBarrier(const ProgramPoint &From, const ProgramPoint &To,
-                       PPEdgeKind Kind, BarrierCause Expected) {
-  SCOPED_TRACE(::testing::Message()
-               << From.getName().str() << " -> " << To.getName().str() << " ("
-               << (Kind == PPEdgeKind::Dom ? "dom" : "pdom") << ")");
-  const ProgramPointEdge *Child = From.findChild(To, Kind);
-  const ProgramPointEdge *Parent = To.findParent(From, Kind);
-  ASSERT_NE(Child, nullptr);
-  ASSERT_NE(Parent, nullptr);
-  EXPECT_TRUE(Child->getBarrier() == BarrierSummary(Expected));
-  EXPECT_TRUE(Parent->getBarrier() == BarrierSummary(Expected));
 }
 
 TEST(MAIRGraph, CreateFromBlocksForwardBarrierTerminatorAtDominatorExit) {

@@ -753,13 +753,6 @@ exit:
   EXPECT_TRUE(Graph.verify());
 }
 
-std::string printModule(const llvm::Module &M) {
-  std::string Text;
-  llvm::raw_string_ostream OS(Text);
-  M.print(OS, nullptr);
-  return Text;
-}
-
 // Evaluates a size or count expression with \p Leaf bound to \p LeafValue.
 llvm::APInt evaluate(const MAIRScalarExpr &Expr, const llvm::Value *Leaf,
                      uint64_t LeafValue) {

@@ -9,9 +9,11 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/ModuleSlotTracker.h"
+#include "llvm/Support/CheckedArithmetic.h"
 
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace mair {
 
@@ -87,6 +89,18 @@ inline std::optional<uint64_t> getNonNegativeU64(const APInt &Value) {
   if (Value.isNegative() || Value.getActiveBits() > 64)
     return std::nullopt;
   return Value.getZExtValue();
+}
+
+inline std::optional<std::pair<uint64_t, uint64_t>>
+getConcreteBounds(const AbstractAccess &Access) {
+  if (!Access.getOffset().isConstant() || !Access.getSize().isConstant())
+    return std::nullopt;
+  uint64_t Begin = Access.getOffset().getConstant();
+  std::optional<uint64_t> End =
+      llvm::checkedAddUnsigned(Begin, Access.getSize().getConstant());
+  if (!End)
+    return std::nullopt;
+  return std::pair{Begin, *End};
 }
 
 inline void printAbstractValue(raw_ostream &OS, const AbstractValue &Value) {

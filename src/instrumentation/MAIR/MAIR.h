@@ -1155,7 +1155,11 @@ private:
       OwnedLI = std::make_unique<LoopInfo>(std::move(NewLI));
       bind(*OwnedDT, *OwnedPDT, *OwnedLI);
     }
-    void clearReferences() { DT = nullptr, PDT = nullptr, LI = nullptr; }
+    void clearReferences() {
+      DT = nullptr;
+      PDT = nullptr;
+      LI = nullptr;
+    }
   };
 
   const Function *F = nullptr;

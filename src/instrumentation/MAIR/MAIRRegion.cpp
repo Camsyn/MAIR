@@ -3,7 +3,6 @@
 #include "MAIR/MAIRInternal.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -74,24 +73,12 @@ void MAIRScalarExpr::print(raw_ostream &OS, bool Signed) const {
     OS << "<invalid>";
     return;
   }
-  if (Node->Kind == Kind::Constant) {
-    SmallString<32> Text;
-    Node->Constant.toString(Text, 10, Signed);
-    OS << Text;
-    return;
-  }
-  if (Node->Kind == Kind::LLVMValue || Node->Kind == Kind::BackedgeCount) {
-    if (Node->Kind == Kind::BackedgeCount)
-      OS << "backedges(";
+  auto PrintLLVMValue = [&] {
     if (Node->LLVMValue)
       printValueName(OS, *Node->LLVMValue);
     else
       OS << "<null>";
-    if (Node->Kind == Kind::BackedgeCount)
-      OS << ")";
-    return;
-  }
-
+  };
   auto PrintBinary = [&](StringRef Operator) {
     OS << "(";
     if (!Node->Operands.empty())
@@ -101,7 +88,27 @@ void MAIRScalarExpr::print(raw_ostream &OS, bool Signed) const {
       Node->Operands[1].print(OS, Signed);
     OS << ")";
   };
+  auto PrintCast = [&](StringRef CastName) {
+    OS << CastName << "(";
+    if (!Node->Operands.empty())
+      Node->Operands.front().print(OS, Signed);
+    OS << " to ";
+    if (Node->ResultType)
+      Node->ResultType->print(OS);
+    else
+      OS << "<null>";
+    OS << ")";
+  };
   switch (Node->Kind) {
+  case Kind::Constant:
+    return Node->Constant.print(OS, Signed);
+  case Kind::LLVMValue:
+    return PrintLLVMValue();
+  case Kind::BackedgeCount:
+    OS << "backedges(";
+    PrintLLVMValue();
+    OS << ")";
+    return;
   case Kind::Add:
     return PrintBinary("+");
   case Kind::Mul:
@@ -117,30 +124,15 @@ void MAIRScalarExpr::print(raw_ostream &OS, bool Signed) const {
   case Kind::UMax:
     return PrintBinary("umax");
   case Kind::Truncate:
-    OS << "trunc(";
-    break;
+    return PrintCast("trunc");
   case Kind::ZeroExtend:
-    OS << "zext(";
-    break;
+    return PrintCast("zext");
   case Kind::SignExtend:
-    OS << "sext(";
-    break;
+    return PrintCast("sext");
   case Kind::PtrToInt:
-    OS << "ptrtoint(";
-    break;
-  case Kind::Constant:
-  case Kind::LLVMValue:
-  case Kind::BackedgeCount:
-    llvm_unreachable("handled scalar expression leaf");
+    return PrintCast("ptrtoint");
   }
-  if (!Node->Operands.empty())
-    Node->Operands.front().print(OS, Signed);
-  OS << " to ";
-  if (Node->ResultType)
-    Node->ResultType->print(OS);
-  else
-    OS << "<null>";
-  OS << ")";
+  llvm_unreachable("unknown MAIR scalar expression kind");
 }
 
 void PeriodicRegion::print(raw_ostream &OS) const {
@@ -315,15 +307,10 @@ bool AbstractAccess::contains(const AbstractAccess &Other,
     return OtherEnd.ule(APInt(128, Size.getConstant()));
   }
 
-  uint64_t ThisBegin = Offset.getConstant();
-  std::optional<uint64_t> ThisEnd =
-      checkedAddUnsigned(ThisBegin, Size.getConstant());
-  uint64_t OtherBegin = Other.Offset.getConstant();
-  std::optional<uint64_t> OtherEnd =
-      checkedAddUnsigned(OtherBegin, Other.Size.getConstant());
-  if (!ThisEnd || !OtherEnd)
-    return false;
-  return ThisBegin <= OtherBegin && *OtherEnd <= *ThisEnd;
+  auto ThisBounds = getConcreteBounds(*this);
+  auto OtherBounds = getConcreteBounds(Other);
+  return ThisBounds && OtherBounds && ThisBounds->first <= OtherBounds->first &&
+         OtherBounds->second <= ThisBounds->second;
 }
 
 const SCEV *AbstractAccess::getAddressSCEV(ScalarEvolution &SE,
@@ -392,12 +379,10 @@ std::optional<int64_t> constantAddressDelta(const AbstractAccess &A,
         A.getAddressSCEV(*SE, AbstractAccess::ZeroOffsetBase::Opaque);
     const SCEV *AddrB =
         B.getAddressSCEV(*SE, AbstractAccess::ZeroOffsetBase::Opaque);
-    if (AddrA && AddrB && AddrA->getType() == AddrB->getType()) {
+    if (AddrA && AddrB && AddrA->getType() == AddrB->getType())
       if (std::optional<APInt> Diff =
               SE->computeConstantDifference(AddrB, AddrA))
-        if (Diff->isSignedIntN(64))
-          return Diff->getSExtValue();
-    }
+        return Diff->trySExtValue();
     return std::nullopt;
   }
   if (!DL || !A.getBase() || !A.getBase()->getType()->isPointerTy())
@@ -538,6 +523,14 @@ uint64_t absValue(int64_t V) {
   return V < 0 ? -static_cast<uint64_t>(V) : static_cast<uint64_t>(V);
 }
 
+bool ownsPeriodicRegion(const MAIRGraph &Graph, const PeriodicRegion &R) {
+  for (MAIRScalarExpr E :
+       {R.getStart(), R.getStride(), R.getAccessSize(), R.getTripCount()})
+    if (!Graph.ownsScalarExpr(E))
+      return false;
+  return true;
+}
+
 } // namespace
 
 std::optional<PeriodicRegion> PeriodicRegion::merge(const PeriodicRegion &A,
@@ -553,12 +546,9 @@ std::optional<PeriodicRegion> PeriodicRegion::merge(const PeriodicRegion &A,
   if (!DL || !ExprGraph || A.Base != B.Base || A.Stride != B.Stride ||
       A.TripCount != B.TripCount || A.AccessSize.getKind() != Kind::Constant ||
       B.AccessSize.getKind() != Kind::Constant ||
-      A.AccessSize.getType() != B.AccessSize.getType())
+      A.AccessSize.getType() != B.AccessSize.getType() ||
+      !ownsPeriodicRegion(*ExprGraph, A) || !ownsPeriodicRegion(*ExprGraph, B))
     return std::nullopt;
-  for (const PeriodicRegion *R : {&A, &B})
-    for (MAIRScalarExpr E : {R->Start, R->Stride, R->AccessSize, R->TripCount})
-      if (!ExprGraph->ownsScalarExpr(E))
-        return std::nullopt;
   std::optional<int64_t> Delta = constantStartDelta(A, B, *DL);
   if (!Delta)
     return std::nullopt;
@@ -610,12 +600,13 @@ PeriodicRegion::mergeInterleaved(ArrayRef<const PeriodicRegion *> Slices,
                                  const DataLayout *DL, MAIRGraph *ExprGraph) {
   using Kind = MAIRScalarExpr::Kind;
   const uint64_t M = Slices.size();
-  if (M < 2 || !DL || !ExprGraph)
+  if (M < 2 || !DL || !ExprGraph ||
+      !llvm::all_of(
+          Slices,
+          [&](const PeriodicRegion *R) {
+            return ownsPeriodicRegion(*ExprGraph, *R);
+          }))
     return std::nullopt;
-  for (const PeriodicRegion *R : Slices)
-    for (MAIRScalarExpr E : {R->Start, R->Stride, R->AccessSize, R->TripCount})
-      if (!ExprGraph->ownsScalarExpr(E))
-        return std::nullopt;
 
   // The starts by distance from the first slice. Each distance is less than
   // |S| < 2^63, so the arithmetic below cannot overflow.
@@ -752,24 +743,18 @@ std::optional<AbstractAccess> AbstractAccess::merge(const AbstractAccess &A,
     AbstractAccess Result(First.Base, First.Offset,
                           AbstractValue::constant(MergedSize.getZExtValue()),
                           First.Alignment);
-    proveStartAlign(Result, BFirst ? A : B,
-                    static_cast<uint64_t>(BBegin.abs().getZExtValue()));
+    proveStartAlign(Result, BFirst ? A : B, BBegin.abs().getZExtValue());
     return Result;
   }
 
-  uint64_t ABegin = A.Offset.getConstant();
-  std::optional<uint64_t> AEnd =
-      checkedAddUnsigned(ABegin, A.Size.getConstant());
-  uint64_t BBegin = B.Offset.getConstant();
-  std::optional<uint64_t> BEnd =
-      checkedAddUnsigned(BBegin, B.Size.getConstant());
-  if (!AEnd || !BEnd)
-    return std::nullopt;
-  if (*AEnd < BBegin || *BEnd < ABegin)
+  auto ABounds = getConcreteBounds(A);
+  auto BBounds = getConcreteBounds(B);
+  if (!ABounds || !BBounds || ABounds->second < BBounds->first ||
+      BBounds->second < ABounds->first)
     return std::nullopt;
 
-  uint64_t Begin = std::min(ABegin, BBegin);
-  uint64_t End = std::max(*AEnd, *BEnd);
+  uint64_t Begin = std::min(ABounds->first, BBounds->first);
+  uint64_t End = std::max(ABounds->second, BBounds->second);
 
   return WithStartAlign(AbstractAccess(A.Base, AbstractValue::constant(Begin),
                                        AbstractValue::constant(End - Begin)));
@@ -821,22 +806,18 @@ static bool haveComparableLanes(const MaskedRegion &A, const MaskedRegion &B) {
 }
 
 bool MaskedRegion::contains(const MaskedRegion &Other) const {
-  if (!haveComparableLanes(*this, Other))
+  if (!haveComparableLanes(*this, Other) || IsConstant != Other.IsConstant)
     return false;
-  if (!IsConstant || !Other.IsConstant)
-    return !IsConstant && !Other.IsConstant && DynamicMask == Other.DynamicMask;
-  return Other.ConstantMask.subsetOf(ConstantMask);
+  return IsConstant ? Other.ConstantMask.subsetOf(ConstantMask)
+                    : DynamicMask == Other.DynamicMask;
 }
 
 std::optional<MaskedRegion> MaskedRegion::merge(const MaskedRegion &A,
                                                 const MaskedRegion &B) {
-  if (!haveComparableLanes(A, B))
+  if (!haveComparableLanes(A, B) || A.IsConstant != B.IsConstant)
     return std::nullopt;
-  if (!A.IsConstant || !B.IsConstant) {
-    if (!A.IsConstant && !B.IsConstant && A.DynamicMask == B.DynamicMask)
-      return A;
-    return std::nullopt;
-  }
+  if (!A.IsConstant)
+    return A.DynamicMask == B.DynamicMask ? std::optional(A) : std::nullopt;
   SmallBitVector Combined = A.ConstantMask;
   Combined |= B.ConstantMask;
   // Comparable lanes have equal bounds, so both alignments hold.

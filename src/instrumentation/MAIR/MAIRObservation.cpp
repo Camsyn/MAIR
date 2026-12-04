@@ -8,8 +8,6 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
-#include "llvm/IR/Module.h"
-#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
@@ -184,13 +182,19 @@ void MAIROptimizationConfig::initializeObservation(Observation &Obs) const {
                                 getLevel(Obs.getKind()));
 }
 
+namespace {
+const MAIROptimizationConfig &getOptimizationConfig(const Observation &Obs) {
+  if (const ProgramPoint *PP = Obs.getParent())
+    if (const MAIRGraph *Graph = PP->getParent())
+      return Graph->getOptimizationConfig();
+  static const MAIROptimizationConfig Generic =
+      MAIROptimizationConfig::generic();
+  return Generic;
+}
+} // namespace
+
 void Observation::refreshOptimizationProperties() {
-  if (ProgramPoint *PP = getParent())
-    if (MAIRGraph *Graph = PP->getParent()) {
-      Graph->getOptimizationConfig().initializeObservation(*this);
-      return;
-    }
-  MAIROptimizationConfig::generic().initializeObservation(*this);
+  getOptimizationConfig(*this).initializeObservation(*this);
 }
 
 void Observation::mergeKind(AccessKind Other) {
@@ -246,12 +250,9 @@ bool isDefinedOutside(const AbstractAccess &Access, const Cycle &C) {
          (!Access.hasSizeExpr() || isDefinedOutside(Access.getSizeExpr(), C));
 }
 
-/// Whether the graph holding \p Obs keeps volatile observations apart.
-bool distinguishesVolatile(const Observation &Obs) {
-  if (const ProgramPoint *PP = Obs.getParent())
-    if (const MAIRGraph *Graph = PP->getParent())
-      return Graph->getOptimizationConfig().distinguishesVolatile();
-  return MAIROptimizationConfig::generic().distinguishesVolatile();
+bool canMergeObservations(const Observation &LHS, const Observation &RHS) {
+  return LHS.getBase() == RHS.getBase() && LHS.isMergeable() &&
+         RHS.isMergeable() && LHS.getLevel() == RHS.getLevel();
 }
 
 } // namespace
@@ -290,24 +291,21 @@ ObservationCoverage Observation::covers(const Observation &Other,
   if (isAtomic() != Other.isAtomic() &&
       (!isMergeable() || !Other.isMergeable()))
     return {Coverage::None};
-  if (isVolatile() != Other.isVolatile() && distinguishesVolatile(*this))
+  if (isVolatile() != Other.isVolatile() &&
+      getOptimizationConfig(*this).distinguishesVolatile())
     return {Coverage::None};
 
   if (const auto *ThisAccess = getContiguousRegion()) {
     if (const auto *OtherAccess = Other.getContiguousRegion()) {
       if (ThisAccess->contains(*OtherAccess, SE))
         return {Coverage::Full};
-      if (hasConcreteRange() && Other.hasConcreteRange()) {
-        uint64_t Start = ThisAccess->getOffset().getConstant();
-        uint64_t OtherStart = OtherAccess->getOffset().getConstant();
-        auto End =
-            checkedAddUnsigned(Start, ThisAccess->getSize().getConstant());
-        auto OtherEnd = checkedAddUnsigned(
-            OtherStart, OtherAccess->getSize().getConstant());
-        if (End && OtherEnd &&
-            std::max(Start, OtherStart) < std::min(*End, *OtherEnd))
-          return {Coverage::Partial, std::max(Start, OtherStart),
-                  std::min(*End, *OtherEnd)};
+      auto ThisBounds = getConcreteBounds(*ThisAccess);
+      auto OtherBounds = getConcreteBounds(*OtherAccess);
+      if (ThisBounds && OtherBounds) {
+        uint64_t Begin = std::max(ThisBounds->first, OtherBounds->first);
+        uint64_t End = std::min(ThisBounds->second, OtherBounds->second);
+        if (Begin < End)
+          return {Coverage::Partial, Begin, End};
       }
       return {Coverage::None};
     }
@@ -341,55 +339,49 @@ void Observation::retainResidual(Observation &Witness,
 }
 
 bool Observation::mergeWith(const Observation &Other, ScalarEvolution *SE) {
-  if (getBase() != Other.getBase())
-    return false;
-  if (!isMergeable() || !Other.isMergeable())
-    return false;
-  if (getLevel() != Other.getLevel())
+  // 1. Check base, capability, and coverage-level compatibility.
+  if (!canMergeObservations(*this, Other))
     return false;
 
+  // 2. Merge the underlying region and choose provenance order.
   bool PrependOther = false;
+  auto CommitMerge = [&](auto Merged, const auto &ThisRegion,
+                         const auto &OtherRegion) {
+    if (!Merged)
+      return false;
+    PrependOther = *Merged == OtherRegion && *Merged != ThisRegion;
+    Region = std::move(*Merged);
+    return true;
+  };
   const Instruction *Provenance = getInstruction();
-  const DataLayout *DL =
-      Provenance ? &Provenance->getModule()->getDataLayout() : nullptr;
+  const DataLayout *DL = Provenance ? &Provenance->getDataLayout() : nullptr;
   MAIRGraph *ExprGraph = nullptr;
   if (ProgramPoint *PP = getParent())
     ExprGraph = PP->getParent();
   if (const auto *ThisAccess = getContiguousRegion()) {
     const auto *OtherAccess = Other.getContiguousRegion();
-    if (!OtherAccess)
+    if (!OtherAccess ||
+        !CommitMerge(
+            AbstractAccess::merge(*ThisAccess, *OtherAccess, DL, SE, ExprGraph),
+            *ThisAccess, *OtherAccess))
       return false;
-    std::optional<AbstractAccess> Merged =
-        AbstractAccess::merge(*ThisAccess, *OtherAccess, DL, SE, ExprGraph);
-    if (!Merged)
-      return false;
-    const bool ThisContainsOther = *Merged == *ThisAccess;
-    const bool OtherContainsThis = *Merged == *OtherAccess;
-    PrependOther = OtherContainsThis && !ThisContainsOther;
-    Region = *Merged;
   } else if (const auto *ThisMasked = getMaskedRegion()) {
     const auto *OtherMasked = Other.getMaskedRegion();
-    if (!OtherMasked)
+    if (!OtherMasked ||
+        !CommitMerge(MaskedRegion::merge(*ThisMasked, *OtherMasked),
+                     *ThisMasked, *OtherMasked))
       return false;
-    std::optional<MaskedRegion> Merged =
-        MaskedRegion::merge(*ThisMasked, *OtherMasked);
-    if (!Merged)
-      return false;
-    PrependOther = *Merged == *OtherMasked && *Merged != *ThisMasked;
-    Region = std::move(*Merged);
   } else {
-    const auto *ThisPeriodic = getPeriodicRegion();
+    const auto &ThisPeriodic = *getPeriodicRegion();
     const auto *OtherPeriodic = Other.getPeriodicRegion();
-    if (!ThisPeriodic || !OtherPeriodic)
+    if (!OtherPeriodic ||
+        !CommitMerge(
+            PeriodicRegion::merge(ThisPeriodic, *OtherPeriodic, DL, ExprGraph),
+            ThisPeriodic, *OtherPeriodic))
       return false;
-    std::optional<PeriodicRegion> Merged =
-        PeriodicRegion::merge(*ThisPeriodic, *OtherPeriodic, DL, ExprGraph);
-    if (!Merged)
-      return false;
-    PrependOther = *Merged == *OtherPeriodic && *Merged != *ThisPeriodic;
-    Region = std::move(*Merged);
   }
 
+  // 3. Combine source provenance, access properties, and kind.
   if (PrependOther)
     Insts.insert(Insts.begin(), Other.Insts.begin(), Other.Insts.end());
   else
@@ -408,13 +400,12 @@ bool Observation::mergeInterleaved(ArrayRef<const Observation *> Others) {
     return false;
   SmallVector<const PeriodicRegion *, 4> Slices{ThisPeriodic};
   for (const Observation *Other : Others) {
-    if (Other->getBase() != getBase() || !Other->isMergeable() ||
-        Other->getLevel() != getLevel() || !Other->getPeriodicRegion())
+    if (!canMergeObservations(*this, *Other) || !Other->getPeriodicRegion())
       return false;
     Slices.push_back(Other->getPeriodicRegion());
   }
   std::optional<PeriodicRegion> Merged = PeriodicRegion::mergeInterleaved(
-      Slices, &Provenance->getModule()->getDataLayout(), PP->getParent());
+      Slices, &Provenance->getDataLayout(), PP->getParent());
   if (!Merged)
     return false;
 
@@ -423,8 +414,11 @@ bool Observation::mergeInterleaved(ArrayRef<const Observation *> Others) {
   for (const Observation *Other : Others) {
     Insts.append(Other->Insts);
     Properties |= Other->Properties;
-    mergeKind(Other->Kind);
+    if (Kind != Other->Kind)
+      Kind = AccessKind::ReadWrite;
   }
+  refreshOptimizationProperties();
+  PP->invalidateSort();
   return true;
 }
 
@@ -439,56 +433,52 @@ std::string Observation::toString() const { return printToString(*this); }
 
 Observation Observation::fromInstruction(const Instruction &I,
                                          const DataLayout &DL) {
-  const Value *Ptr = nullptr;
-  AbstractValue Size = AbstractValue::unknown();
-  AccessKind Kind = AccessKind::Read;
-  // The alignment the instruction declares for its pointer.
-  Align Alignment;
   if (isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(I)) {
     // LLVM knows the pointer, the store size and the alignment of these
     // accesses.
     MemoryLocation Location = MemoryLocation::get(&I);
-    Ptr = Location.Ptr;
+    if (!Location.Ptr)
+      report_fatal_error("memory access instruction has no modeled pointer");
+    Align Alignment;
     if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I))
       Alignment = RMW->getAlign();
     else if (const auto *CmpXchg = dyn_cast<AtomicCmpXchgInst>(&I))
       Alignment = CmpXchg->getAlign();
     else
       Alignment = getLoadStoreAlignment(&I);
-    if (Location.Size.hasValue() && !Location.Size.isScalable())
-      Size = AbstractValue::constant(Location.Size.getValue().getFixedValue());
-    if (isa<LoadInst>(I))
-      Kind = AccessKind::Read;
-    else if (isa<StoreInst>(I))
-      Kind = AccessKind::Write;
-    else
-      Kind = AccessKind::ReadWrite;
-  } else if (isa<AnyMemTransferInst>(I)) {
+    AbstractValue Size =
+        Location.Size.hasValue() && !Location.Size.isScalable()
+            ? AbstractValue::constant(Location.Size.getValue().getFixedValue())
+            : AbstractValue::unknown();
+    AccessKind Kind = isa<LoadInst>(I)    ? AccessKind::Read
+                      : isa<StoreInst>(I) ? AccessKind::Write
+                                          : AccessKind::ReadWrite;
+    return makeObservation(I, *Location.Ptr, Size, Kind, DL, Alignment);
+  }
+  if (isa<AnyMemTransferInst>(I))
     report_fatal_error(
         "Observation::fromInstruction cannot represent a memory transfer");
-  } else if (const auto *MI = dyn_cast<AnyMemSetInst>(&I)) {
-    Ptr = MI->getRawDest();
-    Size = getAccessSize(*MI->getLength());
-    Alignment = MI->getDestAlign().valueOrOne();
-    Kind = AccessKind::Write;
-  } else if (const auto *II = dyn_cast<IntrinsicInst>(&I);
-             II && isMaskedMemoryIntrinsic(I)) {
-    bool IsWrite = II->getIntrinsicID() == Intrinsic::masked_store;
+  if (const auto *MI = dyn_cast<AnyMemSetInst>(&I)) {
+    if (!MI->getRawDest())
+      report_fatal_error("memory access instruction has no modeled pointer");
+    return makeObservation(I, *MI->getRawDest(),
+                           getAccessSize(*MI->getLength()), AccessKind::Write,
+                           DL, MI->getDestAlign().valueOrOne());
+  }
+  if (isMaskedMemoryIntrinsic(I)) {
+    const auto &II = cast<IntrinsicInst>(I);
+    bool IsWrite = II.getIntrinsicID() == Intrinsic::masked_store;
     unsigned PtrOperand = IsWrite ? 1 : 0;
     unsigned MaskOperand = IsWrite ? 2 : 1;
-    Type *AccessType =
-        IsWrite ? II->getArgOperand(0)->getType() : II->getType();
-    Ptr = II->getArgOperand(PtrOperand);
-    Size = getStoreSize(*AccessType, DL);
-    Kind = IsWrite ? AccessKind::Write : AccessKind::Read;
-    auto *VectorAccessType = cast<VectorType>(AccessType);
+    Type *AccessType = IsWrite ? II.getArgOperand(0)->getType() : II.getType();
     TypeSize ElementStoreSize =
-        DL.getTypeStoreSize(VectorAccessType->getElementType());
+        DL.getTypeStoreSize(cast<VectorType>(AccessType)->getElementType());
     if (ElementStoreSize.isScalable())
       report_fatal_error("masked access has scalable element size");
     AbstractAccess Bounds = AbstractAccess::fromPointerAndSize(
-        *Ptr, Size, DL, II->getParamAlign(PtrOperand).valueOrOne());
-    const Value &Mask = *II->getArgOperand(MaskOperand);
+        *II.getArgOperand(PtrOperand), getStoreSize(*AccessType, DL), DL,
+        II.getParamAlign(PtrOperand).valueOrOne());
+    const Value &Mask = *II.getArgOperand(MaskOperand);
     std::optional<SmallBitVector> ConstantMask = getConstantMask(Mask);
     MaskedRegion Region =
         ConstantMask
@@ -496,21 +486,15 @@ Observation Observation::fromInstruction(const Instruction &I,
                            ElementStoreSize.getFixedValue())
             : MaskedRegion(Bounds, Mask, ElementStoreSize.getFixedValue(),
                            /*Comparable=*/!isa<Constant>(Mask));
-    Instruction *Inst = const_cast<Instruction *>(&I);
-    return Observation(Inst, MemoryRegion(std::move(Region)), Kind,
+    return Observation(const_cast<Instruction *>(&I),
+                       MemoryRegion(std::move(Region)),
+                       IsWrite ? AccessKind::Write : AccessKind::Read,
                        getInstructionProperties(I));
-  } else if (I.mayReadFromMemory() && I.mayWriteToMemory()) {
-    Kind = AccessKind::ReadWrite;
-  } else if (I.mayWriteToMemory()) {
-    Kind = AccessKind::Write;
-  } else if (!I.mayReadFromMemory()) {
+  }
+  if (!I.mayReadOrWriteMemory())
     report_fatal_error(
         "Observation::fromInstruction expects a memory access instruction");
-  }
-
-  if (!Ptr)
-    report_fatal_error("memory access instruction has no modeled pointer");
-  return makeObservation(I, *Ptr, std::move(Size), Kind, DL, Alignment);
+  report_fatal_error("memory access instruction has no modeled pointer");
 }
 
 void Observation::print(raw_ostream &OS) const {

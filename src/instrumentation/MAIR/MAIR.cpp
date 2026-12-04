@@ -249,11 +249,9 @@ bool ProgramPoint::hasCompatibleMergeSemantics(
     const ProgramPoint &Other) const {
   if (isLoopProgramPoint() || Other.isLoopProgramPoint())
     return false;
-  if (Guard != Other.Guard)
+  if (Guard != Other.Guard || getSiteKind() != Other.getSiteKind())
     return false;
-  if (!isEdgeSite() && !Other.isEdgeSite())
-    return getSiteKind() == Other.getSiteKind();
-  return isEdgeSite() && Other.isEdgeSite() && Site == Other.Site;
+  return !isEdgeSite() || Site == Other.Site;
 }
 
 void ProgramPoint::sort(ObservationComparator Compare) {

@@ -93,8 +93,8 @@ MAIRBarrierSites::MAIRBarrierSites(const Function &F,
     // leaves nothing behind. A block summary answers for every path through
     // the block, including the one that stops between the two markers, so it
     // keeps them apart instead.
-    bool AnyOpen = false;
-    bool AnyClose = false;
+    bool ForwardFact = false;
+    bool BackwardFact = false;
     for (const Instruction &I : BB) {
       BarrierEffect Forward = Policy.classify(I, /*Forward=*/true);
       BarrierEffect Backward = Policy.classify(I, /*Forward=*/false);
@@ -103,18 +103,18 @@ MAIRBarrierSites::MAIRBarrierSites(const Function &F,
       Own.append(Forward);
       Site S{Forward, BarrierSummary(Forward.Causes, blocks(Own, true)),
              BarrierSummary(Backward.Causes, blocks(Own, false))};
-      AnyOpen |= Forward.Opens > 0 || Forward.PersistentOpen;
-      AnyClose |= Forward.Closes > 0;
       ForwardCauses |= Forward.Causes;
       BackwardCauses |= Backward.Causes;
+      ForwardFact |= S.Forward.hasFact();
+      BackwardFact |= S.Backward.hasFact();
       if (!S.Forward.isNone() || !S.Backward.isNone())
         Sites.try_emplace(&I, std::move(S));
     }
-    if (ForwardCauses != BarrierCause::None ||
-        BackwardCauses != BarrierCause::None || AnyOpen || AnyClose)
-      Blocks.try_emplace(&BB, Site{{},
-                                   BarrierSummary(ForwardCauses, AnyClose),
-                                   BarrierSummary(BackwardCauses, AnyOpen)});
+    Site BlockSite{{},
+                   BarrierSummary(ForwardCauses, ForwardFact),
+                   BarrierSummary(BackwardCauses, BackwardFact)};
+    if (!BlockSite.Forward.isNone() || !BlockSite.Backward.isNone())
+      Blocks.try_emplace(&BB, BlockSite);
   }
 }
 
@@ -210,6 +210,8 @@ MAIRBarrierSites::paths(const BasicBlock &Witness,
   if (Blocks.empty())
     return Result;
 
+  // 1. Find the region of blocks that reach any covered block without passing
+  // Witness.
   SmallPtrSet<const BasicBlock *, 8> CoveredSet(llvm::from_range, Covered);
   df_iterator_default_set<const BasicBlock *> Region;
   Region.insert(&Witness);
@@ -228,6 +230,7 @@ MAIRBarrierSites::paths(const BasicBlock &Witness,
       Search(depth_first_ext(Block, Region));
   }
 
+  // 2. Propagate block barrier summaries within the region to a fixed point.
   // Reaching[B] holds the barriers that reach B by a nonempty path in R.
   // Sent[B] is what B has passed on, so that a block that runs again sends
   // only what it learned since.
@@ -262,6 +265,7 @@ MAIRBarrierSites::paths(const BasicBlock &Witness,
       for_each(predecessors(Block), Flow);
   }
 
+  // 3. Collect the reaching barrier summary for each covered block.
   for (auto [Index, Block] : enumerate(Covered))
     Result[Index] = Reaching.lookup(Block);
   return Result;

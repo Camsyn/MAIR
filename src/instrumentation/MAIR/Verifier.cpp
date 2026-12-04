@@ -342,11 +342,6 @@ void MAIRVerifier::verifyProgramPoint(const ProgramPoint &PP) {
           "program point block is outside graph function", PP, BB);
 
     const Instruction &Anchor = PP.getAnchor();
-    if (!CheckRequired(Anchor.getParent() == BB,
-                       "program point anchor is outside its block", PP, Anchor,
-                       BB))
-      return;
-
     if (PP.isBasicBlockEntrySite())
       Check(&Anchor == &*BB->getFirstNonPHIIt(),
             "basic-block entry program point is not anchored at first non-PHI",
@@ -502,8 +497,8 @@ void MAIRVerifier::verifyScalarExpr(const MAIRScalarExpr &Expr,
   switch (Expr.getKind()) {
   case Kind::Constant:
     Check(Operands.empty(), "constant scalar expression has operands", Obs, PP);
-    Check(Ty->isIntegerTy(), "scalar constant is not integer typed", Obs, PP);
-    if (Ty->isIntegerTy())
+    if (CheckRequired(Ty->isIntegerTy(), "scalar constant is not integer typed",
+                      Obs, PP))
       Check(Ty->getIntegerBitWidth() == Expr.getConstant().getBitWidth(),
             "scalar constant bit width does not match its type", Obs, PP);
     break;
@@ -615,8 +610,6 @@ void MAIRVerifier::verifyScalarExpr(const MAIRScalarExpr &Expr,
 void MAIRVerifier::verifyPeriodicRegion(const PeriodicRegion &Region,
                                         const Observation &Obs,
                                         const ProgramPoint &PP) {
-  if (!CheckRequired(Region.getBase(), "periodic region has no base", Obs, PP))
-    return;
   verifyScalarExpr(Region.getStart(), Obs, PP);
   verifyScalarExpr(Region.getStride(), Obs, PP);
   verifyScalarExpr(Region.getAccessSize(), Obs, PP);

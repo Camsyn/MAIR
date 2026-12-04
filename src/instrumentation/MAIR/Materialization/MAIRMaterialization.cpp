@@ -33,7 +33,7 @@ struct PendingProgramPoint {
 };
 
 bool isPatchBLoopExit(const BasicBlock &From, const BasicBlock &To,
-                      LoopInfo &LI) {
+                      const LoopInfo &LI) {
   for (Loop *L = LI.getLoopFor(&From); L; L = L->getParentLoop()) {
     if (L->contains(&To))
       continue;
@@ -64,7 +64,7 @@ Error validateGuard(const ProgramPoint &PP, const Instruction &Target) {
 }
 
 Error validateObservation(const Observation &Obs, const Instruction &Target,
-                          DominatorTree &DT, LoopInfo &LI) {
+                          const DominatorTree &DT, const LoopInfo &LI) {
   auto ValidateBounds = [&](const AbstractAccess &Region) -> Error {
     const Value *Base = Region.getBase();
     const AbstractValue &Offset = Region.getOffset();
@@ -113,7 +113,8 @@ Error validateObservation(const Observation &Obs, const Instruction &Target,
 }
 
 Expected<MAIRMaterializationPlan> buildPlan(const MAIRGraph &Graph, Function &F,
-                                            DominatorTree &DT, LoopInfo &LI) {
+                                            const DominatorTree &DT,
+                                            const LoopInfo &LI) {
 #ifndef NDEBUG
   // A full walk of the graph per function. The checks below cover what the
   // lowering itself relies on, so release compiles skip it, as they skip the
@@ -179,11 +180,11 @@ Expected<MAIRMaterializationPlan> buildPlan(const MAIRGraph &Graph, Function &F,
 /// expression asks, 64 bits from LPOC, and a plain add: it wraps only after
 /// 2^64 iterations (docs/mair-loops.md, 数据相关的出口).
 class BackedgeCounters {
-  DominatorTree &DT;
+  const DominatorTree &DT;
   DenseMap<std::pair<const BasicBlock *, Type *>, PHINode *> Counters;
 
 public:
-  explicit BackedgeCounters(DominatorTree &DT) : DT(DT) {}
+  explicit BackedgeCounters(const DominatorTree &DT) : DT(DT) {}
 
   Value *get(const BasicBlock &ConstHeader, Type &Ty) {
     PHINode *&Counter = Counters[{&ConstHeader, &Ty}];
@@ -207,8 +208,9 @@ public:
 };
 
 Value *lowerExpr(const MAIRScalarExpr &Expr, IRBuilder<> &Builder,
-                 DenseMap<const void *, Value *> &Cache,
-                 BackedgeCounters &Counters) {
+                 SmallDenseMap<const void *, Value *, 8> &Cache,
+                 BackedgeCounters &Counters, unsigned &LoweredExpressions) {
+  ++LoweredExpressions;
   const void *Key = Expr.getOpaqueNode();
   if (Value *Cached = Cache.lookup(Key))
     return Cached;
@@ -217,7 +219,8 @@ Value *lowerExpr(const MAIRScalarExpr &Expr, IRBuilder<> &Builder,
   // and with it the order of the emitted instructions, would be unspecified.
   SmallVector<Value *, 2> Ops;
   for (const MAIRScalarExpr &Operand : Expr.operands())
-    Ops.push_back(lowerExpr(Operand, Builder, Cache, Counters));
+    Ops.push_back(
+        lowerExpr(Operand, Builder, Cache, Counters, LoweredExpressions));
 
   using Kind = MAIRScalarExpr::Kind;
   Type *Ty = Expr.getType();
@@ -334,10 +337,10 @@ Value *materializeGuard(const AnyProvenanceExecutedGuard &Guard,
   return Updater.GetValueInMiddleOfBlock(Target);
 }
 
-MaterializedObservation lowerObservation(const PlannedObservation &Obs,
-                                         IRBuilder<> &Builder,
-                                         DenseMap<const void *, Value *> &Cache,
-                                         BackedgeCounters &Counters) {
+MaterializedObservation
+lowerObservation(const PlannedObservation &Obs, IRBuilder<> &Builder,
+                 SmallDenseMap<const void *, Value *, 8> &Cache,
+                 BackedgeCounters &Counters, unsigned &LoweredExpressions) {
   MaterializedObservation Materialized;
   Materialized.Source = Obs.Source;
   Materialized.Kind = Obs.Kind;
@@ -346,7 +349,8 @@ MaterializedObservation lowerObservation(const PlannedObservation &Obs,
     Materialized.Address = lowerContiguous(*Contiguous, Builder);
     Materialized.AccessSize =
         Contiguous->hasSizeExpr()
-            ? lowerExpr(Contiguous->getSizeExpr(), Builder, Cache, Counters)
+            ? lowerExpr(Contiguous->getSizeExpr(), Builder, Cache, Counters,
+                        LoweredExpressions)
             : lowerAbstractValue(Contiguous->getSize(), Builder);
   } else if (const auto *Masked = std::get_if<MaskedRegion>(&Obs.Region)) {
     Materialized.Address = lowerContiguous(Masked->getBounds(), Builder);
@@ -364,14 +368,14 @@ MaterializedObservation lowerObservation(const PlannedObservation &Obs,
     }
   } else {
     const PeriodicRegion &Periodic = std::get<PeriodicRegion>(Obs.Region);
-    Materialized.Address =
-        lowerExpr(Periodic.getStart(), Builder, Cache, Counters);
-    Materialized.Stride =
-        lowerExpr(Periodic.getStride(), Builder, Cache, Counters);
-    Materialized.AccessSize =
-        lowerExpr(Periodic.getAccessSize(), Builder, Cache, Counters);
-    Materialized.TripCount =
-        lowerExpr(Periodic.getTripCount(), Builder, Cache, Counters);
+    Materialized.Address = lowerExpr(Periodic.getStart(), Builder, Cache,
+                                     Counters, LoweredExpressions);
+    Materialized.Stride = lowerExpr(Periodic.getStride(), Builder, Cache,
+                                    Counters, LoweredExpressions);
+    Materialized.AccessSize = lowerExpr(Periodic.getAccessSize(), Builder,
+                                        Cache, Counters, LoweredExpressions);
+    Materialized.TripCount = lowerExpr(Periodic.getTripCount(), Builder, Cache,
+                                       Counters, LoweredExpressions);
   }
   return Materialized;
 }
@@ -391,11 +395,18 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
   Function &F = *MutableF;
 
   // 1. Preflight-validate the graph and build a read-only materialization
-  // plan before any IR mutation.
-  DominatorTree DT(F);
-  LoopInfo LI(DT);
+  // plan before any IR mutation, reusing the graph's borrowed DT/LI unless
+  // CFG splits are required.
+  std::optional<DominatorTree> OwnedDT;
+  std::optional<LoopInfo> OwnedLI;
+  if (!Analyses.DT || !Analyses.LI) {
+    OwnedDT.emplace(F);
+    OwnedLI.emplace(*OwnedDT);
+  }
+  const DominatorTree *ReadDT = OwnedDT ? &*OwnedDT : Analyses.DT;
+  const LoopInfo *ReadLI = OwnedLI ? &*OwnedLI : Analyses.LI;
   Expected<MAIRMaterializationPlan> PlanOrErr =
-      buildPlan(*this, F, DT, LI);
+      buildPlan(*this, F, *ReadDT, *ReadLI);
   if (!PlanOrErr)
     return PlanOrErr.takeError();
   MAIRMaterializationPlan Plan = std::move(*PlanOrErr);
@@ -409,14 +420,33 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
     if (const auto *AI = dyn_cast<AllocaInst>(&I))
       UserAllocas.insert(AI);
 
-  DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Eager);
+  const bool NeedsCFGUpdate =
+      llvm::any_of(Plan.units(), [](const MaterializationUnit &Unit) {
+        if (Unit.Site.isEdge())
+          return true;
+        const auto *Guard =
+            std::get_if<AnyProvenanceExecutedGuard>(&Unit.Guard);
+        return Guard && !provenanceExecutesWithTarget(
+                            *Guard, *Unit.Site.getBasicBlock());
+      });
+  std::optional<DomTreeUpdater> DTU;
+  if (NeedsCFGUpdate) {
+    if (!OwnedDT) {
+      OwnedDT.emplace(F);
+      OwnedLI.emplace(*OwnedDT);
+      ReadDT = &*OwnedDT;
+      ReadLI = &*OwnedLI;
+    }
+    DTU.emplace(*OwnedDT, DomTreeUpdater::UpdateStrategy::Eager);
+  }
+
   // The cursor of each split edge is the terminator of its new exit block.
   SmallDenseMap<std::pair<const BasicBlock *, const BasicBlock *>,
                 Instruction *, 8>
       EdgeCursors;
   SmallVector<PendingProgramPoint, 8> Pending;
   MAIRInstantiationResult Result;
-  BackedgeCounters Counters(DT);
+  BackedgeCounters Counters(*ReadDT);
 
   // 2. Split critical loop-exit edges required by edge program points.
   for (const MaterializationUnit &Unit : Plan.units()) {
@@ -427,7 +457,7 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
     if (EdgeCursors.contains({From, To}))
       continue;
     unsigned SuccNo = GetSuccessorNumber(From, To);
-    CriticalEdgeSplittingOptions Options(&DT, &LI);
+    CriticalEdgeSplittingOptions Options(&*OwnedDT, &*OwnedLI);
     Options.setPreserveLCSSA().setMergeIdenticalEdges();
     BasicBlock *VirtualExit =
         SplitKnownCriticalEdge(const_cast<Instruction *>(From->getTerminator()),
@@ -459,7 +489,7 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
     if (IsGuarded) {
       Value *Condition = materializeGuard(*Guard, Head, F);
       InsertPt = SplitBlockAndInsertIfThen(
-          Condition, Cursor, /*Unreachable=*/false, nullptr, &DTU, &LI);
+          Condition, Cursor, /*Unreachable=*/false, nullptr, &*DTU, &*OwnedLI);
       // The split moves Cursor into the tail block. Earlier points pending at
       // Cursor emit at the head's new branch, ahead of this guard.
       for (PendingProgramPoint &Point : Pending)
@@ -471,9 +501,10 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
 
     IRBuilder<> Builder(InsertPt);
     SmallVector<MaterializedObservation, 4> Lowered;
-    DenseMap<const void *, Value *> ExprCache;
+    SmallDenseMap<const void *, Value *, 8> ExprCache;
     for (const PlannedObservation &Obs : Unit.Observations)
-      Lowered.push_back(lowerObservation(Obs, Builder, ExprCache, Counters));
+      Lowered.push_back(lowerObservation(Obs, Builder, ExprCache, Counters,
+                                         Result.LoweredExpressions));
 
     Pending.push_back({&Unit, InsertPt, IsGuarded, std::move(Lowered)});
   }
@@ -487,14 +518,25 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
     ++Result.LoweredProgramPoints;
   }
 
-  // 5. Tag lowered functions for MAIRPostOptPass cleanup (starting with
-  // mem2reg if lowering left a promotable stack slot) and consume the graph.
+  // 5. Tag lowered functions for tiered MAIRPostOptPass cleanup and consume
+  // the graph.
   if (Result.LoweredProgramPoints) {
     bool NeedsMem2Reg = any_of(F.getEntryBlock(), [&](const Instruction &I) {
       const auto *AI = dyn_cast<AllocaInst>(&I);
       return AI && !UserAllocas.contains(AI) && isAllocaPromotable(AI);
     });
-    F.addFnAttr(MAIRPostOptAttr, NeedsMem2Reg ? MAIRPostOptMem2Reg : "");
+    StringRef PostOptMode;
+    if (NeedsMem2Reg)
+      PostOptMode = MAIRPostOptMem2Reg;
+    else if (Result.LoweredExpressions && Result.CFGChanged)
+      PostOptMode = "";
+    else if (Result.LoweredExpressions)
+      PostOptMode = MAIRPostOptInstCombine;
+    else if (Result.CFGChanged)
+      PostOptMode = MAIRPostOptCFG;
+    else
+      PostOptMode = MAIRPostOptNone;
+    F.addFnAttr(MAIRPostOptAttr, PostOptMode);
   }
 
 #ifndef NDEBUG
@@ -504,7 +546,13 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
   if (verifyFunction(F, &errs()))
     report_fatal_error("Patch C produced invalid LLVM IR");
 #endif
-  FAM.invalidate(F, PreservedAnalyses::none());
+  if (!Result.CFGChanged && Backend.preservesCFG()) {
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    FAM.invalidate(F, PA);
+  } else {
+    FAM.invalidate(F, PreservedAnalyses::none());
+  }
   markConsumed();
   return Result;
 }

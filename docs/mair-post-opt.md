@@ -10,8 +10,12 @@ sanitizer 在 Clang 的 sanitizer 位置实例化 MAIR，此时优化流水线�
 
 ## 范围与开关
 
-- **只处理 MAIR 降低过的函数。** `instantiate` 降低了至少一个 program point 时，在函数上加属性 `"mair-post-opt"`；pass 只处理带属性的函数，并去掉属性。同一函数里 sanitizer 原生的检查一并被清理。
-- **mem2reg 只在 MAIR 产出栈槽时运行。** `instantiate` 记下物化前入口块的 alloca；物化（含后端 `emit`）之后，入口块若出现新的、`isAllocaPromotable` 的 alloca，属性值为 `"mem2reg"`，清理先跑 mem2reg。只看入口块，因为 mem2reg 只提升入口块的 alloca。当前 MAIR 的 guard 用 SSAUpdater 直接生成 phi，ASan/TSan 后端也不建 alloca，e2e 的 29 个大 TU 中这种情况为 0。
+- **只处理 MAIR 降低过的函数，并按物化产物分级按需清理。** `instantiate` 降低了至少一个 program point 时，在函数上加属性 `"mair-post-opt"`；pass 只处理带属性的函数，并去掉属性。默认流水线下，属性值按 `instantiate` 的实际产物选择最小必要的清理阶段：
+  - `"mem2reg"`：入口块新增了可提升（`isAllocaPromotable`）的 alloca 时，运行 `PromotePass → InstCombine → SimplifyCFG`（当前 MAIR 的 guard 用 SSAUpdater 直接生成 phi，ASan/TSan 后端也不建 alloca，e2e 的 29 个大 TU 中这种情况为 0）；
+  - `""`（空值）：同时物化了标量表达式（`LoweredExpressions > 0`）且修改了 CFG（拆边或插入执行守卫）时，运行 `InstCombine → SimplifyCFG`；
+  - `"instcombine"`：仅物化了标量表达式、未修改 CFG 时，只运行 `InstCombine` 并保留 `CFGAnalyses`；
+  - `"cfg"`：仅修改了 CFG（如拆关键边或插入混凝土范围守卫）、未物化标量表达式时，只运行 `SimplifyCFG`；
+  - `"none"`：既未物化标量表达式、也未修改 CFG 或新增可提升栈槽时（占常见编译单元被降低函数的 70%–90%），默认只移除属性，不运行任何清理 pass（当显式指定配置文件时，所有带标记函数仍运行配置流水线）。
 - **优化级别。** Clang 流水线中，pass 跟在 sanitizer 之后（`PassRegistry.cpp: addSanitizerForClang`）。O0 不启用 MAIR，没有函数带属性；O1、O2、O3（含 Og、Os、Oz）用同一组 pass，理由见下文测量。opt 流水线（`-passes=asan/tsan`）没有级别，按 O0 只去属性，不让它留在输出中。
 - **配置文件。** `-mllvm -mair-post-opt-config=<file>`，或环境变量 `MAIR_POST_OPT_CONFIG=<file>`（构建系统常不透传 `-mllvm`；两者都给时选项优先）。每行 `KEY = PIPELINE`，`#` 起注释；KEY 为 `O1`、`O2`、`O3`，或 `default`（未列出的级别）；PIPELINE 为 `opt -passes` 语法的函数级流水线，可含空白，可为空（不跑任何 pass）。Os、Oz 按加速级别 2 取 O2 的配置；没有配置的级别跑默认流水线；mem2reg 照旧在 MAIR 要求时先跑。文件读不了、级别不认识、同一级别写两次、流水线解析失败，都是致命错误，报文件与行号，不会悄悄回到默认流水线（`MAIRPostOptConfig`，测试 `asan/mair-post-opt.c`、`MAIRPostOptTest.cpp`）。注意带断言的 LLVM 上，文本形式的 `instcombine` 默认校验 fixpoint，大项目里可能中止，宜写 `instcombine<no-verify-fixpoint>`。例：
 
@@ -25,10 +29,10 @@ sanitizer 在 Clang 的 sanitizer 位置实例化 MAIR，此时优化流水线�
 ## 流水线
 
 ```
-[mem2reg]  →  InstCombine  →  SimplifyCFG
+[mem2reg]  →  [InstCombine]  →  [SimplifyCFG]
 ```
 
-都用 C++ 默认构造。注意：用 pipeline 文本写的 `instcombine` 在带断言的 LLVM 上默认校验 fixpoint，7-Zip `Aes.c` 会因一轮不收敛而 `report_fatal_error`；C++ 的 `InstCombinePass()` 不校验。SimplifyCFG 默认不 hoist/sink 公共指令，不会合并两处检查的运行时调用；ASan 的报告调用另有 `nomerge`。
+默认按函数上的 `"mair-post-opt"` 分级值运行对应子集（见上文“范围与开关”）：按需跳过无 `MAIRScalarExpr` 函数的 `InstCombine` 与无拆边/守卫函数的 `SimplifyCFG` 后，11 个代表性大 TU（`sqlite3.c`、`libxml2`、`7-Zip`、`re2`、`jsoncpp`、`libpng`，`-O2`，四方拉丁方轮换实测）上 post-opt 的 `InstCombine + SimplifyCFG` 总耗时减少 **69.6%（ASan，`1.110s → 0.338s`）/ 67.5%（TSan，`0.449s → 0.146s`）**，后端 `Machine code generation` 耗时无回退（ASan `-0.28s`、TSan `+0.05s`），同时 `.text` 保持不变（TSan `0.00%`，ASan `-0.21% ~ +0.24%`；详见 `.archive/mair_cache_ds_postopt_20261204_1713/worklog.md`）。三个 pass 均用 C++ 默认构造。注意：用 pipeline 文本写的 `instcombine` 在带断言的 LLVM 上默认校验 fixpoint，7-Zip `Aes.c` 会因一轮不收敛而 `report_fatal_error`；C++ 的 `InstCombinePass()` 不校验。SimplifyCFG 默认不 hoist/sink 公共指令，不会合并两处检查的运行时调用；ASan 的报告调用另有 `nomerge`。
 
 **不做 CSE。** 这里之后只有 codegen。EarlyCSE、GVN 会把 MAIR 重建的地址、sanitizer 的 shadow 地址计算并到更早、更远处已有的值上：IR 少了，活跃区间却变长，寄存器分配要溢出更多值（见下文“EarlyCSE 的副作用”）。重复的廉价计算留给 codegen：寄存器分配可以就地重算，MachineCSE 会权衡寄存器压力再合并（`llvm/lib/CodeGen/MachineCSE.cpp`，`MayIncreasePressure`）。LLVM 自己的流水线末段同样不做 CSE，只有 LoopSink、InstSimplify、DivRemPairs（`llvm/lib/Passes/PassBuilderPipelines.cpp`）。
 

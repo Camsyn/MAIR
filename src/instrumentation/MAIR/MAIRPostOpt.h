@@ -16,6 +16,15 @@ inline constexpr llvm::StringLiteral MAIRPostOptAttr = "mair-post-opt";
 /// The attribute's value when the lowering also left promotable stack slots
 /// in the entry block: the cleanup then starts with mem2reg.
 inline constexpr llvm::StringLiteral MAIRPostOptMem2Reg = "mem2reg";
+/// Lowering emitted scalar expressions without changing the CFG: default
+/// cleanup runs only InstCombine.
+inline constexpr llvm::StringLiteral MAIRPostOptInstCombine = "instcombine";
+/// Lowering split edges or inserted guards without scalar expressions: default
+/// cleanup runs only SimplifyCFG.
+inline constexpr llvm::StringLiteral MAIRPostOptCFG = "cfg";
+/// Lowering emitted neither scalar expressions, CFG splits, nor stack slots:
+/// default cleanup only removes the mark, while an explicit config still runs.
+inline constexpr llvm::StringLiteral MAIRPostOptNone = "none";
 
 /// Cleanup pipelines that replace the default one, for tuning and testing.
 /// The text has one `KEY = PIPELINE` per line; `#` starts a comment. KEY is

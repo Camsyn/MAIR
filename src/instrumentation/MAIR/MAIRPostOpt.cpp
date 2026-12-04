@@ -129,19 +129,27 @@ static FunctionPassManager buildDefaultPipeline() {
 
 PreservedAnalyses MAIRPostOptPass::run(Module &M, ModuleAnalysisManager &AM) {
   bool Clean = Level != OptimizationLevel::O0 && ClPostOpt;
-  FunctionPassManager Cleanup;
+  FunctionPassManager ConfiguredCleanup;
+  FunctionPassManager FullCleanup;
+  FunctionPassManager ICOnly;
+  FunctionPassManager CFGOnly;
   FunctionPassManager Mem2Reg;
+  bool HasExplicitPipeline = false;
   if (Clean) {
     if (!Config)
       Config = loadConfig();
     std::optional<StringRef> Pipeline;
     if (Config)
       Pipeline = Config->getPipeline(Level);
-    if (Pipeline)
+    if (Pipeline) {
+      HasExplicitPipeline = true;
       // MAIRPostOptConfig::parse has parsed it once already.
-      cantFail(parsePipeline(Cleanup, *Pipeline));
-    else
-      Cleanup = buildDefaultPipeline();
+      cantFail(parsePipeline(ConfiguredCleanup, *Pipeline));
+    } else {
+      FullCleanup = buildDefaultPipeline();
+      ICOnly.addPass(InstCombinePass());
+      CFGOnly.addPass(SimplifyCFGPass());
+    }
     Mem2Reg.addPass(PromotePass());
   }
   FunctionAnalysisManager &FAM =
@@ -151,14 +159,25 @@ PreservedAnalyses MAIRPostOptPass::run(Module &M, ModuleAnalysisManager &AM) {
     Attribute Mark = F.getFnAttribute(MAIRPostOptAttr);
     if (!Mark.isValid())
       continue;
-    bool NeedsMem2Reg = Mark.getValueAsString() == MAIRPostOptMem2Reg;
+    StringRef Mode = Mark.getValueAsString();
     F.removeFnAttr(MAIRPostOptAttr);
     Changed = true;
     if (!Clean)
       continue;
-    if (NeedsMem2Reg)
+    if (Mode == MAIRPostOptMem2Reg)
       FAM.invalidate(F, Mem2Reg.run(F, FAM));
-    FAM.invalidate(F, Cleanup.run(F, FAM));
+    if (HasExplicitPipeline) {
+      FAM.invalidate(F, ConfiguredCleanup.run(F, FAM));
+      continue;
+    }
+    if (Mode == MAIRPostOptNone)
+      continue;
+    if (Mode == MAIRPostOptInstCombine)
+      FAM.invalidate(F, ICOnly.run(F, FAM));
+    else if (Mode == MAIRPostOptCFG)
+      FAM.invalidate(F, CFGOnly.run(F, FAM));
+    else
+      FAM.invalidate(F, FullCleanup.run(F, FAM));
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

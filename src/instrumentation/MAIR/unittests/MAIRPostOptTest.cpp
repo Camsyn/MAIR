@@ -29,6 +29,8 @@ entry:
   %c = mul i67 %b, 4
   %d = trunc i67 %c to i64
   store i64 %d, ptr %slot, align 8
+  br label %exit
+exit:
   %e = load i64, ptr %slot, align 8
   ret i64 %e
 }
@@ -179,6 +181,36 @@ TEST(MAIRPostOpt, RunsTheConfiguredPipeline) {
   PostOptRun Default(OptimizationLevel::O1, "", &Simplify);
   ASSERT_TRUE(Default.M);
   EXPECT_EQ(countOpcode(Default.get("lowered"), Instruction::Trunc), 0u);
+}
+
+TEST(MAIRPostOpt, SkipsDefaultPassesOnNoneMarkUnlessConfigured) {
+  PostOptRun Default(OptimizationLevel::O2, MAIRPostOptNone);
+  ASSERT_TRUE(Default.M);
+  Function &Lowered = Default.get("lowered");
+  EXPECT_FALSE(Lowered.hasFnAttribute(MAIRPostOptAttr));
+  EXPECT_EQ(countOpcode(Lowered, Instruction::Trunc), 1u);
+  EXPECT_EQ(Lowered.size(), 2u);
+
+  // Explicit tuning configs still run on every lowered function.
+  MAIRPostOptConfig Explicit = parseConfig("O2 = instcombine\n");
+  PostOptRun Configured(OptimizationLevel::O2, MAIRPostOptNone, &Explicit);
+  ASSERT_TRUE(Configured.M);
+  EXPECT_FALSE(Configured.get("lowered").hasFnAttribute(MAIRPostOptAttr));
+  EXPECT_EQ(countOpcode(Configured.get("lowered"), Instruction::Trunc), 0u);
+}
+
+TEST(MAIRPostOpt, RunsOnlyRequestedStageForTieredMarks) {
+  PostOptRun OnlyIC(OptimizationLevel::O2, MAIRPostOptInstCombine);
+  ASSERT_TRUE(OnlyIC.M);
+  EXPECT_FALSE(OnlyIC.get("lowered").hasFnAttribute(MAIRPostOptAttr));
+  EXPECT_EQ(countOpcode(OnlyIC.get("lowered"), Instruction::Trunc), 0u);
+  EXPECT_EQ(OnlyIC.get("lowered").size(), 2u);
+
+  PostOptRun OnlyCFG(OptimizationLevel::O2, MAIRPostOptCFG);
+  ASSERT_TRUE(OnlyCFG.M);
+  EXPECT_FALSE(OnlyCFG.get("lowered").hasFnAttribute(MAIRPostOptAttr));
+  EXPECT_EQ(countOpcode(OnlyCFG.get("lowered"), Instruction::Trunc), 1u);
+  EXPECT_EQ(OnlyCFG.get("lowered").size(), 1u);
 }
 
 } // namespace

@@ -214,8 +214,9 @@ entry:
   auto Result = Graph.instantiate(Environment.FAM, Backend);
   ASSERT_TRUE(!!Result) << toString(Result.takeError());
 
-  // The user's promotable %slot was there before: no mem2reg for it.
-  EXPECT_EQ(postOptMark(F), std::string());
+  // The user's promotable %slot was there before, and lowering emitted neither
+  // scalar expressions nor CFG splits: default post-opt does nothing.
+  EXPECT_EQ(postOptMark(F), MAIRPostOptNone.str());
 }
 
 TEST(MAIRMaterialization, AsksForMem2RegOnlyForNewPromotableSlots) {
@@ -239,7 +240,7 @@ entry:
     auto Result = Graph.instantiate(Environment.FAM, Backend);
     ASSERT_TRUE(!!Result) << toString(Result.takeError());
     EXPECT_EQ(postOptMark(F),
-              Escape ? std::string() : MAIRPostOptMem2Reg.str());
+              Escape ? MAIRPostOptNone.str() : MAIRPostOptMem2Reg.str());
   }
 }
 
@@ -1694,6 +1695,151 @@ exit:
           EXPECT_FALSE(Operand->getName() == "p" ||
                        (Operand->getName() == "n" && !isa<ReturnInst>(I)));
   EXPECT_FALSE(verifyModule(*M, &errs()));
+}
+
+class CFGPreservingRecordingBackend final : public MAIRObservationBackend {
+public:
+  Error prepare(const MAIRMaterializationPlan &) override {
+    return Error::success();
+  }
+  void emit(const MaterializedProgramPoint &, IRBuilderBase &) override {}
+  bool preservesCFG() const override { return true; }
+};
+
+TEST(MAIRMaterialization, PreservesCFGAnalysesWhenBackendAndPlanKeepCFGIntact) {
+  LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p) {
+entry:
+  %v = load i32, ptr %p, align 4
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+
+  // 1. When both the plan and backend preserve CFG, DT and LI remain cached.
+  {
+    MaterializationAnalyses Env;
+    MAIRGraph Graph = MAIRGraph::build(F, Env.FAM);
+    ASSERT_NE(Env.FAM.getCachedResult<DominatorTreeAnalysis>(F), nullptr);
+    ASSERT_NE(Env.FAM.getCachedResult<llvm::LoopAnalysis>(F), nullptr);
+
+    CFGPreservingRecordingBackend Backend;
+    auto Result = Graph.instantiate(Env.FAM, Backend);
+    ASSERT_TRUE(!!Result) << toString(Result.takeError());
+    EXPECT_FALSE(Result->CFGChanged);
+    EXPECT_NE(Env.FAM.getCachedResult<DominatorTreeAnalysis>(F), nullptr);
+    EXPECT_NE(Env.FAM.getCachedResult<llvm::LoopAnalysis>(F), nullptr);
+  }
+
+  // 2. When backend does not promise CFG preservation, DT is invalidated.
+  {
+    MaterializationAnalyses Env;
+    MAIRGraph Graph = MAIRGraph::build(F, Env.FAM);
+    RecordingBackend NonPreservingBackend;
+    auto Result = Graph.instantiate(Env.FAM, NonPreservingBackend);
+    ASSERT_TRUE(!!Result) << toString(Result.takeError());
+    EXPECT_EQ(Env.FAM.getCachedResult<DominatorTreeAnalysis>(F), nullptr);
+  }
+}
+
+TEST(MAIRMaterialization, NormalizeMAIRLoopsSkipsLoopFreeFunctions) {
+  LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p) {
+entry:
+  %v = load i32, ptr %p, align 4
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  Function &F = *M->getFunction("f");
+
+  MaterializationAnalyses Env;
+  (void)Env.FAM.getResult<PostDominatorTreeAnalysis>(F);
+  ASSERT_NE(Env.FAM.getCachedResult<PostDominatorTreeAnalysis>(F), nullptr);
+
+  EXPECT_FALSE(normalizeMAIRLoops(F, Env.FAM));
+  EXPECT_NE(Env.FAM.getCachedResult<PostDominatorTreeAnalysis>(F), nullptr);
+
+  // Lazy ProgramPoint names still materialize "pp0", "pp1", ... on query.
+  MAIRGraph Graph = MAIRGraph::build(F, Env.FAM);
+  ASSERT_FALSE(Graph.empty());
+  EXPECT_EQ(Graph.begin()->getName(), "pp0");
+  EXPECT_EQ(Graph.find("pp0"), &*Graph.begin());
+}
+
+TEST(MAIRMaterialization, SelectsTieredPostOptMarksFromMaterializationEffects) {
+  LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @expr_only(ptr %p, i64 %n) {
+entry:
+  %v = load i32, ptr %p, align 4
+  ret void
+}
+
+define void @cfg_only(ptr %p, i1 %cond) {
+entry:
+  br i1 %cond, label %then, label %exit
+then:
+  %v = load i32, ptr %p, align 4
+  br label %exit
+exit:
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+
+  // 1. Expression lowering without CFG split asks only for InstCombine.
+  {
+    Function &F = *M->getFunction("expr_only");
+    MaterializationAnalyses Env;
+    MAIRGraph Graph = MAIRGraph::build(F, Env.FAM);
+    ProgramPoint *PP = findMutableMemoryProgramPoint(Graph, "entry");
+    ASSERT_NE(PP, nullptr);
+    AbstractAccess Access(F.getArg(0), AbstractValue::constant(0),
+                          AbstractValue());
+    Access.setSizeExpr(Graph.createValueExpr(*F.getArg(1)));
+    PP->erase(*PP->begin());
+    PP->addObservation(
+        Observation({&F.getEntryBlock().front()}, Access, AccessKind::Read));
+
+    RecordingBackend Backend;
+    auto Result = Graph.instantiate(Env.FAM, Backend);
+    ASSERT_TRUE(!!Result) << toString(Result.takeError());
+    EXPECT_GT(Result->LoweredExpressions, 0u);
+    EXPECT_FALSE(Result->CFGChanged);
+    EXPECT_EQ(postOptMark(F), MAIRPostOptInstCombine.str());
+  }
+
+  // 2. Guarded lowering without scalar expressions asks only for SimplifyCFG.
+  {
+    Function &F = *M->getFunction("cfg_only");
+    MaterializationAnalyses Env;
+    MAIRGraph Graph = MAIRGraph::build(F, Env.FAM);
+    BasicBlock &Then = *std::next(F.begin());
+    BasicBlock &Exit = F.back();
+    Instruction &Load = Then.front();
+    for (ProgramPoint *Point : Graph.allProgramPoints())
+      while (!Point->empty())
+        Point->erase(*Point->begin());
+    ProgramPoint &Sunk = Graph.createProgramPoint(
+        ProgramPointSite::anchored(*Exit.getFirstNonPHIIt(),
+                                   ProgramPointSite::Kind::BasicBlockEntry),
+        AnyProvenanceExecutedGuard({&Load}, &F.getEntryBlock()));
+    Sunk.addObservation(Observation::fromInstruction(Load, M->getDataLayout()));
+
+    RecordingBackend Backend;
+    auto Result = Graph.instantiate(Env.FAM, Backend);
+    ASSERT_TRUE(!!Result) << toString(Result.takeError());
+    EXPECT_EQ(Result->LoweredExpressions, 0u);
+    EXPECT_TRUE(Result->CFGChanged);
+    EXPECT_EQ(postOptMark(F), MAIRPostOptCFG.str());
+  }
 }
 
 } // namespace

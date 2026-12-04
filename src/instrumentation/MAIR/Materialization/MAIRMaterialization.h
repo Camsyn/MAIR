@@ -93,6 +93,7 @@ struct MAIRInstantiationResult {
   unsigned SplitEdges = 0;
   unsigned GuardBranches = 0;
   unsigned LoweredProgramPoints = 0;
+  unsigned LoweredExpressions = 0;
   bool CFGChanged = false;
 };
 
@@ -109,6 +110,8 @@ public:
   virtual llvm::Error prepare(const MAIRMaterializationPlan &Plan) = 0;
   virtual void emit(const MaterializedProgramPoint &PP,
                     llvm::IRBuilderBase &Builder) = 0;
+  /// Whether `emit` never splits blocks or modifies block terminators.
+  virtual bool preservesCFG() const { return false; }
 };
 
 } // namespace mair

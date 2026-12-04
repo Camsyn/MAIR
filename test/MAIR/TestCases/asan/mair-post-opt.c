@@ -61,6 +61,14 @@ int sum(const int *p, unsigned n) {
 // OFF:         {{ i6[5-9]([^0-9]|$)}}
 // OFF:         {{^}$}}
 
+int plain_read(const int *p) { return *p; }
+// CHECK-LABEL: define {{.*}} @plain_read(
+// CHECK-NOT:   mair-post-opt
+// OFF-LABEL:   define {{.*}} @plain_read(
+// OFF-NOT:     mair-post-opt
+// CSE-LABEL:   define {{.*}} @plain_read(
+// CSE-NOT:     mair-post-opt
+
 // CHECK-NOT: mair-post-opt
 // OFF-NOT:   mair-post-opt
 // CSE-NOT:   mair-post-opt

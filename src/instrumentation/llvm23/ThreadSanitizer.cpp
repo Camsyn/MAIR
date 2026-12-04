@@ -160,9 +160,11 @@ private:
                                       SmallVectorImpl<InstructionInfo> &All,
                                       const DataLayout &DL);
   bool addrPointsToConstantData(Value *Addr);
+  bool isAllocaCaptured(const AllocaInst &AI);
   int getMemoryAccessFuncIndex(Type *OrigTy, Value *Addr, const DataLayout &DL);
   void InsertRuntimeIgnores(Function &F);
 
+  SmallDenseMap<const AllocaInst *, bool, 16> CapturedAllocas;
   Type *IntptrTy;
   FunctionCallee TsanFuncEntry;
   FunctionCallee TsanFuncExit;
@@ -196,6 +198,7 @@ private:
 
 struct XsanThreadSanitizer : public ThreadSanitizer {
   using ThreadSanitizer::ThreadSanitizer;
+  bool CFGChanged = false;
   bool shouldSkipFunction(Function &F);
   bool sanitizeFunction(Function &F, FunctionAnalysisManager &FAM);
 #ifndef XSAN_PASS
@@ -219,6 +222,8 @@ struct XsanThreadSanitizer : public ThreadSanitizer {
 // which are not nosync. See "Barrier" in docs/mair-loops.md.
 static mair::BarrierEffect classifyTsanBarrier(const Instruction &I,
                                                bool Forward) {
+  if (!isa<CallBase>(I) && !I.isAtomic())
+    return {};
   // TSan does not observe stack lifetimes, so it records no events.
   mair::BarrierEffect Effect;
   Effect.Causes = mair::classifyBarrier(
@@ -246,9 +251,14 @@ void insertModuleCtor(Module &M) {
 PreservedAnalyses ThreadSanitizerPass::run(Function &F,
                                            FunctionAnalysisManager &FAM) {
   XsanThreadSanitizer TSan;
-  if (TSan.sanitizeFunction(F, FAM))
-    return PreservedAnalyses::none();
-  return PreservedAnalyses::all();
+  if (!TSan.sanitizeFunction(F, FAM))
+    return PreservedAnalyses::all();
+  if (!TSan.CFGChanged) {
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    return PA;
+  }
+  return PreservedAnalyses::none();
 }
 
 PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
@@ -471,6 +481,13 @@ bool ThreadSanitizer::addrPointsToConstantData(Value *Addr) {
   return false;
 }
 
+bool ThreadSanitizer::isAllocaCaptured(const AllocaInst &AI) {
+  auto [It, Inserted] = CapturedAllocas.try_emplace(&AI, false);
+  if (Inserted)
+    It->second = PointerMayBeCaptured(&AI, /*ReturnCaptures=*/true);
+  return It->second;
+}
+
 // Instrumenting some of the accesses may be proven redundant.
 // Currently handled:
 //  - read-before-write (within same BB, no calls between)
@@ -522,8 +539,7 @@ void ThreadSanitizer::chooseInstructionsToInstrument(
 
     const AllocaInst *AI = findAllocaForValue(Addr);
     // Instead of Addr, we should check whether its base pointer is captured.
-    if (AI && !PointerMayBeCaptured(AI, /*ReturnCaptures=*/true) &&
-        ClOmitNonCaptured) {
+    if (AI && !isAllocaCaptured(*AI) && ClOmitNonCaptured) {
       // The variable is addressable but not captured, so it cannot be
       // referenced from a different thread and participate in a data race
       // (see llvm/Analysis/CaptureTracking.h for details).
@@ -581,6 +597,7 @@ bool ThreadSanitizer::sanitizeFunction(Function &F,
     return false;
 
   initialize(*F.getParent(), TLI);
+  CapturedAllocas.clear();
   SmallVector<InstructionInfo, 8> AllLoadsAndStores;
   SmallVector<Instruction *, 8> LocalLoadsAndStores;
   SmallVector<Instruction *, 8> AtomicAccesses;
@@ -1165,6 +1182,7 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
     return false;
 
   initialize(*F.getParent(), TLI);
+  CapturedAllocas.clear();
 
   bool Res = false;
   bool SanitizeFunction = F.hasFnAttribute(Attribute::SanitizeThread);
@@ -1185,6 +1203,7 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
                              /*AssumeCaptured=*/true});
     Opt.emplace(F, FAM, nullptr, /*KeepFullDebug=*/false, Config);
     Opt->build();
+    CFGChanged |= Opt->hasModifiedIR();
     Res |= Opt->hasModifiedIR();
 
     // 2. Drop observations that native TSan omits or lowers via vptr and
@@ -1218,7 +1237,7 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
       if (!ClOmitNonCaptured)
         return false;
       const AllocaInst *AI = findAllocaForValue(Addr);
-      return AI && !PointerMayBeCaptured(AI, /*ReturnCaptures=*/true);
+      return AI && !isAllocaCaptured(*AI);
     };
 
     // Drop the accesses native TSan never records before optimization
@@ -1313,20 +1332,22 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
     if (!MAIRSelection.Targets.empty()) {
       // Materialization changes the CFG without updating the dominator tree,
       // so find the first sources now.
-      DenseMap<const mair::Observation *, Instruction *> FirstSources;
+      using FirstSourceMap =
+          SmallDenseMap<const mair::Observation *, Instruction *, 32>;
+      FirstSourceMap FirstSources;
+      FirstSources.reserve(MAIRSelection.Targets.size());
       const DominatorTree &DT = Opt->getGraph().getDominatorTree();
       for (const mair::Observation *Obs : MAIRSelection.Targets)
         FirstSources[Obs] = mair::getFirstSource(*Obs, DT);
 
       class ThreadSanitizerBackend final : public mair::MAIRObservationBackend {
         XsanThreadSanitizer &TSan;
-        const DenseMap<const mair::Observation *, Instruction *> &FirstSources;
+        const FirstSourceMap &FirstSources;
         bool Changed = false;
 
       public:
         ThreadSanitizerBackend(XsanThreadSanitizer &TSan,
-                               const DenseMap<const mair::Observation *,
-                                              Instruction *> &FirstSources)
+                               const FirstSourceMap &FirstSources)
             : TSan(TSan), FirstSources(FirstSources) {}
 
         Error prepare(const mair::MAIRMaterializationPlan &) override {
@@ -1341,12 +1362,14 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
         }
 
         bool changed() const { return Changed; }
+        bool preservesCFG() const override { return true; }
       } Backend(*this, FirstSources);
 
       Expected<mair::MAIRInstantiationResult> Result =
           Opt->instantiate(Backend);
       if (!Result)
         report_fatal_error(Twine(toString(Result.takeError())));
+      CFGChanged |= Result->CFGChanged;
       Res |= Backend.changed();
     }
 
@@ -1371,6 +1394,7 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
     for (auto *Inst : MemIntrinCalls)
       Res |= instrumentMemIntrinsic(Inst);
 
+  const size_t BlockCountBeforeExits = F.size();
   if (F.hasFnAttribute("sanitize_thread_no_checking_at_run_time")) {
     assert(!F.hasFnAttribute(Attribute::SanitizeThread));
     if (HasCalls)
@@ -1392,6 +1416,7 @@ bool XsanThreadSanitizer::sanitizeFunctionViaMAIR(
     }
     Res = true;
   }
+  CFGChanged |= F.size() != BlockCountBeforeExits;
   return Res;
 }
 #endif
@@ -1403,12 +1428,16 @@ bool XsanThreadSanitizer::sanitizeFunction(Function &F,
 #ifndef XSAN_PASS
   if (mair::isMAIROptEnabled())
     return sanitizeFunctionViaMAIR(F, FAM, TLI);
-  return ThreadSanitizer::sanitizeFunction(F, TLI);
+  const size_t OrigBlockCount = F.size();
+  bool Modified = ThreadSanitizer::sanitizeFunction(F, TLI);
+  CFGChanged |= F.size() != OrigBlockCount;
+  return Modified;
 #else
   if (shouldSkipFunction(F))
     return false;
 
   initialize(*F.getParent(), TLI);
+  CapturedAllocas.clear();
 
   __xsan::TsanToInstrument Targets;
   if (!prepareTsanTargetsToInstrument(F, FAM, TLI, Targets))
@@ -1446,6 +1475,7 @@ bool XsanThreadSanitizer::sanitizeFunction(Function &F,
   //     Res |= instrumentMemIntrinsic(Inst);
   //   }
 
+  const size_t BlockCountBeforeExits = F.size();
   if (F.hasFnAttribute("sanitize_thread_no_checking_at_run_time")) {
     assert(!F.hasFnAttribute(Attribute::SanitizeThread));
     if (HasCalls)
@@ -1467,6 +1497,7 @@ bool XsanThreadSanitizer::sanitizeFunction(Function &F,
     }
     Res = true;
   }
+  CFGChanged |= F.size() != BlockCountBeforeExits;
   return Res;
 #endif
 }

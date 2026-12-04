@@ -1340,9 +1340,11 @@ struct AsanToInstrument {
 // blocking both directions.
 static mair::BarrierEffect classifyAsanBarrier(const Instruction &I,
                                                bool /*Forward*/) {
+  const auto *Call = dyn_cast<CallBase>(&I);
+  if (!Call && !I.isAtomic())
+    return {};
   mair::BarrierEffect Effect;
   Effect.Causes = mair::classifyBarrier(I, mair::SyncDirection::Both);
-  const auto *Call = dyn_cast<CallBase>(&I);
   if (!Call)
     return Effect;
   switch (Call->getIntrinsicID()) {
@@ -4685,23 +4687,25 @@ bool XsanAddressSanitizer::instrumentFunctionViaMAIR(
   if (!MAIRSelection.Targets.empty()) {
     // Materialization and the checks emitted before change the CFG without
     // updating the dominator tree, so find the first sources now.
-    DenseMap<const mair::Observation *, Instruction *> FirstSources;
+    using FirstSourceMap =
+        SmallDenseMap<const mair::Observation *, Instruction *, 32>;
+    FirstSourceMap FirstSources;
+    FirstSources.reserve(MAIRSelection.Targets.size());
     const DominatorTree &DT = Opt.getGraph().getDominatorTree();
     for (const mair::Observation *Obs : MAIRSelection.Targets)
       FirstSources[Obs] = mair::getFirstSource(*Obs, DT);
 
     class AddressSanitizerBackend final : public mair::MAIRObservationBackend {
       XsanAddressSanitizer &ASan;
-      const DenseMap<const mair::Observation *, Instruction *> &FirstSources;
+      const FirstSourceMap &FirstSources;
       bool UseCalls;
       RuntimeCallInserter &RTCI;
       bool Changed = false;
 
     public:
       AddressSanitizerBackend(XsanAddressSanitizer &ASan,
-                              const DenseMap<const mair::Observation *,
-                                             Instruction *> &FirstSources,
-                              bool UseCalls, RuntimeCallInserter &RTCI)
+                              const FirstSourceMap &FirstSources, bool UseCalls,
+                              RuntimeCallInserter &RTCI)
           : ASan(ASan), FirstSources(FirstSources), UseCalls(UseCalls),
             RTCI(RTCI) {}
 

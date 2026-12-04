@@ -149,11 +149,12 @@ unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE) {
   // them in the list order of the loop's graph, which follows the block
   // layout, not necessarily the order their sources run in.
   for (ProgramPoint &PP : G) {
+    // 1. Sort observations so containing concrete intervals precede covered
+    // ones.
     PP.sort(compareForCoverage);
 
-    // The sweep is exact only for concrete contiguous half-open intervals.
-    // The other observations of an object follow its concrete ones; they
-    // have no order to sweep and are compared pairwise.
+    // 2. Eliminate non-concrete runs pairwise and sweep concrete runs by
+    // level. The other observations of an object follow its concrete ones.
     for (auto Begin = PP.begin(); Begin != PP.end();) {
       std::optional<ConcreteRange> FirstRange = getConcreteRange(*Begin);
       if (!FirstRange) {
@@ -166,21 +167,27 @@ unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE) {
         continue;
       }
 
+      SmallVector<ConcreteObservation, 8> ConcreteRun{
+          {&*Begin, FirstRange->End}};
       auto End = std::next(Begin);
-      while (End != PP.end() && End->getBase() == Begin->getBase() &&
-             getConcreteRange(*End))
-        ++End;
+      for (; End != PP.end() &&
+             &End->getMemoryObject() == &Begin->getMemoryObject();
+           ++End) {
+        std::optional<ConcreteRange> Range = getConcreteRange(*End);
+        if (!Range)
+          break;
+        ConcreteRun.push_back({&*End, Range->End});
+      }
+      Begin = End;
+      if (ConcreteRun.size() == 1)
+        continue;
 
       WitnessesByAtomicity AllWitnesses{};
       WitnessesByAtomicity MergeableWitnesses{};
       // Equal atomicity is directly comparable. Cross-atomic coverage requires
       // both observations to be mergeable, hence the second witness table.
-      for (auto It = Begin; It != End; ++It) {
-        std::optional<ConcreteRange> Range = getConcreteRange(*It);
-        assert(Range &&
-               "concrete coverage run contains a non-concrete observation");
-        Observation &Obs = *It;
-        ConcreteObservation Candidate{&Obs, Range->End};
+      for (const ConcreteObservation &Candidate : ConcreteRun) {
+        Observation &Obs = *Candidate.Obs;
         const unsigned Atomicity = Obs.isAtomic();
         bool Covered = hasCoveringWitness(AllWitnesses[Atomicity], Candidate);
         if (!Covered && Obs.isMergeable())
@@ -201,13 +208,11 @@ unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE) {
         if (Obs.isMergeable())
           updateWitness(MergeableWitnesses[Atomicity], Candidate);
       }
-      Begin = End;
     }
   }
 
-  // Keep every sweep iterator valid until all intra-program-point decisions
-  // have been made, then shrink the graph before the inter-program-point
-  // analysis.
+  // 3. Erase all collected redundant observations in one batch before the
+  // inter-program-point analysis.
   return eraseObservations(Redundant);
 }
 
@@ -377,22 +382,19 @@ RedundantObservationEliminationPass::run(MAIRGraph &G,
   MAIRStatScope Scope("roe", Ordinal, G, NumInputObservations, [&] {
     return MAIRStat::compute(G).getNumObservations();
   });
-  // ScalarEvolution proves constant distances between symbolic addresses
-  // (AbstractAccess::contains). The pass does not change the IR, so the
-  // analysis stays valid throughout.
-  ScalarEvolution *SE = nullptr;
-  if (AM.isPassRegistered<LoopAnalysis>()) {
-    MAIRLoopInfo &Loops = AM.getResult<LoopAnalysis>(G);
-    if (Loops.isAvailable())
-      SE = &Loops.getSE();
-  }
+  // 1. Eliminate observations covered within the same program point. Scalar
+  // evolution proves constant distances between symbolic addresses and stays
+  // valid because the pass does not mutate LLVM IR.
+  ScalarEvolution *SE = getOptionalSE(G, AM);
   const unsigned NumEliminatedIntra = doIntraROE(G, SE);
 
-  // Intra elimination changes the source set. Compute this pass's inter
-  // snapshot from the current graph instead of reusing a possibly cached
-  // pre-intra result; unrelated analyses remain untouched.
+  // 2. Recompute cross-block reachability on the post-intra graph and
+  // eliminate inter-program-point redundancies.
   RedundantObservationInfo Info = RedundantObservationAnalysis().run(G, AM);
   const unsigned NumEliminatedInter = doInterROE(G, Info, SE);
+
+  // 3. Optionally narrow partially covered aligned loads and record
+  // statistics.
   const unsigned NumNarrowed = PartialCoverage ? narrowPartialOverlaps(G) : 0;
   NumNarrowedObservations += NumNarrowed;
 

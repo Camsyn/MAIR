@@ -43,8 +43,7 @@ MergeCandidate findMergeCandidate(ProgramPoint &PP1, const MAIRGraph &G) {
 
     ProgramPoint &PP2 = Edge.getNode();
     const ProgramPointEdge *Return = PP2.findChild(PP1, PPEdgeKind::PostDom);
-    if (&PP1 == &PP2 || isa<LoopProgramPoint>(PP2) ||
-        !PP1.hasCompatibleMergeSemantics(PP2) || !Return ||
+    if (&PP1 == &PP2 || !PP1.hasCompatibleMergeSemantics(PP2) || !Return ||
         !Return->getBarrier().isNone())
       continue;
     const BasicBlock *PP1Block = PP1.getBasicBlock();
@@ -94,6 +93,8 @@ PreservedAnalyses SimplifyGraphPass::run(MAIRGraph &G,
   // One scan in list order then suffices if it takes these program points up
   // again when it has passed them, before it goes on. Each contraction costs
   // time in the size of its neighborhood instead of a rescan of the graph.
+  // 1. Index program points in list order for incremental neighborhood
+  // revisits.
   SmallVector<ProgramPoint *, 0> Points(make_pointer_range(G));
   DenseMap<const ProgramPoint *, unsigned> Position;
   for (auto [I, PP] : enumerate(Points))
@@ -115,28 +116,29 @@ PreservedAnalyses SimplifyGraphPass::run(MAIRGraph &G,
           return Candidate;
     return {};
   };
+
+  // 2. Repeatedly contract the earliest mutual Dom/PostDom pair.
   while (true) {
     MergeCandidate Candidate = FindCandidate();
     if (!Candidate.Into)
       break;
     ProgramPoint &Into = *Candidate.Into;
-    SmallVector<ProgramPoint *, 8> Rewired{&Into};
+    // 3. Schedule rewired neighbors before the scan cursor for re-evaluation.
+    auto Recheck = [&](const ProgramPoint &PP) {
+      unsigned I = Position.lookup(&PP);
+      if (I < Next)
+        Revisit.insert(I);
+    };
+    Recheck(Into);
     for (const ProgramPointEdge &Edge : Candidate.From->parents())
       if (&Edge.getNode() != Candidate.From)
-        Rewired.push_back(&Edge.getNode());
+        Recheck(Edge.getNode());
     Points[Position.lookup(Candidate.From)] = nullptr;
     G.contractProgramPoint(Into, *Candidate.From);
     ++NumMergedProgramPoints;
     MAIRStatScope::add(MAIRStatField::Merged);
     Changed = true;
 
-    auto Recheck = [&](const ProgramPoint &PP) {
-      unsigned I = Position.lookup(&PP);
-      if (I < Next)
-        Revisit.insert(I);
-    };
-    for (ProgramPoint *PP : Rewired)
-      Recheck(*PP);
     for (const ProgramPointEdge &Edge : Into.parents())
       if (Edge.isDom())
         Recheck(Edge.getNode());

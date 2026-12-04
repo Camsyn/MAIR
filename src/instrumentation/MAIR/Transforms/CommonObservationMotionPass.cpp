@@ -84,7 +84,8 @@ bool findCommonObservations(ArrayRef<ProgramPoint *> NeighborPPs,
   assert(!NeighborPPs.empty() &&
          "common motion requires neighbor program points");
   for (Observation &Candidate : *NeighborPPs.front()) {
-    if (!Candidate.isMovable() || !Candidate.isContiguous())
+    if (!Candidate.isMovable() || !Candidate.isMergeable() ||
+        !Candidate.isContiguous())
       continue;
     // The copies are equivalent, so one of them answers for all.
     if (any_of(RestrictedEdges, [&](const ProgramPointEdge *Edge) {
@@ -145,50 +146,47 @@ void moveObservationsToTarget(ProgramPoint &Target,
 
 bool moveOneCommonObservation(MAIRGraph &G, const BasicBlock &BB,
                               MotionDirection Direction) {
-  // 1. Collect the complete, de-duplicated CFG neighbor set.
+  // 1. Collect the deduplicated CFG neighbors within this graph scope.
   NeighborBlocks NeighborBBs;
-  if (!collectNeighborBlocks(BB, Direction, NeighborBBs))
-    return false;
-  if (!all_of(NeighborBBs, [&](const BasicBlock *Neighbor) {
+  if (!collectNeighborBlocks(BB, Direction, NeighborBBs) ||
+      !all_of(NeighborBBs, [&](const BasicBlock *Neighbor) {
         return G.containsBlock(*Neighbor);
       }))
     return false;
 
-  PPEdgeKind Kind = isSink(Direction) ? PPEdgeKind::PostDom : PPEdgeKind::Dom;
-
-  // 2. Resolve exactly one boundary representative per neighbor block.
-  NeighborProgramPoints NeighborPPs(
-      map_range(NeighborBBs, [&](const BasicBlock *NeighborBB) {
-        return isSink(Direction) ? &G.getBBExitRepresentative(*NeighborBB)
-                                 : &G.getBBEntryRepresentative(*NeighborBB);
-      }));
-
-  // 3. Require every neighbor boundary to share the typed parent Target.
+  // 2. Verify the target and every neighbor boundary share open typed edges.
   ProgramPoint &Target = isSink(Direction) ? G.getBBEntryRepresentative(BB)
                                            : G.getBBExitRepresentative(BB);
   if (!Target.hasAlwaysGuard())
     return false;
+
+  PPEdgeKind Kind = isSink(Direction) ? PPEdgeKind::PostDom : PPEdgeKind::Dom;
   // Sinking around a backedge would evaluate the address with the values of
   // the next iteration, so an edge that iterates a cycle takes only
   // observations that are invariant in it.
+  NeighborProgramPoints NeighborPPs;
   SmallVector<const ProgramPointEdge *, 4> RestrictedEdges;
-  for (ProgramPoint *Neighbor : NeighborPPs) {
-    if (Neighbor == &Target || !Neighbor->hasAlwaysGuard())
+  for (const BasicBlock *NeighborBB : NeighborBBs) {
+    ProgramPoint &Neighbor = isSink(Direction)
+                                 ? G.getBBExitRepresentative(*NeighborBB)
+                                 : G.getBBEntryRepresentative(*NeighborBB);
+    if (&Neighbor == &Target || !Neighbor.hasAlwaysGuard() || Neighbor.empty())
       return false;
-    const ProgramPointEdge *Edge = Neighbor->findParent(Target, Kind);
+    const ProgramPointEdge *Edge = Neighbor.findParent(Target, Kind);
     if (!Edge)
       return false;
     if (Edge->getIteratedCycle() || !Edge->getBarrier().isNone())
       RestrictedEdges.push_back(Edge);
+    NeighborPPs.push_back(&Neighbor);
   }
 
-  // 4. Find one observation common to every neighbor program point.
+  // 3. Find a movable contiguous observation common to all neighbors.
   SmallVector<Observation *, 4> Matches;
   if (!findCommonObservations(NeighborPPs, Target, RestrictedEdges, Matches))
     return false;
 
-  // 5. Move the common observations to Target. The fixed-point loop restarts
-  // the scan.
+  // 4. Merge and move the matched observations to Target. The fixed-point loop
+  // restarts the scan.
   moveObservationsToTarget(Target, Matches, Direction);
   return true;
 }

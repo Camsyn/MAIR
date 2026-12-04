@@ -5,8 +5,6 @@
 #include "MAIR/MAIRStatLog.h"
 
 #include "llvm/ADT/Statistic.h"
-#include "llvm/Analysis/ScalarEvolution.h"
-#include "llvm/IR/Module.h"
 
 #include <iterator>
 
@@ -187,14 +185,17 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
       ++Current;
       continue;
     }
-    const DataLayout &DL = Provenance->getModule()->getDataLayout();
-    // Candidates in list order, so that their sources are appended in order.
+    const DataLayout &DL = Provenance->getDataLayout();
+    // 1. Collect the first candidate slice at each distinct start distance in
+    // list order, so that sources are appended in order; equal regions were
+    // merged before.
     SmallVector<int64_t, 4> Distances;
     SmallVector<ObservationIterator, 4> Candidates;
     for (ObservationIterator Next = std::next(Current); Next != End; ++Next)
       if (const PeriodicRegion *Other = Next->getPeriodicRegion())
         if (std::optional<int64_t> D =
-                PeriodicRegion::getInterleaveDistance(*Region, *Other, DL)) {
+                PeriodicRegion::getInterleaveDistance(*Region, *Other, DL);
+            D && !is_contained(Distances, *D)) {
           Distances.push_back(*D);
           Candidates.push_back(Next);
         }
@@ -202,19 +203,22 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
       ++Current;
       continue;
     }
+    // 2. Select the largest gap-free interleaved group around Current.
     SmallVector<int64_t, 4> Group = findInterleavedGroup(
         Distances, Region->getStride().getConstant().abs().getZExtValue());
-    // One candidate per distance; equal regions were merged before.
-    SmallVector<int64_t, 4> Taken;
+    if (Group.empty()) {
+      ++Current;
+      continue;
+    }
+    // 3. Merge the selected slices into Current and erase the absorbed ones.
     SmallVector<ObservationIterator, 4> Members;
     SmallVector<const Observation *, 4> Others;
     for (auto [D, It] : zip(Distances, Candidates))
-      if (is_contained(Group, D) && !is_contained(Taken, D)) {
-        Taken.push_back(D);
+      if (is_contained(Group, D)) {
         Members.push_back(It);
         Others.push_back(&*It);
       }
-    if (Group.empty() || !Current->mergeInterleaved(Others)) {
+    if (!Current->mergeInterleaved(Others)) {
       ++Current;
       continue;
     }
@@ -227,8 +231,10 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
 }
 
 bool mergeLocations(ProgramPoint &PP, ScalarEvolution *SE) {
+  // 1. Sort observations by memory object, capability, level, and offset.
   PP.sort(compareForLocationMerge);
 
+  // 2. Partition into compatible merge runs and merge pairwise or interleaved.
   bool Changed = false;
   for (ObservationIterator Begin = PP.begin(); Begin != PP.end();) {
     if (!Begin->isMergeable()) {
@@ -261,12 +267,7 @@ PreservedAnalyses LocationMergePass::run(MAIRGraph &G,
   MAIRStatScope Scope("locationmerge", Ordinal, G, NumInputObservations, [&] {
     return MAIRStat::compute(G).getNumObservations();
   });
-  ScalarEvolution *SE = nullptr;
-  if (AM.isPassRegistered<LoopAnalysis>()) {
-    MAIRLoopInfo &Loops = AM.getResult<LoopAnalysis>(G);
-    if (Loops.isAvailable())
-      SE = &Loops.getSE();
-  }
+  ScalarEvolution *SE = getOptionalSE(G, AM);
   bool Changed = false;
   for (ProgramPoint &PP : G)
     Changed |= mergeLocations(PP, SE);

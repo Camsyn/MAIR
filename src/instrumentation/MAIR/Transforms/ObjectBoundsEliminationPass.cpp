@@ -3,7 +3,7 @@
 #include "MAIR/Analysis/MAIRStatAnalysis.h"
 #include "MAIR/MAIRStatLog.h"
 
-#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/LazyValueInfo.h"
@@ -186,91 +186,6 @@ public:
   }
 };
 
-/// The SCEV of a scalar expression of the graph, or null if its operand
-/// types do not fit what ScalarEvolution builds.
-const SCEV *getSCEV(ScalarEvolution &SE, const MAIRScalarExpr &Expr) {
-  using Kind = MAIRScalarExpr::Kind;
-  Type *Ty = Expr.getType();
-  switch (Expr.getKind()) {
-  case Kind::Constant:
-    return SE.getConstant(Expr.getConstant());
-  case Kind::LLVMValue: {
-    Value *V = const_cast<Value *>(Expr.getLLVMValue());
-    if (!V->getType()->isIntegerTy() && !V->getType()->isPointerTy())
-      return nullptr;
-    return SE.getSCEV(V);
-  }
-  default:
-    break;
-  }
-
-  SmallVector<const SCEV *, 2> Operands;
-  for (const MAIRScalarExpr &Operand : Expr.operands()) {
-    const SCEV *S = getSCEV(SE, Operand);
-    if (!S)
-      return nullptr;
-    Operands.push_back(S);
-  }
-  auto AllOfType = [&](Type *T) {
-    return all_of(Operands, [&](const SCEV *S) { return S->getType() == T; });
-  };
-  switch (Expr.getKind()) {
-  case Kind::Truncate:
-  case Kind::ZeroExtend:
-  case Kind::SignExtend: {
-    if (Operands.size() != 1 || !Ty->isIntegerTy() ||
-        !Operands.front()->getType()->isIntegerTy())
-      return nullptr;
-    unsigned From = SE.getTypeSizeInBits(Operands.front()->getType());
-    unsigned To = SE.getTypeSizeInBits(Ty);
-    if (Expr.getKind() == Kind::Truncate)
-      return From > To ? SE.getTruncateExpr(Operands.front(), Ty) : nullptr;
-    if (From >= To)
-      return nullptr;
-    return Expr.getKind() == Kind::ZeroExtend
-               ? SE.getZeroExtendExpr(Operands.front(), Ty)
-               : SE.getSignExtendExpr(Operands.front(), Ty);
-  }
-  case Kind::Add:
-    if (Operands.size() != 2)
-      return nullptr;
-    if (Ty->isPointerTy()) {
-      // A pointer plus an offset of its index width.
-      if (Operands[0]->getType()->isPointerTy() ==
-          Operands[1]->getType()->isPointerTy())
-        return nullptr;
-      const SCEV *Pointer =
-          Operands[0]->getType()->isPointerTy() ? Operands[0] : Operands[1];
-      const SCEV *Offset = Pointer == Operands[0] ? Operands[1] : Operands[0];
-      if (Offset->getType() != SE.getEffectiveSCEVType(Pointer->getType()))
-        return nullptr;
-      return SE.getAddExpr(Pointer, Offset);
-    }
-    return AllOfType(Ty) ? SE.getAddExpr(Operands[0], Operands[1]) : nullptr;
-  default:
-    break;
-  }
-
-  if (Operands.size() != 2 || !Ty->isIntegerTy() || !AllOfType(Ty))
-    return nullptr;
-  switch (Expr.getKind()) {
-  case Kind::Mul:
-    return SE.getMulExpr(Operands[0], Operands[1]);
-  case Kind::UDiv:
-    return SE.getUDivExpr(Operands[0], Operands[1]);
-  case Kind::SMin:
-    return SE.getSMinExpr(Operands[0], Operands[1]);
-  case Kind::UMin:
-    return SE.getUMinExpr(Operands[0], Operands[1]);
-  case Kind::SMax:
-    return SE.getSMaxExpr(Operands[0], Operands[1]);
-  case Kind::UMax:
-    return SE.getUMaxExpr(Operands[0], Operands[1]);
-  default:
-    return nullptr;
-  }
-}
-
 /// The byte offset of \p Address from \p Base, or null.
 const SCEV *getOffsetFrom(ScalarEvolution &SE, const SCEV *Address,
                           const Value &Base) {
@@ -321,7 +236,7 @@ bool isWithinObject(const Observation &Obs, uint64_t ObjectSize,
       return false;
     const SCEV *Size = nullptr;
     if (Region->hasSizeExpr())
-      Size = getSCEV(SE, Region->getSizeExpr());
+      Size = getSCEVOf(Region->getSizeExpr(), SE);
     else if (Region->getSize().isConstant())
       Size = SE.getConstant(Offset->getType(), Region->getSize().getConstant());
     else if (Region->getSize().isSymbol() &&
@@ -343,10 +258,10 @@ bool isWithinObject(const Observation &Obs, uint64_t ObjectSize,
 
   if (const PeriodicRegion *Region = Obs.getPeriodicRegion()) {
     const SCEV *Start =
-        getOffsetFrom(SE, getSCEV(SE, Region->getStart()), Base);
-    const SCEV *Stride = getSCEV(SE, Region->getStride());
-    const SCEV *Size = getSCEV(SE, Region->getAccessSize());
-    const SCEV *Trips = getSCEV(SE, Region->getTripCount());
+        getOffsetFrom(SE, getSCEVOf(Region->getStart(), SE), Base);
+    const SCEV *Stride = getSCEVOf(Region->getStride(), SE);
+    const SCEV *Size = getSCEVOf(Region->getAccessSize(), SE);
+    const SCEV *Trips = getSCEVOf(Region->getTripCount(), SE);
     if (!Start || !Stride || !Size || !Trips ||
         !Stride->getType()->isIntegerTy() || !Size->getType()->isIntegerTy() ||
         !Trips->getType()->isIntegerTy())
@@ -394,11 +309,11 @@ ObjectBoundsEliminationPass::run(MAIRGraph &G, MAIRGraphAnalysisManager &AM) {
   ScalarEvolution &SE = Loops.getSE();
   LazyLVI LVI(*G.getMutableFunction(), Loops.getAssumptionCache());
 
-  SmallVector<Observation *, 8> Eliminated;
+  unsigned NumEliminated = 0;
   for (ProgramPoint &PP : G) {
     Instruction &Context = const_cast<Instruction &>(PP.getAnchor());
     const Loop *ContextLoop = G.getLoopInfo().getLoopFor(Context.getParent());
-    for (Observation &Obs : PP) {
+    for (Observation &Obs : make_early_inc_range(PP)) {
       if (!Obs.isDeletable() || !Obs.getBase())
         continue;
       std::optional<uint64_t> ObjectSize =
@@ -408,17 +323,16 @@ ObjectBoundsEliminationPass::run(MAIRGraph &G, MAIRGraphAnalysisManager &AM) {
       BoundsProver Prover(SE, LVI, Context, ContextLoop);
       if (!isWithinObject(Obs, *ObjectSize, SE, Prover))
         continue;
-      Eliminated.push_back(&Obs);
       MAIRStatScope::add(Prover.usedLVI() ? MAIRStatField::Lvi
                                           : MAIRStatField::Scev);
+      Obs.eraseFromParent();
+      ++NumEliminated;
     }
   }
 
-  for (Observation *Obs : Eliminated)
-    Obs->eraseFromParent();
-  NumEliminatedObservations += Eliminated.size();
-  MAIRStatScope::add(MAIRStatField::Eliminated, Eliminated.size());
-  return Eliminated.empty() ? PreservedAnalyses::all()
+  NumEliminatedObservations += NumEliminated;
+  MAIRStatScope::add(MAIRStatField::Eliminated, NumEliminated);
+  return NumEliminated == 0 ? PreservedAnalyses::all()
                             : PreservedAnalyses::none();
 }
 

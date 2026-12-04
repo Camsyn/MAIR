@@ -102,4 +102,17 @@ public:
   Result run(MAIRGraph &G, MAIRGraphAnalysisManager &AM);
 };
 
+/// The SCEV of \p Expr, or null if a leaf has none or the operand types do
+/// not fit what ScalarEvolution builds.
+const llvm::SCEV *getSCEVOf(const MAIRScalarExpr &Expr,
+                            llvm::ScalarEvolution &SE);
+
+inline llvm::ScalarEvolution *getOptionalSE(MAIRGraph &G,
+                                            MAIRGraphAnalysisManager &AM) {
+  if (!AM.isPassRegistered<LoopAnalysis>())
+    return nullptr;
+  MAIRLoopInfo &Loops = AM.getResult<LoopAnalysis>(G);
+  return Loops.isAvailable() ? &Loops.getSE() : nullptr;
+}
+
 } // namespace mair

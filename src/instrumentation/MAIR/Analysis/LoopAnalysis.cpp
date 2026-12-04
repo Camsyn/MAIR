@@ -48,20 +48,18 @@ bool MAIRLoopInfo::executesOncePerRelevantIteration(const ProgramPoint &PP,
   if (!isAvailable() || !PP.hasAlwaysGuard() || !PP.getSite().isAnchored())
     return false;
 
+  const BasicBlock *SiteBlock = PP.getBasicBlock();
+  BasicBlock *Latch = L.getLoopLatch();
+  if (!SiteBlock || !Latch || LI->getLoopFor(SiteBlock) != &L ||
+      !DT->dominates(SiteBlock, Latch))
+    return false;
+
   // An internal irreducible cycle can revisit a dominated program point more
   // than once during one natural-loop iteration. This check belongs to
   // execution counting.
   LoopBlocksRPO RPOT(const_cast<Loop *>(&L));
   RPOT.perform(LI);
-  if (containsIrreducibleCFG<const BasicBlock *>(RPOT, *LI))
-    return false;
-
-  const BasicBlock *SiteBlock = PP.getBasicBlock();
-  BasicBlock *Latch = L.getLoopLatch();
-  if (!SiteBlock || !Latch || LI->getLoopFor(SiteBlock) != &L)
-    return false;
-
-  return DT->dominates(SiteBlock, Latch);
+  return !containsIrreducibleCFG<const BasicBlock *>(RPOT, *LI);
 }
 
 // Both counts are one bit wider than the backedge-taken count, so the trip
@@ -415,6 +413,72 @@ LoopAnalysis::Result LoopAnalysis::run(MAIRGraph &G,
   if (!FAM)
     return MAIRLoopInfo();
   return MAIRLoopInfo(G, *FAM);
+}
+
+const SCEV *getSCEVOf(const MAIRScalarExpr &Expr, ScalarEvolution &SE) {
+  using Kind = MAIRScalarExpr::Kind;
+  if (!Expr.isValid())
+    return nullptr;
+  Type *Ty = Expr.getType();
+  switch (Expr.getKind()) {
+  case Kind::Constant:
+    return SE.getConstant(Expr.getConstant());
+  case Kind::LLVMValue: {
+    auto *V = const_cast<Value *>(Expr.getLLVMValue());
+    return V && SE.isSCEVable(V->getType()) ? SE.getSCEV(V) : nullptr;
+  }
+  case Kind::Truncate:
+  case Kind::ZeroExtend:
+  case Kind::SignExtend: {
+    if (Expr.operands().size() != 1)
+      return nullptr;
+    const SCEV *Operand = getSCEVOf(Expr.operands().front(), SE);
+    if (!Operand || !Operand->getType()->isIntegerTy() || !Ty->isIntegerTy())
+      return nullptr;
+    unsigned From = Operand->getType()->getIntegerBitWidth();
+    unsigned To = Ty->getIntegerBitWidth();
+    if (Expr.getKind() == Kind::Truncate)
+      return To < From ? SE.getTruncateExpr(Operand, Ty) : nullptr;
+    if (To <= From)
+      return nullptr;
+    return Expr.getKind() == Kind::ZeroExtend
+               ? SE.getZeroExtendExpr(Operand, Ty)
+               : SE.getSignExtendExpr(Operand, Ty);
+  }
+  default:
+    break;
+  }
+  if (Expr.operands().size() != 2)
+    return nullptr;
+  const SCEV *LHS = getSCEVOf(Expr.operands()[0], SE);
+  const SCEV *RHS = getSCEVOf(Expr.operands()[1], SE);
+  if (!LHS || !RHS)
+    return nullptr;
+  // A pointer add is a pointer plus an integer offset (MAIRVerifier).
+  if (Expr.getKind() == Kind::Add && Ty->isPointerTy())
+    return LHS->getType() == Ty && RHS->getType() == SE.getEffectiveSCEVType(Ty)
+               ? SE.getAddExpr(LHS, RHS)
+               : nullptr;
+  if (!Ty->isIntegerTy() || LHS->getType() != Ty || RHS->getType() != Ty)
+    return nullptr;
+  switch (Expr.getKind()) {
+  case Kind::Add:
+    return SE.getAddExpr(LHS, RHS);
+  case Kind::Mul:
+    return SE.getMulExpr(LHS, RHS);
+  case Kind::UDiv:
+    return SE.getUDivExpr(LHS, RHS);
+  case Kind::SMin:
+    return SE.getSMinExpr(LHS, RHS);
+  case Kind::UMin:
+    return SE.getUMinExpr(LHS, RHS);
+  case Kind::SMax:
+    return SE.getSMaxExpr(LHS, RHS);
+  case Kind::UMax:
+    return SE.getUMaxExpr(LHS, RHS);
+  default:
+    return nullptr;
+  }
 }
 
 } // namespace mair

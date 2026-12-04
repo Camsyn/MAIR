@@ -27,8 +27,7 @@ namespace {
 bool isRegionAvailableAt(const AbstractAccess &Region,
                          const ProgramPointSite &Site,
                          const MAIRLoopInfo &Loops) {
-  return Region.getBase() &&
-         Loops.isValueAvailableAt(*Region.getBase(), Site) &&
+  return Loops.isValueAvailableAt(*Region.getBase(), Site) &&
          Loops.isValueAvailableAt(Region.getOffset(), Site) &&
          (Region.hasSizeExpr()
               ? Loops.isValueAvailableAt(Region.getSizeExpr(), Site)
@@ -78,19 +77,21 @@ std::optional<InvariantMotionPlan> findInvariantMotion(MAIRLoopInfo &Loops,
                                                        ProgramPoint &Source,
                                                        Observation &Obs,
                                                        const Loop &L) {
+  // 1. Require a movable loop-invariant contiguous observation.
   if (!Obs.isMovable() || Source.getParent()->blocksLoopMotion(Obs))
     return std::nullopt;
   const AbstractAccess *Region = Obs.getContiguousRegion();
   if (!Region || !Loops.isLoopInvariant(Obs, L))
     return std::nullopt;
 
+  // 2. Prefer hoisting unconditionally to the loop preheader.
   ProgramPoint *Preheader = Loops.getPreheaderExit(L);
-  if (Preheader && Preheader != &Source &&
-      Loops.canHoistToPreheader(Source, L) &&
+  if (Preheader && Loops.canHoistToPreheader(Source, L) &&
       isRegionAvailableAt(*Region, Preheader->getSite(), Loops))
     return InvariantMotionPlan{Preheader, std::nullopt, AlwaysGuard{},
                                InvariantMotionKind::Preheader};
 
+  // 3. Otherwise sink to the unique loop exit under an execution guard.
   std::optional<ProgramPointSite> TargetSite = Loops.getExitSite(L);
   if (!TargetSite || !Loops.canSinkToExit(Source, L))
     return std::nullopt;
@@ -114,7 +115,7 @@ std::optional<MAIRStatField> classifyRejection(const MAIRGraph &G,
                                                const ProgramPoint &Source,
                                                const Observation &Obs,
                                                const Loop &L) {
-  if (!Obs.getContiguousRegion() || !Loops.isLoopInvariant(Obs, L))
+  if (!Loops.isLoopInvariant(Obs, L))
     return std::nullopt;
   if (!Obs.isMovable())
     return MAIRStatField::RejectOther;
@@ -166,8 +167,7 @@ LoopInvariantObservationMotionPass::run(MAIRGraph &G,
     if (PP.isEdgeSite() || !PP.hasAlwaysGuard()) {
       if (mairStatsEnabled() && !PP.isEdgeSite())
         for (Observation &Obs : PP)
-          if (Obs.getContiguousRegion() &&
-              Loops.isLoopInvariant(Obs, *ScopedLoop))
+          if (Loops.isLoopInvariant(Obs, *ScopedLoop))
             MAIRStatScope::add(MAIRStatField::RejectConditional);
       continue;
     }

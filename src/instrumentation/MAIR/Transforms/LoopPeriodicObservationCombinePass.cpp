@@ -8,7 +8,6 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CheckedArithmetic.h"
 
@@ -364,73 +363,6 @@ const SCEV *getUnsignedProduct(ScalarEvolution &SE,
       Operands.push_back(SE.getNoopOrZeroExtend(Factor, ProductTy));
   }
   return SE.getMulExpr(Operands);
-}
-
-/// The SCEV of \p Expr, or null if a leaf has none or the operand types do
-/// not fit. The leaves are LLVM values, so an expression the inner loop
-/// left in terms of an outer induction comes back as the outer recurrence.
-const SCEV *getSCEVOf(const MAIRScalarExpr &Expr, ScalarEvolution &SE) {
-  using Kind = MAIRScalarExpr::Kind;
-  if (!Expr.isValid())
-    return nullptr;
-  Type *Ty = Expr.getType();
-  switch (Expr.getKind()) {
-  case Kind::Constant:
-    return SE.getConstant(Expr.getConstant());
-  case Kind::LLVMValue: {
-    auto *V = const_cast<Value *>(Expr.getLLVMValue());
-    return V && SE.isSCEVable(V->getType()) ? SE.getSCEV(V) : nullptr;
-  }
-  case Kind::Truncate:
-  case Kind::ZeroExtend:
-  case Kind::SignExtend: {
-    const SCEV *Operand = getSCEVOf(Expr.operands().front(), SE);
-    if (!Operand || !Operand->getType()->isIntegerTy() || !Ty->isIntegerTy())
-      return nullptr;
-    unsigned From = Operand->getType()->getIntegerBitWidth();
-    unsigned To = Ty->getIntegerBitWidth();
-    if (Expr.getKind() == Kind::Truncate)
-      return To < From ? SE.getTruncateExpr(Operand, Ty) : nullptr;
-    if (To <= From)
-      return nullptr;
-    return Expr.getKind() == Kind::ZeroExtend
-               ? SE.getZeroExtendExpr(Operand, Ty)
-               : SE.getSignExtendExpr(Operand, Ty);
-  }
-  default:
-    break;
-  }
-  if (Expr.operands().size() != 2)
-    return nullptr;
-  const SCEV *LHS = getSCEVOf(Expr.operands()[0], SE);
-  const SCEV *RHS = getSCEVOf(Expr.operands()[1], SE);
-  if (!LHS || !RHS)
-    return nullptr;
-  // A pointer add is a pointer plus an integer offset (MAIRVerifier).
-  if (Expr.getKind() == Kind::Add && Ty->isPointerTy())
-    return LHS->getType() == Ty && RHS->getType() == SE.getEffectiveSCEVType(Ty)
-               ? SE.getAddExpr(LHS, RHS)
-               : nullptr;
-  if (!Ty->isIntegerTy() || LHS->getType() != Ty || RHS->getType() != Ty)
-    return nullptr;
-  switch (Expr.getKind()) {
-  case Kind::Add:
-    return SE.getAddExpr(LHS, RHS);
-  case Kind::Mul:
-    return SE.getMulExpr(LHS, RHS);
-  case Kind::UDiv:
-    return SE.getUDivExpr(LHS, RHS);
-  case Kind::SMin:
-    return SE.getSMinExpr(LHS, RHS);
-  case Kind::UMin:
-    return SE.getUMinExpr(LHS, RHS);
-  case Kind::SMax:
-    return SE.getSMaxExpr(LHS, RHS);
-  case Kind::UMax:
-    return SE.getUMaxExpr(LHS, RHS);
-  default:
-    return nullptr;
-  }
 }
 
 /// The start of a periodic region as a MAIR expression. A start that moves
@@ -790,13 +722,12 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
                                                 MAIRLoopInfo &Loops,
                                                 ProgramPoint &PP,
                                                 Observation &Obs) {
+  // 1. Validate the candidate region and its per-trip access size.
   const AbstractAccess *Location = Obs.getContiguousRegion();
   const PeriodicRegion *Periodic = Obs.getPeriodicRegion();
-  const Value *Base = Location   ? Location->getBase()
-                      : Periodic ? Periodic->getBase()
-                                 : nullptr;
-  if (!Obs.isMovable() || !Base || Obs.getInstructions().empty() ||
-      G.blocksLoopMotion(Obs))
+  const Value *Base = Obs.getBase();
+  if ((!Location && !Periodic) || !Obs.isMovable() || !Base ||
+      Obs.getInstructions().empty() || G.blocksLoopMotion(Obs))
     return std::nullopt;
   // A region an inner loop summarized: a range whose size is an expression,
   // or a periodic region. Both are folded only into a range (buildNested*).
@@ -806,20 +737,20 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
     return std::nullopt;
   const uint64_t AccessSize = IsNested ? 0 : Location->getSize().getConstant();
 
-  // Peel one affine AddRec of this loop. A range produced by an inner loop
-  // keeps the outer induction as its start, so the address SCEV — not the
-  // original inner pointer — is the recurrence of the parent loop. So is the
-  // start of a periodic region.
+  // 2. Peel an affine recurrence or narrow wrapping index of this loop. A
+  // range produced by an inner loop keeps the outer induction as its start, so
+  // the address SCEV — not the original inner pointer — is the recurrence of
+  // the parent loop. So is the start of a periodic region.
+  const Loop &RelevantLoop = *G.getLoop();
   ScalarEvolution &SE = Loops.getSE();
+  const SCEV *Address = Periodic
+                            ? getSCEVOf(Periodic->getStart(), SE)
+                            : Location->getAddressSCEV(
+                                  SE, AbstractAccess::ZeroOffsetBase::Analyzed);
   const SCEVAddRecExpr *Recurrence = nullptr;
-  if (const SCEV *Address =
-          Periodic ? getSCEVOf(Periodic->getStart(), SE)
-                   : Location->getAddressSCEV(
-                         SE, AbstractAccess::ZeroOffsetBase::Analyzed)) {
-    if (const auto *AddRec = dyn_cast<SCEVAddRecExpr>(Address))
-      if (AddRec->isAffine() && AddRec->getLoop() == G.getLoop())
-        Recurrence = AddRec;
-  }
+  if (const auto *AddRec = dyn_cast_or_null<SCEVAddRecExpr>(Address))
+    if (AddRec->isAffine() && AddRec->getLoop() == &RelevantLoop)
+      Recurrence = AddRec;
   // Otherwise the address may be a narrow index of this loop, resolved once
   // the count is known.
   std::optional<NarrowIndex> Narrow;
@@ -838,15 +769,12 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
       Recurrence = Candidate;
     }
     if (!Recurrence)
-      Narrow =
-          matchNarrowIndex(Location->getAddressSCEV(
-                               SE, AbstractAccess::ZeroOffsetBase::Analyzed),
-                           *G.getLoop(), SE);
+      Narrow = matchNarrowIndex(Address, RelevantLoop, SE);
   }
-  if (!Narrow && (!Recurrence || Recurrence->getLoop() != G.getLoop()))
+  if (!Narrow && (!Recurrence || Recurrence->getLoop() != &RelevantLoop))
     return std::nullopt;
 
-  const Loop &RelevantLoop = *G.getLoop();
+  // 3. Resolve the unique exit target and the exact or exit-value trip count.
   std::optional<ProgramPointSite> TargetSite = Loops.getExitSite(RelevantLoop);
   if (!TargetSite || !Loops.canSinkToExit(PP, RelevantLoop) ||
       !Loops.isValueAvailableAt(*Base, *TargetSite))
@@ -873,10 +801,9 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
     std::tie(Recurrence, ExecutionCount) = *Resolved;
   }
 
-  MemoryRegion Aggregate;
-  // A constant recurrence that fits the contiguous MAIR abstraction keeps the
-  // compact range form. Everything else must survive as an explicit periodic
+  // 4. Build the aggregate as a contiguous range or an explicit periodic
   // region with no later dependence on LLVM SCEV objects.
+  MemoryRegion Aggregate;
   if (IsNested) {
     std::optional<AbstractAccess> Range =
         Periodic ? buildNestedPeriodicAggregate(*G.getParent(), Obs, *Periodic,
@@ -1000,10 +927,10 @@ std::optional<MAIRStatField> classifyRejection(MAIRGraph &G,
     return MAIRStatField::RejectConditional;
   if (!L.getExitingBlock() || !L.getUniqueExitBlock())
     return MAIRStatField::RejectMultiExit;
-  std::optional<ProgramPointSite> Site = Loops.getExitSite(L);
   const SCEV *Count = Loops.getExactExecutionCountSCEV(PP, L);
-  if (!Count && Site)
-    Count = Loops.getExitValueExecutionCountSCEV(PP, L, *Site);
+  if (!Count)
+    if (std::optional<ProgramPointSite> Site = Loops.getExitSite(L))
+      Count = Loops.getExitValueExecutionCountSCEV(PP, L, *Site);
   if (!Count)
     return MAIRStatField::RejectNoCount;
   if (Narrow && !resolveNarrowIndex(*Narrow, Count, L, SE))

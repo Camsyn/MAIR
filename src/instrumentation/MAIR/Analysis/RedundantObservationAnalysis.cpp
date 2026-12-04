@@ -163,6 +163,7 @@ bool canPropagate(const MAIRGraph &G, const ProgramPoint &From,
 RedundantObservationInfo
 RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
   RedundantObservationInfo Result;
+  // 1. Assign a dense index to every program point in the scope.
   const unsigned NumPoints = G.size();
   unsigned Index = 0;
   Result.Points.reserve(NumPoints);
@@ -171,6 +172,7 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
     Result.Points.push_back(&PP);
   }
 
+  // 2. Record witness-eligible sources and reverse enabled coverage edges.
   Result.IsSource.resize(NumPoints);
   Result.Predecessors.resize(NumPoints);
   Index = 0;
@@ -201,6 +203,7 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
     ++Index;
   }
 
+  // 3. Compute per-relation source reachability for coverable observations.
   for (const ProgramPoint &PP : G)
     for (const Observation &Obs : PP) {
       if (!mayBeCovered(Obs))
@@ -218,6 +221,7 @@ RedundantObservationInfo::computeReachability(
     uint64_t Closed, const BarrierRestriction &Restriction) const {
   Reachability Reach;
   const unsigned NumPoints = Points.size();
+  // 1. Build the reversed graph of edges open under this relation.
   // The extra node precedes every program point in the reversed graph, so
   // one traversal from it visits all of them.
   std::vector<ReachNode> Nodes(NumPoints + 1);
@@ -229,6 +233,7 @@ RedundantObservationInfo::computeReachability(
     Root.Preds.push_back(&Nodes[Point]);
   }
 
+  // 2. Condense strongly connected components and propagate reaching sources.
   // Components of the reversed graph come out with predecessors first, so
   // the set of every predecessor outside a component is final when read.
   Reach.ComponentOf.assign(NumPoints, 0);

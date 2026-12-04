@@ -180,23 +180,24 @@ int main(int argc, char **argv) {
   SmallVector<MAIRGraph, 8> Graphs;
   // One tracker numbers the unnamed values of all dumped functions.
   ModuleSlotTracker MST(M.get(), /*ShouldInitializeAllMetadata=*/false);
+  MAIROptimizationConfig Config =
+      MAIROptimizationConfig::generic(DistinguishVolatile);
+  if (TrustConstantGlobals)
+    Config.setTrustedObjectSize(getConstantGlobalSize);
+  const bool HasPipeline = Og || O1 || O3 || !PassPipeline.empty();
   for (Function &F : *M) {
     if (F.isDeclaration())
       continue;
 
     normalizeMAIRLoops(F, FAM);
-    MAIROptimizationConfig Config =
-        MAIROptimizationConfig::generic(DistinguishVolatile);
-    if (TrustConstantGlobals)
-      Config.setTrustedObjectSize(getConstantGlobalSize);
-    MAIRGraph Graph = MAIRGraph::build<DefaultBarrierTrait>(F, FAM, Config);
+    MAIRGraph Graph = MAIRGraph::build(F, FAM, Config);
     if (!Graph.verify(&errs())) {
       errs() << "invalid MAIRGraph for function " << F.getName() << "\n";
       Graph.print(errs());
       return 1;
     }
 
-    if (Og || O1 || O3 || !PassPipeline.empty()) {
+    if (HasPipeline) {
       GPM.run(Graph, GAM);
       if (!Graph.verify(&errs())) {
         errs() << "invalid MAIRGraph after pass pipeline for function "

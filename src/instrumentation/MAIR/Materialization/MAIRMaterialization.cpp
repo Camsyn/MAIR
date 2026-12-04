@@ -390,7 +390,8 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
         "instantiate requires a graph built from a mutable Function");
   Function &F = *MutableF;
 
-  // Preflight owns its analysis snapshots and finishes before any IR mutation.
+  // 1. Preflight-validate the graph and build a read-only materialization
+  // plan before any IR mutation.
   DominatorTree DT(F);
   LoopInfo LI(DT);
   Expected<MAIRMaterializationPlan> PlanOrErr =
@@ -417,6 +418,7 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
   MAIRInstantiationResult Result;
   BackedgeCounters Counters(DT);
 
+  // 2. Split critical loop-exit edges required by edge program points.
   for (const MaterializationUnit &Unit : Plan.units()) {
     if (!Unit.Site.isEdge())
       continue;
@@ -438,6 +440,8 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
     Result.CFGChanged = true;
   }
 
+  // 3. Materialize execution guards and lower observation operands before the
+  // first backend emit.
   for (const MaterializationUnit &Unit : Plan.units()) {
     Instruction *Cursor = nullptr;
     if (Unit.Site.isEdge()) {
@@ -474,6 +478,7 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
     Pending.push_back({&Unit, InsertPt, IsGuarded, std::move(Lowered)});
   }
 
+  // 4. Emit backend checks at each prepared insertion cursor.
   for (const PendingProgramPoint &Point : Pending) {
     IRBuilder<> Builder(Point.Cursor);
     MaterializedProgramPoint PP{Point.Unit->Source, Point.Unit->Site.getKind(),
@@ -482,8 +487,8 @@ MAIRGraph::instantiate(FunctionAnalysisManager &FAM,
     ++Result.LoweredProgramPoints;
   }
 
-  // Ask MAIRPostOptPass to clean up what was lowered, starting with mem2reg
-  // if the lowering left a stack slot it can promote.
+  // 5. Tag lowered functions for MAIRPostOptPass cleanup (starting with
+  // mem2reg if lowering left a promotable stack slot) and consume the graph.
   if (Result.LoweredProgramPoints) {
     bool NeedsMem2Reg = any_of(F.getEntryBlock(), [&](const Instruction &I) {
       const auto *AI = dyn_cast<AllocaInst>(&I);
@@ -511,10 +516,10 @@ namespace {
 std::optional<MAIRStatField> classifyNativeObservation(const Observation &Obs) {
   if (Obs.getInstructions().size() > 1)
     return MAIRStatField::Multi;
-  if (!Obs.hasConcreteRange() || !Obs.isContiguous())
+  if (!Obs.hasConcreteRange())
     return MAIRStatField::Symbolic;
   const Instruction *Source = Obs.getInstruction();
-  if (Source && isa<LoadInst, StoreInst>(Source) &&
+  if (isa_and_nonnull<LoadInst, StoreInst>(Source) &&
       getLoadStoreType(Source)->isVectorTy())
     return MAIRStatField::Vector;
   return std::nullopt;
@@ -539,17 +544,20 @@ MAIRObservationSelection selectMaterializableObservations(
     const MAIRGraph &Graph,
     const SmallPtrSetImpl<const Instruction *> &ModeledSources,
     function_ref<bool(const Observation &)> CanInstrument) {
+  const auto Points = Graph.allProgramPoints();
   MAIRStatScope Scope("select", /*Ordinal=*/0, Graph, NumSelectionInputs, [&] {
     uint64_t N = 0;
-    for (const ProgramPoint *Point : Graph.allProgramPoints())
+    for (const ProgramPoint *Point : Points)
       N += count_if(*Point,
                     [](const Observation &Obs) { return !Obs.isCallLike(); });
     return N;
   });
 
+  // 1. Partition non-call observations into initial candidates and native
+  // fallbacks.
   SmallVector<const Observation *, 32> Candidates;
   SmallPtrSet<const Instruction *, 32> NativeSources;
-  for (const ProgramPoint *Point : Graph.allProgramPoints()) {
+  for (const ProgramPoint *Point : Points) {
     for (const Observation &Obs : *Point) {
       if (Obs.isCallLike())
         continue;
@@ -563,8 +571,8 @@ MAIRObservationSelection selectMaterializableObservations(
       NativeSources.insert_range(Obs.getInstructions());
     }
   }
-  // A candidate that shares a source with a fallback falls back too, and its
-  // other sources join the fallback. Repeat until no candidate changes.
+  // 2. Cascade fallback across candidates that share a source with a fallback
+  // observation until fixed point.
   auto SharesNativeSource = [&](const Observation *Obs) {
     return any_of(Obs->getInstructions(), [&](const Instruction *I) {
       return NativeSources.contains(I);
@@ -582,6 +590,8 @@ MAIRObservationSelection selectMaterializableObservations(
       Changed = true;
     }
   }
+  // 3. Finalize selected observations and the sources exclusively owned by
+  // MAIR.
   MAIRObservationSelection Result;
   for (const Observation *Obs : Candidates)
     if (Obs)

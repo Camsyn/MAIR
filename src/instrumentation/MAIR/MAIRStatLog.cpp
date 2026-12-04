@@ -2,9 +2,7 @@
 
 #include "MAIR/MAIR.h"
 
-#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/StringMap.h"
 #include "llvm/IR/ValueMap.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Format.h"
@@ -42,23 +40,19 @@ struct Visit {
 };
 
 std::string Pipeline;
-// The visits of each function, in first-visit order.
-std::vector<std::vector<Visit>> Functions;
+// Totals per pass label, in first-visit order across functions.
+std::vector<Visit> Visits;
+uint64_t NumFunctions = 0;
 
-// A replacement need not be a Function and must not inherit its visits.
+// A replacement need not be a Function and must not merge distinct functions.
 struct FunctionIndexConfig : ValueMapConfig<const Value *> {
   enum { FollowRAUW = false };
 };
-ValueMap<const Value *, unsigned, FunctionIndexConfig> FunctionIndex(0);
+ValueMap<const Value *, bool, FunctionIndexConfig> SeenFunctions(0);
 
-struct ActiveVisit {
-  unsigned Function = 0;
-  unsigned Visit = 0;
-};
+std::optional<unsigned> Current;
 
-std::optional<ActiveVisit> Current;
-
-unsigned findVisit(std::vector<Visit> &Visits, StringRef Pass) {
+unsigned findVisit(StringRef Pass) {
   for (unsigned Index = 0; Index < Visits.size(); ++Index)
     if (Visits[Index].Pass == Pass)
       return Index;
@@ -82,26 +76,17 @@ void printLog() {
     return;
 
   errs() << "MAIR stats\n";
-  if (Functions.empty()) {
+  if (NumFunctions == 0) {
     errs() << "  none\n";
     return;
   }
   if (!Pipeline.empty())
     errs() << "  pipeline " << Pipeline << "\n";
-  errs() << "  functions " << Functions.size() << "\n";
+  errs() << "  functions " << NumFunctions << "\n";
   errs() << "  total\n";
 
-  MapVector<std::string, std::array<uint64_t, FieldCount>, StringMap<unsigned>>
-      Totals;
-  for (const std::vector<Visit> &Visits : Functions) {
-    for (const Visit &Item : Visits) {
-      auto &Sum = Totals[Item.Pass];
-      for (unsigned Index = 0; Index < FieldCount; ++Index)
-        Sum[Index] += Item.Counts[Index];
-    }
-  }
-  for (const auto &[Pass, Counts] : Totals)
-    printVisit(errs(), Pass, Counts);
+  for (const Visit &Item : Visits)
+    printVisit(errs(), Item.Pass, Item.Counts);
 }
 
 struct LogPrinter {
@@ -127,11 +112,9 @@ void MAIRStatScope::begin(StringRef Pass, unsigned Ordinal, const MAIRGraph &G,
   const Function *Func = G.getRoot().getFunction();
   std::string Label =
       Ordinal == 0 ? Pass.str() : (Pass + "#" + Twine(Ordinal)).str();
-  auto [It, Inserted] = FunctionIndex.insert({Func, Functions.size()});
-  if (Inserted)
-    Functions.emplace_back();
-  unsigned FnIndex = It->second;
-  Current = ActiveVisit{FnIndex, findVisit(Functions[FnIndex], Label)};
+  if (SeenFunctions.insert({Func, true}).second)
+    ++NumFunctions;
+  Current = findVisit(Label);
   add(MAIRStatField::In, NumInputs);
 }
 
@@ -141,8 +124,7 @@ void MAIRStatScope::add(MAIRStatField Field, uint64_t N) {
   if (!ClMAIRStats || N == 0)
     return;
   assert(Current && "MAIR stat update outside a pass");
-  Functions[Current->Function][Current->Visit]
-      .Counts[static_cast<unsigned>(Field)] += N;
+  Visits[*Current].Counts[static_cast<unsigned>(Field)] += N;
 }
 
 } // namespace mair

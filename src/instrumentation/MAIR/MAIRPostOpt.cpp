@@ -46,7 +46,7 @@ Expected<MAIRPostOptConfig> MAIRPostOptConfig::parse(StringRef Text) {
     auto Fail = [LineNo = Index + 1](const Twine &Message) {
       return createStringError("line " + Twine(LineNo) + ": " + Message);
     };
-    Line = Line.take_until([](char C) { return C == '#'; }).trim();
+    Line = Line.split('#').first.trim();
     if (Line.empty())
       continue;
     auto [Key, Rest] = Line.split('=');
@@ -130,6 +130,7 @@ static FunctionPassManager buildDefaultPipeline() {
 PreservedAnalyses MAIRPostOptPass::run(Module &M, ModuleAnalysisManager &AM) {
   bool Clean = Level != OptimizationLevel::O0 && ClPostOpt;
   FunctionPassManager Cleanup;
+  FunctionPassManager Mem2Reg;
   if (Clean) {
     if (!Config)
       Config = loadConfig();
@@ -141,11 +142,10 @@ PreservedAnalyses MAIRPostOptPass::run(Module &M, ModuleAnalysisManager &AM) {
       cantFail(parsePipeline(Cleanup, *Pipeline));
     else
       Cleanup = buildDefaultPipeline();
+    Mem2Reg.addPass(PromotePass());
   }
   FunctionAnalysisManager &FAM =
       AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
-  FunctionPassManager Mem2Reg;
-  Mem2Reg.addPass(PromotePass());
   bool Changed = false;
   for (Function &F : M) {
     Attribute Mark = F.getFnAttribute(MAIRPostOptAttr);

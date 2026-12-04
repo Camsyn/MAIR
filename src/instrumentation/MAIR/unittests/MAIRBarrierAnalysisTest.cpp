@@ -364,4 +364,66 @@ TEST(MAIRBarrierAnalysis, CausesAndFactsMatchPerFactSearch) {
   }
 }
 
+TEST(MAIRBarrierAnalysis, DirectCoveredBlockAndSharedDominatorTriangle) {
+  llvm::LLVMContext Ctx;
+  llvm::Module M("triangle", Ctx);
+  auto *VoidTy = llvm::Type::getVoidTy(Ctx);
+  auto *I1Ty = llvm::Type::getInt1Ty(Ctx);
+  auto *FnTy = llvm::FunctionType::get(VoidTy, {I1Ty, I1Ty}, false);
+  auto *F =
+      llvm::Function::Create(FnTy, llvm::Function::ExternalLinkage, "f", M);
+  llvm::FunctionCallee SyncFn =
+      M.getOrInsertFunction("sync", llvm::FunctionType::get(VoidTy, false));
+
+  auto *Entry = llvm::BasicBlock::Create(Ctx, "entry", F);
+  auto *C1 = llvm::BasicBlock::Create(Ctx, "c1", F);
+  auto *C2 = llvm::BasicBlock::Create(Ctx, "c2", F);
+  auto *SelfLoop = llvm::BasicBlock::Create(Ctx, "selfloop", F);
+  auto *Exit = llvm::BasicBlock::Create(Ctx, "exit", F);
+
+  // entry -> c1 -> c2 -> selfloop -> (selfloop | exit), plus entry -> c2.
+  // entry is IDom of both c1 and c2; c1 has only entry as predecessor, while
+  // c2 is also reached via c1 (which carries @sync).
+  llvm::IRBuilder<> B(Entry);
+  B.CreateCall(SyncFn);
+  B.CreateCondBr(F->getArg(0), C1, C2);
+
+  B.SetInsertPoint(C1);
+  B.CreateCall(SyncFn);
+  B.CreateBr(C2);
+
+  B.SetInsertPoint(C2);
+  B.CreateBr(SelfLoop);
+
+  B.SetInsertPoint(SelfLoop);
+  B.CreateCall(SyncFn);
+  B.CreateCondBr(F->getArg(1), SelfLoop, Exit);
+
+  B.SetInsertPoint(Exit);
+  B.CreateRetVoid();
+
+  ASSERT_FALSE(llvm::verifyFunction(*F, &llvm::errs()));
+  MAIRBarrierPolicy Policy{classifyNamedCall, nullptr, restrictsEveryObject};
+  MAIRBarrierSites Sites(*F, Policy);
+
+  const llvm::BasicBlock *Targets[] = {C1, C2, SelfLoop};
+  auto Fwd = Sites.paths(*Entry, Targets, /*Forward=*/true);
+  ASSERT_EQ(Fwd.size(), 3u);
+  EXPECT_TRUE(Fwd[0].isNone());
+  EXPECT_EQ(Fwd[1].getCauses(), BarrierCause::Sync);
+  EXPECT_EQ(Fwd[2].getCauses(), BarrierCause::Sync);
+
+  // SelfLoop's own barrier reaches SelfLoop around its backedge even when its
+  // immediate dominator C2 has no barriers.
+  const llvm::BasicBlock *LoopTarget[] = {SelfLoop};
+  auto LoopFwd = Sites.paths(*C2, LoopTarget, /*Forward=*/true);
+  EXPECT_EQ(LoopFwd[0].getCauses(), BarrierCause::Sync);
+
+  // Backward from C2: C1's only successor is C2, so no nonempty path in
+  // G - C2 leaves C1.
+  const llvm::BasicBlock *BwdTarget[] = {C1};
+  auto Bwd = Sites.paths(*C2, BwdTarget, /*Forward=*/false);
+  EXPECT_TRUE(Bwd[0].isNone());
+}
+
 } // namespace

@@ -1,6 +1,5 @@
 #include "MAIR/MAIRBarrierAnalysis.h"
 
-#include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -61,13 +60,17 @@ bool isSanitizerCoverageCallback(const CallBase &CB) {
   if (!Callee)
     return false;
   StringRef Name = Callee->getName();
-  return Name.starts_with("__sanitizer_cov_trace_") ||
-         Name.starts_with("__sanitizer_cov_load") ||
-         Name.starts_with("__sanitizer_cov_store");
+  if (!Name.starts_with("__sanitizer_cov_"))
+    return false;
+  StringRef Suffix = Name.drop_front(sizeof("__sanitizer_cov_") - 1);
+  return Suffix.starts_with("trace_") || Suffix.starts_with("load") ||
+         Suffix.starts_with("store");
 }
 
 BarrierCause classifyBarrier(const Instruction &I, SyncDirection Sync) {
   const auto *Call = dyn_cast<CallBase>(&I);
+  if (!Call && !I.isAtomic())
+    return BarrierCause::None;
   if (Call &&
       (isa<AnyMemIntrinsic>(Call) || isSanitizerCoverageCallback(*Call)))
     return BarrierCause::None;
@@ -207,47 +210,56 @@ MAIRBarrierSites::paths(const BasicBlock &Witness,
                         ArrayRef<const BasicBlock *> Covered,
                         bool Forward) const {
   SmallVector<BarrierSummary> Result(Covered.size());
-  if (Blocks.empty())
+  if (Blocks.empty() || Covered.empty())
     return Result;
 
   // 1. Find the region of blocks that reach any covered block without passing
-  // Witness.
+  // Witness, seeding the worklist directly with barrier-bearing blocks.
   SmallPtrSet<const BasicBlock *, 8> CoveredSet(llvm::from_range, Covered);
-  df_iterator_default_set<const BasicBlock *> Region;
-  Region.insert(&Witness);
-  auto Search = [&](auto Range) {
-    for (auto It = Range.begin(), End = Range.end(); It != End;) {
-      if (!CoveredSet.contains(*It) && inBlock(**It, Forward).isAlways())
-        It.skipChildren();
-      else
-        ++It;
-    }
+  SmallPtrSet<const BasicBlock *, 16> Region{&Witness};
+  SmallVector<const BasicBlock *, 16> SearchStack;
+  SmallVector<const BasicBlock *, 16> Worklist;
+  auto Enqueue = [&](const BasicBlock *BB) {
+    if (Region.insert(BB).second)
+      SearchStack.push_back(BB);
   };
   for (const BasicBlock *Block : Covered) {
-    if (Forward)
-      Search(inverse_depth_first_ext(Block, Region));
-    else
-      Search(depth_first_ext(Block, Region));
+    if (Block == &Witness)
+      continue;
+    // If every step into (forward) or out of (backward) Block goes directly to
+    // Witness, no nonempty path in G - Witness can end or start at Block.
+    bool OnlyStepsToWitness =
+        Forward
+            ? all_of(predecessors(Block),
+                     [&](const BasicBlock *Pred) { return Pred == &Witness; })
+            : all_of(successors(Block),
+                     [&](const BasicBlock *Succ) { return Succ == &Witness; });
+    if (!OnlyStepsToWitness)
+      Enqueue(Block);
   }
+  while (!SearchStack.empty()) {
+    const BasicBlock *BB = SearchStack.pop_back_val();
+    const BarrierSummary &Own = inBlock(*BB, Forward);
+    if (!Own.isNone())
+      Worklist.push_back(BB);
+    if (!CoveredSet.contains(BB) && Own.isAlways())
+      continue;
+    if (Forward)
+      for_each(predecessors(BB), Enqueue);
+    else
+      for_each(successors(BB), Enqueue);
+  }
+  if (Worklist.empty())
+    return Result;
 
   // 2. Propagate block barrier summaries within the region to a fixed point.
   // Reaching[B] holds the barriers that reach B by a nonempty path in R.
   // Sent[B] is what B has passed on, so that a block that runs again sends
   // only what it learned since.
-  DenseMap<const BasicBlock *, BarrierSummary> Reaching;
-  DenseMap<const BasicBlock *, BarrierSummary> Sent;
-  // Walk the region in the function's block order, so that the facts of a
-  // summary come out in the same order on every run.
-  SmallVector<const BasicBlock *, 32> Worklist;
-  for (const BasicBlock &BB : *Witness.getParent())
-    if (Region.contains(&BB) && &BB != &Witness &&
-        !inBlock(BB, Forward).isNone())
-      Worklist.push_back(&BB);
+  SmallDenseMap<const BasicBlock *, BarrierSummary, 16> Reaching;
+  SmallDenseMap<const BasicBlock *, BarrierSummary, 16> Sent;
   while (!Worklist.empty()) {
     const BasicBlock *Block = Worklist.pop_back_val();
-    // A block's own events come after anything that reached it in the forward
-    // direction, and before anything that follows it in the backward one, so
-    // in both cases its fact for a slot is the later one.
     BarrierSummary Out =
         BarrierSummary::combine(Reaching[Block], inBlock(*Block, Forward));
     BarrierSummary Delta = BarrierSummary::growth(Out, Sent[Block]);

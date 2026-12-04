@@ -100,10 +100,15 @@ const Value *findValueForSCEV(const SCEV *Expr, const Observation &Obs,
   for (const Argument &Arg : F->args())
     if (Matches(&Arg))
       return &Arg;
-  for (const BasicBlock &BB : *F)
+  const BasicBlock *SiteBB = Site.getAnchor().getParent();
+  const DominatorTree *DT = Loops.getDominatorTree();
+  for (const BasicBlock &BB : *F) {
+    if (DT && SiteBB && !DT->dominates(&BB, SiteBB))
+      continue;
     for (const Instruction &Insn : BB)
       if (Matches(&Insn))
         return &Insn;
+  }
   return nullptr;
 }
 

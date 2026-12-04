@@ -4,7 +4,6 @@
 #include "MAIR/Analysis/RedundantObservationAnalysis.h"
 #include "MAIR/MAIRStatLog.h"
 
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
@@ -149,6 +148,8 @@ unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE) {
   // them in the list order of the loop's graph, which follows the block
   // layout, not necessarily the order their sources run in.
   for (ProgramPoint &PP : G) {
+    if (PP.size() <= 1)
+      continue;
     // 1. Sort observations so containing concrete intervals precede covered
     // ones.
     PP.sort(compareForCoverage);
@@ -246,7 +247,9 @@ SmallVector<ProgramPoint *, 32> dominatedFirst(MAIRGraph &G) {
 
 unsigned doInterROE(MAIRGraph &G, const RedundantObservationInfo &Info,
                     ScalarEvolution *SE) {
-  DenseSet<const Observation *> ExcludedSources;
+  if (Info.getNumRelations() == 0)
+    return 0;
+  SmallPtrSet<const Observation *, 16> ExcludedSources;
   SmallVector<Observation *, 16> Redundant;
 
   // Query one post-intra data-flow snapshot while excluding observations
@@ -383,9 +386,19 @@ RedundantObservationEliminationPass::run(MAIRGraph &G,
     return MAIRStat::compute(G).getNumObservations();
   });
   // 1. Eliminate observations covered within the same program point. Scalar
-  // evolution proves constant distances between symbolic addresses and stays
-  // valid because the pass does not mutate LLVM IR.
-  ScalarEvolution *SE = getOptionalSE(G, AM);
+  // evolution proves constant distances between symbolic addresses and is
+  // queried only when a multi-use object has a non-concrete observation.
+  bool NeedsSE = false;
+  for (const ProgramPoint &PP : G) {
+    for (const Observation &Obs : PP)
+      if (!Obs.hasConcreteRange() && Obs.getMemoryObject().getNumUses() >= 2) {
+        NeedsSE = true;
+        break;
+      }
+    if (NeedsSE)
+      break;
+  }
+  ScalarEvolution *SE = NeedsSE ? getOptionalSE(G, AM) : nullptr;
   const unsigned NumEliminatedIntra = doIntraROE(G, SE);
 
   // 2. Recompute cross-block reachability on the post-intra graph and

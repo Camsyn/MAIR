@@ -231,6 +231,8 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
 }
 
 bool mergeLocations(ProgramPoint &PP, ScalarEvolution *SE) {
+  if (PP.size() <= 1)
+    return false;
   // 1. Sort observations by memory object, capability, level, and offset.
   PP.sort(compareForLocationMerge);
 
@@ -267,7 +269,19 @@ PreservedAnalyses LocationMergePass::run(MAIRGraph &G,
   MAIRStatScope Scope("locationmerge", Ordinal, G, NumInputObservations, [&] {
     return MAIRStat::compute(G).getNumObservations();
   });
-  ScalarEvolution *SE = getOptionalSE(G, AM);
+  bool NeedsSE = false;
+  for (const ProgramPoint &PP : G) {
+    if (PP.size() <= 1)
+      continue;
+    for (const Observation &Obs : PP)
+      if (Obs.isMergeable() && !Obs.hasConcreteRange()) {
+        NeedsSE = true;
+        break;
+      }
+    if (NeedsSE)
+      break;
+  }
+  ScalarEvolution *SE = NeedsSE ? getOptionalSE(G, AM) : nullptr;
   bool Changed = false;
   for (ProgramPoint &PP : G)
     Changed |= mergeLocations(PP, SE);

@@ -4,12 +4,12 @@
 
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/SparseBitVector.h"
 
-#include <map>
+#include <cstdint>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace mair {
@@ -26,10 +26,23 @@ namespace mair {
 /// reached by the same sources, so the sets are stored per component.
 class RedundantObservationInfo {
   struct Reachability {
+    unsigned WordsPerComponent = 0;
     std::vector<unsigned> ComponentOf;
-    std::vector<llvm::SparseBitVector<>> ReachingSources;
+    /// Contiguous bitset storage: component C owns
+    /// ReachingBits[C * WordsPerComponent .. (C + 1) * WordsPerComponent).
+    std::vector<uint64_t> ReachingBits;
     /// Per component, the number of observations in its reaching sources.
     std::vector<unsigned> NumReachingObservations;
+
+    const uint64_t *componentBits(unsigned Component) const {
+      return ReachingBits.data() +
+             static_cast<size_t>(Component) * WordsPerComponent;
+    }
+    bool reaches(unsigned Component, unsigned SourceIndex) const {
+      return (componentBits(Component)[SourceIndex >> 6] >>
+              (SourceIndex & 63)) &
+             1ULL;
+    }
   };
 
   /// An edge that may propagate coverage, reversed: it is stored at its
@@ -55,8 +68,9 @@ class RedundantObservationInfo {
   /// The barrier causes and facts on the enabled edges.
   BarrierCause EdgeCauses = BarrierCause::None;
   bool EdgeHasFacts = false;
-  std::map<RelationKey, Reachability> Relations;
+  llvm::SmallVector<std::pair<RelationKey, Reachability>, 2> Relations;
 
+  const Reachability *findRelation(const RelationKey &Key) const;
   uint64_t closedCycles(const Observation &Obs) const;
   BarrierRestriction restrictionOf(const Observation &Obs) const;
   RelationKey relationKey(const Observation &Obs) const;
@@ -71,9 +85,10 @@ public:
   /// an edge open to \p Obs is open to the witness too. A witness observes
   /// the same memory object, so the barriers \p Obs can cross are those the
   /// witness can cross.
-  bool isCovered(const Observation &Obs,
-                 const llvm::DenseSet<const Observation *> &ExcludedSources,
-                 llvm::ScalarEvolution *SE = nullptr) const;
+  bool
+  isCovered(const Observation &Obs,
+            const llvm::SmallPtrSetImpl<const Observation *> &ExcludedSources,
+            llvm::ScalarEvolution *SE = nullptr) const;
   size_t getNumRelations() const { return Relations.size(); }
 
 private:

@@ -1,7 +1,7 @@
 #include "MAIR/Analysis/RedundantObservationAnalysis.h"
 
-#include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
 
@@ -42,9 +42,17 @@ static bool mayBeCovered(const Observation &Obs) {
   return Obs.isDeletable() && Obs.getMemoryObject().getNumUses() >= 2;
 }
 
+const RedundantObservationInfo::Reachability *
+RedundantObservationInfo::findRelation(const RelationKey &Key) const {
+  for (const auto &[EntryKey, Reach] : Relations)
+    if (EntryKey == Key)
+      return &Reach;
+  return nullptr;
+}
+
 bool RedundantObservationInfo::isCovered(
     const Observation &Obs,
-    const DenseSet<const Observation *> &ExcludedSources,
+    const SmallPtrSetImpl<const Observation *> &ExcludedSources,
     ScalarEvolution *SE) const {
   if (!mayBeCovered(Obs))
     return false;
@@ -55,13 +63,12 @@ bool RedundantObservationInfo::isCovered(
   // not be closed in a cycle that Obs is open in.
   const RelationKey Key = relationKey(Obs);
   const uint64_t Closed = std::get<0>(Key);
-  auto RelationIt = Relations.find(Key);
-  assert(RelationIt != Relations.end() &&
+  const Reachability *ReachPtr = findRelation(Key);
+  assert(ReachPtr &&
          "the analysis computes the relation of every coverable observation");
-  const Reachability &Reach = RelationIt->second;
+  const Reachability &Reach = *ReachPtr;
   const unsigned Component = Reach.ComponentOf[PointIndex.find(Target)->second];
-  const SparseBitVector<> &Sources = Reach.ReachingSources[Component];
-  if (Sources.empty())
+  if (Reach.NumReachingObservations[Component] == 0)
     return false;
   auto Covers = [&](const Observation &Source) {
     return !ExcludedSources.contains(&Source) &&
@@ -75,13 +82,20 @@ bool RedundantObservationInfo::isCovered(
   // can be reached by thousands of observations of other objects.
   const MemoryObject &Object = Obs.getMemoryObject();
   if (Reach.NumReachingObservations[Component] < Object.getNumUses()) {
-    for (unsigned SourceIndex : Sources) {
-      const ProgramPoint *SourcePoint = Points[SourceIndex];
-      if (SourcePoint == Target)
-        continue;
-      for (const Observation &Source : *SourcePoint)
-        if (&Source.getMemoryObject() == &Object && Covers(Source))
-          return true;
+    const uint64_t *Words = Reach.componentBits(Component);
+    for (unsigned W = 0; W < Reach.WordsPerComponent; ++W) {
+      uint64_t Bits = Words[W];
+      while (Bits) {
+        const unsigned Bit = llvm::countr_zero(Bits);
+        Bits &= Bits - 1;
+        const unsigned SourceIndex = (W << 6) + Bit;
+        const ProgramPoint *SourcePoint = Points[SourceIndex];
+        if (SourcePoint == Target)
+          continue;
+        for (const Observation &Source : *SourcePoint)
+          if (&Source.getMemoryObject() == &Object && Covers(Source))
+            return true;
+      }
     }
     return false;
   }
@@ -92,39 +106,12 @@ bool RedundantObservationInfo::isCovered(
     if (SourcePoint == Target)
       continue;
     auto It = PointIndex.find(SourcePoint);
-    if (It != PointIndex.end() && Sources.test(It->second) && Covers(Source))
+    if (It != PointIndex.end() && Reach.reaches(Component, It->second) &&
+        Covers(Source))
       return true;
   }
   return false;
 }
-
-namespace {
-
-// A program point in the graph of enabled edges, with the edges reversed.
-struct ReachNode {
-  SmallVector<ReachNode *, 4> Preds;
-};
-
-} // namespace
-
-} // namespace mair
-
-namespace llvm {
-
-template <> struct GraphTraits<mair::ReachNode *> {
-  using NodeRef = mair::ReachNode *;
-  using ChildIteratorType = SmallVectorImpl<mair::ReachNode *>::iterator;
-
-  static NodeRef getEntryNode(NodeRef Node) { return Node; }
-  static ChildIteratorType child_begin(NodeRef Node) {
-    return Node->Preds.begin();
-  }
-  static ChildIteratorType child_end(NodeRef Node) { return Node->Preds.end(); }
-};
-
-} // namespace llvm
-
-namespace mair {
 
 namespace {
 
@@ -163,9 +150,20 @@ bool canPropagate(const MAIRGraph &G, const ProgramPoint &From,
 RedundantObservationInfo
 RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
   RedundantObservationInfo Result;
+  bool HasCoverable = false;
+  for (const ProgramPoint &PP : G) {
+    if (llvm::any_of(PP, mayBeCovered)) {
+      HasCoverable = true;
+      break;
+    }
+  }
+  if (!HasCoverable)
+    return Result;
+
   // 1. Assign a dense index to every program point in the scope.
   const unsigned NumPoints = G.size();
   unsigned Index = 0;
+  Result.PointIndex.reserve(NumPoints);
   Result.Points.reserve(NumPoints);
   for (const ProgramPoint &PP : G) {
     Result.PointIndex[&PP] = Index++;
@@ -181,7 +179,7 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
     if (PP.hasAlwaysGuard() && !PP.empty())
       Result.IsSource.set(Index);
     for (const ProgramPointEdge &Edge : PP.children()) {
-      const BarrierSummary &Barrier = Edge.getBarrier();
+      const BarrierSummary Barrier = Edge.getBarrier();
       if (Barrier.isAlways() || !canPropagate(G, PP, Edge))
         continue;
       uint64_t Closed = 0;
@@ -209,9 +207,10 @@ RedundantObservationAnalysis::run(MAIRGraph &G, MAIRGraphAnalysisManager &) {
       if (!mayBeCovered(Obs))
         continue;
       RedundantObservationInfo::RelationKey Key = Result.relationKey(Obs);
-      if (auto [It, Inserted] = Result.Relations.try_emplace(Key); Inserted)
-        It->second = Result.computeReachability(std::get<0>(Key),
-                                                Result.restrictionOf(Obs));
+      if (!Result.findRelation(Key))
+        Result.Relations.emplace_back(
+            Key, Result.computeReachability(std::get<0>(Key),
+                                            Result.restrictionOf(Obs)));
     }
   return Result;
 }
@@ -221,52 +220,124 @@ RedundantObservationInfo::computeReachability(
     uint64_t Closed, const BarrierRestriction &Restriction) const {
   Reachability Reach;
   const unsigned NumPoints = Points.size();
-  // 1. Build the reversed graph of edges open under this relation.
-  // The extra node precedes every program point in the reversed graph, so
-  // one traversal from it visits all of them.
-  std::vector<ReachNode> Nodes(NumPoints + 1);
-  ReachNode &Root = Nodes[NumPoints];
-  for (unsigned Point = 0; Point < NumPoints; ++Point) {
-    for (const EnabledEdge &Edge : Predecessors[Point])
-      if (!(Edge.ClosedCycle & Closed) && Restriction.admits(Edge.Barrier))
-        Nodes[Point].Preds.push_back(&Nodes[Edge.From]);
-    Root.Preds.push_back(&Nodes[Point]);
-  }
-
-  // 2. Condense strongly connected components and propagate reaching sources.
-  // Components of the reversed graph come out with predecessors first, so
-  // the set of every predecessor outside a component is final when read.
+  const unsigned WordsPerComp = (NumPoints + 63) / 64;
+  Reach.WordsPerComponent = WordsPerComp;
   Reach.ComponentOf.assign(NumPoints, 0);
-  for (auto SCC = scc_begin(&Root); !SCC.isAtEnd(); ++SCC) {
-    if (SCC->front() == &Root)
-      continue;
-    const unsigned Component = Reach.ReachingSources.size();
-    for (const ReachNode *Node : *SCC)
-      Reach.ComponentOf[Node - Nodes.data()] = Component;
+  if (NumPoints == 0)
+    return Reach;
 
-    SparseBitVector<> Sources;
-    const bool HasCycle = SCC.hasCycle();
-    for (const ReachNode *Node : *SCC) {
-      const unsigned Point = Node - Nodes.data();
-      // A local observation becomes available only after its program
-      // point, so a program point reaches itself only around a cycle.
-      if (HasCycle && IsSource.test(Point))
-        Sources.set(Point);
-      for (const ReachNode *PredNode : Node->Preds) {
-        const unsigned Pred = PredNode - Nodes.data();
-        const unsigned PredComponent = Reach.ComponentOf[Pred];
-        if (PredComponent == Component)
-          continue;
-        Sources |= Reach.ReachingSources[PredComponent];
-        if (IsSource.test(Pred))
-          Sources.set(Pred);
+  auto IsOpen = [&](const EnabledEdge &Edge) {
+    return !(Edge.ClosedCycle & Closed) && Restriction.admits(Edge.Barrier);
+  };
+
+  // 1. Condense strongly connected components of the reversed open-edge graph
+  // via iterative Tarjan DFS, emitting predecessor components first.
+  std::vector<unsigned> DFN(NumPoints, 0);
+  std::vector<unsigned> Low(NumPoints, 0);
+  BitVector OnStack(NumPoints);
+  SmallVector<unsigned, 64> TarjanStack;
+  struct Frame {
+    unsigned Node;
+    unsigned NextEdge;
+  };
+  SmallVector<Frame, 64> CallStack;
+  SmallVector<unsigned, 8> SCCNodes;
+  unsigned NextDFN = 1;
+
+  for (unsigned Root = 0; Root < NumPoints; ++Root) {
+    if (DFN[Root] != 0)
+      continue;
+    DFN[Root] = Low[Root] = NextDFN++;
+    TarjanStack.push_back(Root);
+    OnStack.set(Root);
+    CallStack.push_back({Root, 0});
+
+    while (!CallStack.empty()) {
+      const unsigned Node = CallStack.back().Node;
+      unsigned EdgeIdx = CallStack.back().NextEdge;
+      const auto &Edges = Predecessors[Node];
+      while (EdgeIdx < Edges.size() && !IsOpen(Edges[EdgeIdx]))
+        ++EdgeIdx;
+
+      if (EdgeIdx < Edges.size()) {
+        CallStack.back().NextEdge = EdgeIdx + 1;
+        const unsigned Succ = Edges[EdgeIdx].From;
+        if (DFN[Succ] == 0) {
+          DFN[Succ] = Low[Succ] = NextDFN++;
+          TarjanStack.push_back(Succ);
+          OnStack.set(Succ);
+          CallStack.push_back({Succ, 0});
+        } else if (OnStack.test(Succ)) {
+          Low[Node] = std::min(Low[Node], DFN[Succ]);
+        }
+        continue;
       }
+
+      CallStack.pop_back();
+      if (!CallStack.empty()) {
+        const unsigned Parent = CallStack.back().Node;
+        Low[Parent] = std::min(Low[Parent], Low[Node]);
+      }
+
+      if (Low[Node] != DFN[Node])
+        continue;
+
+      // 2. Pop one completed SCC and propagate reaching source bitsets.
+      SCCNodes.clear();
+      while (true) {
+        const unsigned Member = TarjanStack.pop_back_val();
+        OnStack.reset(Member);
+        SCCNodes.push_back(Member);
+        if (Member == Node)
+          break;
+      }
+
+      const unsigned Component = Reach.NumReachingObservations.size();
+      for (unsigned Member : SCCNodes)
+        Reach.ComponentOf[Member] = Component;
+
+      bool HasCycle = SCCNodes.size() > 1;
+      if (!HasCycle) {
+        for (const EnabledEdge &Edge : Predecessors[Node])
+          if (Edge.From == Node && IsOpen(Edge)) {
+            HasCycle = true;
+            break;
+          }
+      }
+
+      const size_t BitOffset = static_cast<size_t>(Component) * WordsPerComp;
+      Reach.ReachingBits.resize(BitOffset + WordsPerComp, 0);
+      for (unsigned Point : SCCNodes) {
+        if (HasCycle && IsSource.test(Point))
+          Reach.ReachingBits[BitOffset + (Point >> 6)] |= 1ULL << (Point & 63);
+        for (const EnabledEdge &Edge : Predecessors[Point]) {
+          if (!IsOpen(Edge))
+            continue;
+          const unsigned Pred = Edge.From;
+          const unsigned PredComponent = Reach.ComponentOf[Pred];
+          if (PredComponent == Component)
+            continue;
+          const size_t PredOffset =
+              static_cast<size_t>(PredComponent) * WordsPerComp;
+          for (unsigned W = 0; W < WordsPerComp; ++W)
+            Reach.ReachingBits[BitOffset + W] |=
+                Reach.ReachingBits[PredOffset + W];
+          if (IsSource.test(Pred))
+            Reach.ReachingBits[BitOffset + (Pred >> 6)] |= 1ULL << (Pred & 63);
+        }
+      }
+
+      unsigned NumObservations = 0;
+      for (unsigned W = 0; W < WordsPerComp; ++W) {
+        uint64_t Bits = Reach.ReachingBits[BitOffset + W];
+        while (Bits) {
+          const unsigned Bit = llvm::countr_zero(Bits);
+          Bits &= Bits - 1;
+          NumObservations += Points[(W << 6) + Bit]->size();
+        }
+      }
+      Reach.NumReachingObservations.push_back(NumObservations);
     }
-    unsigned NumObservations = 0;
-    for (unsigned Source : Sources)
-      NumObservations += Points[Source]->size();
-    Reach.NumReachingObservations.push_back(NumObservations);
-    Reach.ReachingSources.push_back(std::move(Sources));
   }
   return Reach;
 }

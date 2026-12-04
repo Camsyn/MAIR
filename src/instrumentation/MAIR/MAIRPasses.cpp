@@ -77,9 +77,12 @@ void addHierarchyPass(MAIRGraphPassManager &PM, PassTs... Passes) {
 bool normalizeMAIRLoops(Function &F, FunctionAnalysisManager &FAM) {
   FAM.registerPass([] { return ScalarEvolutionAnalysis(); });
   FAM.registerPass([] { return MemorySSAAnalysis(); });
+  if (FAM.getResult<llvm::LoopAnalysis>(F).empty())
+    return false;
   PreservedAnalyses Preserved = LoopSimplifyPass().run(F, FAM);
   bool Changed = !Preserved.areAllPreserved();
-  FAM.invalidate(F, Preserved);
+  if (Changed)
+    FAM.invalidate(F, Preserved);
   return Changed;
 }
 

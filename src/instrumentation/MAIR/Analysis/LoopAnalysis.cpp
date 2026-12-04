@@ -55,11 +55,15 @@ bool MAIRLoopInfo::executesOncePerRelevantIteration(const ProgramPoint &PP,
     return false;
 
   // An internal irreducible cycle can revisit a dominated program point more
-  // than once during one natural-loop iteration. This check belongs to
-  // execution counting.
-  LoopBlocksRPO RPOT(const_cast<Loop *>(&L));
-  RPOT.perform(LI);
-  return !containsIrreducibleCFG<const BasicBlock *>(RPOT, *LI);
+  // than once during one natural-loop iteration. Cache this loop property so
+  // repeated observation queries do not rebuild LoopBlocksRPO.
+  auto [It, Inserted] = LoopHasIrreducibleCFG.try_emplace(&L, false);
+  if (Inserted) {
+    LoopBlocksRPO RPOT(const_cast<Loop *>(&L));
+    RPOT.perform(LI);
+    It->second = containsIrreducibleCFG<const BasicBlock *>(RPOT, *LI);
+  }
+  return !It->second;
 }
 
 // Both counts are one bit wider than the backedge-taken count, so the trip

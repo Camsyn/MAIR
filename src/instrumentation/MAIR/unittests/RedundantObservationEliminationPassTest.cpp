@@ -1,4 +1,5 @@
 #include "MAIR/Transforms/RedundantObservationEliminationPass.h"
+#include "MAIR/Analysis/RedundantObservationAnalysis.h"
 #include "MAIR/Transforms/SimplifyGraphPass.h"
 #include "MAIRPassTestUtil.h"
 
@@ -1168,6 +1169,64 @@ TEST(RedundantObservationEliminationPass, HandlesManyIteratedCycles) {
     EXPECT_EQ(totalObservations(Graph), 2u) << "depth " << Depth;
     EXPECT_TRUE(Graph.verify());
   }
+}
+
+TEST(RedundantObservationEliminationPass,
+     SkipsReachabilityWhenNoObservationCanBeCovered) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %a, ptr %b, i1 %c) {
+entry:
+  %v0 = load i32, ptr %a, align 4
+  br i1 %c, label %then, label %exit
+then:
+  %v1 = load i32, ptr %b, align 4
+  br label %exit
+exit:
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  MAIRGraph Graph = buildGraph(*M->getFunction("f"));
+  ASSERT_TRUE(Graph.verify());
+
+  MAIRGraphAnalysisManager AM;
+  RedundantObservationInfo Info = RedundantObservationAnalysis().run(Graph, AM);
+  EXPECT_EQ(Info.getNumRelations(), 0u);
+
+  runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+  EXPECT_EQ(totalObservations(Graph), 2u);
+  EXPECT_TRUE(Graph.verify());
+}
+
+TEST(RedundantObservationEliminationPass,
+     PropagatesReachabilityAcrossMultiWordBitsetAndCyclicSCCs) {
+  std::string IR = "define void @f(ptr %p) {\nb0:\n"
+                   "  store i32 1, ptr %p, align 4\n"
+                   "  br label %b1\n";
+  // 80 blocks -> >160 program points, spanning 3+ 64-bit words.
+  for (unsigned I = 1; I < 80; ++I) {
+    IR += "b" + std::to_string(I) + ":\n";
+    if (I == 79)
+      IR += "  store i32 2, ptr %p, align 4\n  ret void\n";
+    else
+      IR += "  br label %b" + std::to_string(I + 1) + "\n";
+  }
+  IR += "}\n";
+
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(IR, Ctx);
+  ASSERT_TRUE(M);
+  MAIRGraph Graph = buildGraph(*M->getFunction("f"),
+                               MAIROptimizationConfig::forAddressSanitizer());
+  ASSERT_GT(Graph.size(), 150u);
+  ASSERT_TRUE(Graph.verify());
+
+  MAIRGraphAnalysisManager AM;
+  runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+  EXPECT_EQ(totalObservations(Graph), 1u);
+  EXPECT_TRUE(Graph.verify());
 }
 
 } // namespace

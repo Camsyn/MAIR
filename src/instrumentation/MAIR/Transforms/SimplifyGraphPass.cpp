@@ -3,12 +3,14 @@
 #include "MAIR/MAIR.h"
 #include "MAIR/MAIRStatLog.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 
-#include <set>
+#include <algorithm>
+#include <functional>
 
 using namespace llvm;
 
@@ -100,14 +102,20 @@ PreservedAnalyses SimplifyGraphPass::run(MAIRGraph &G,
   for (auto [I, PP] : enumerate(Points))
     Position[PP] = I;
   unsigned Next = 0;
-  // Positions before Next whose answer may have changed.
-  std::set<unsigned> Revisit;
+  // Positions before Next whose answer may have changed, kept in a deduplicated
+  // min-heap so the earliest position is visited first without tree-node
+  // allocs.
+  SmallVector<unsigned, 32> Revisit;
+  BitVector InRevisit(Points.size());
   auto FindCandidate = [&]() -> MergeCandidate {
     while (!Revisit.empty()) {
-      ProgramPoint *PP = Points[*Revisit.begin()];
-      Revisit.erase(Revisit.begin());
-      if (MergeCandidate Candidate = findMergeCandidate(*PP, G); Candidate.Into)
-        return Candidate;
+      std::pop_heap(Revisit.begin(), Revisit.end(), std::greater<unsigned>());
+      const unsigned Idx = Revisit.pop_back_val();
+      InRevisit.reset(Idx);
+      if (ProgramPoint *PP = Points[Idx])
+        if (MergeCandidate Candidate = findMergeCandidate(*PP, G);
+            Candidate.Into)
+          return Candidate;
     }
     for (; Next < Points.size(); ++Next)
       if (ProgramPoint *PP = Points[Next])
@@ -126,8 +134,12 @@ PreservedAnalyses SimplifyGraphPass::run(MAIRGraph &G,
     // 3. Schedule rewired neighbors before the scan cursor for re-evaluation.
     auto Recheck = [&](const ProgramPoint &PP) {
       unsigned I = Position.lookup(&PP);
-      if (I < Next)
-        Revisit.insert(I);
+      if (I < Next && !InRevisit.test(I)) {
+        InRevisit.set(I);
+        Revisit.push_back(I);
+        std::push_heap(Revisit.begin(), Revisit.end(),
+                       std::greater<unsigned>());
+      }
     };
     Recheck(Into);
     for (const ProgramPointEdge &Edge : Candidate.From->parents())

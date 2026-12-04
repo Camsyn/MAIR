@@ -2,6 +2,7 @@
 
 #include "MAIR/MAIRPasses.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -23,12 +24,15 @@ class MAIRLoopInfo {
   const llvm::LoopInfo *LI = nullptr;
   const llvm::DominatorTree *DT = nullptr;
   const llvm::PostDominatorTree *PDT = nullptr;
+  mutable llvm::SmallDenseMap<const llvm::Loop *, bool, 4>
+      LoopHasIrreducibleCFG;
 
 public:
   MAIRLoopInfo() = default;
   MAIRLoopInfo(MAIRGraph &G, llvm::FunctionAnalysisManager &FAM);
 
   bool isAvailable() const { return Graph && FAM && Func && LI && DT && PDT; }
+  const llvm::DominatorTree *getDominatorTree() const { return DT; }
 
   llvm::Loop *getLoopFor(const ProgramPoint &PP) const;
   bool isValueAvailableAt(const llvm::Value &V,

@@ -66,6 +66,95 @@ static StringRef getAccessKindName(AccessKind Kind) {
   llvm_unreachable("unknown access kind");
 }
 
+static AbstractValue getAccessSize(const Value &Value) {
+  if (const auto *Size = dyn_cast<ConstantInt>(&Value))
+    if (std::optional<uint64_t> Bytes = getNonNegativeU64(Size->getValue()))
+      return AbstractValue::constant(*Bytes);
+  return AbstractValue::symbol(Value);
+}
+
+struct ParsedObservation {
+  Instruction *Inst = nullptr;
+  MemoryRegion Region;
+  AccessKind Kind = AccessKind::Read;
+  AccessProperty Properties = AccessProperty::None;
+};
+
+static ParsedObservation
+parsePointerObservation(const Instruction &I, const Value &Ptr,
+                        AbstractValue Size, AccessKind Kind,
+                        const DataLayout &DL, Align Alignment) {
+  AbstractAccess Access =
+      AbstractAccess::fromPointerAndSize(Ptr, std::move(Size), DL, Alignment);
+  return {const_cast<Instruction *>(&I), MemoryRegion(std::move(Access)), Kind,
+          getInstructionProperties(I)};
+}
+
+static ParsedObservation
+parseSingleInstructionObservation(const Instruction &I, const DataLayout &DL) {
+  if (isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(I)) {
+    // LLVM knows the pointer, the store size and the alignment of these
+    // accesses.
+    MemoryLocation Location = MemoryLocation::get(&I);
+    if (!Location.Ptr)
+      report_fatal_error("memory access instruction has no modeled pointer");
+    Align Alignment;
+    if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I))
+      Alignment = RMW->getAlign();
+    else if (const auto *CmpXchg = dyn_cast<AtomicCmpXchgInst>(&I))
+      Alignment = CmpXchg->getAlign();
+    else
+      Alignment = getLoadStoreAlignment(&I);
+    AbstractValue Size =
+        Location.Size.hasValue() && !Location.Size.isScalable()
+            ? AbstractValue::constant(Location.Size.getValue().getFixedValue())
+            : AbstractValue::unknown();
+    AccessKind Kind = isa<LoadInst>(I)    ? AccessKind::Read
+                      : isa<StoreInst>(I) ? AccessKind::Write
+                                          : AccessKind::ReadWrite;
+    return parsePointerObservation(I, *Location.Ptr, Size, Kind, DL, Alignment);
+  }
+  if (isa<AnyMemTransferInst>(I))
+    report_fatal_error(
+        "Observation::fromInstruction cannot represent a memory transfer");
+  if (const auto *MI = dyn_cast<AnyMemSetInst>(&I)) {
+    if (!MI->getRawDest())
+      report_fatal_error("memory access instruction has no modeled pointer");
+    return parsePointerObservation(
+        I, *MI->getRawDest(), getAccessSize(*MI->getLength()),
+        AccessKind::Write, DL, MI->getDestAlign().valueOrOne());
+  }
+  if (isMaskedMemoryIntrinsic(I)) {
+    const auto &II = cast<IntrinsicInst>(I);
+    bool IsWrite = II.getIntrinsicID() == Intrinsic::masked_store;
+    unsigned PtrOperand = IsWrite ? 1 : 0;
+    unsigned MaskOperand = IsWrite ? 2 : 1;
+    Type *AccessType = IsWrite ? II.getArgOperand(0)->getType() : II.getType();
+    TypeSize ElementStoreSize =
+        DL.getTypeStoreSize(cast<VectorType>(AccessType)->getElementType());
+    if (ElementStoreSize.isScalable())
+      report_fatal_error("masked access has scalable element size");
+    AbstractAccess Bounds = AbstractAccess::fromPointerAndSize(
+        *II.getArgOperand(PtrOperand), getStoreSize(*AccessType, DL), DL,
+        II.getParamAlign(PtrOperand).valueOrOne());
+    const Value &Mask = *II.getArgOperand(MaskOperand);
+    std::optional<SmallBitVector> ConstantMask = getConstantMask(Mask);
+    MaskedRegion Region =
+        ConstantMask
+            ? MaskedRegion(Bounds, std::move(*ConstantMask),
+                           ElementStoreSize.getFixedValue())
+            : MaskedRegion(Bounds, Mask, ElementStoreSize.getFixedValue(),
+                           /*Comparable=*/!isa<Constant>(Mask));
+    return {const_cast<Instruction *>(&I), MemoryRegion(std::move(Region)),
+            IsWrite ? AccessKind::Write : AccessKind::Read,
+            getInstructionProperties(I)};
+  }
+  if (!I.mayReadOrWriteMemory())
+    report_fatal_error(
+        "Observation::fromInstruction expects a memory access instruction");
+  report_fatal_error("memory access instruction has no modeled pointer");
+}
+
 } // namespace
 
 bool isMaskedMemoryIntrinsic(const Instruction &I) {
@@ -81,21 +170,25 @@ bool isMaskedMemoryIntrinsic(const Instruction &I) {
   }
 }
 
-AbstractValue getAccessSize(const Value &Value) {
-  if (const auto *Size = dyn_cast<ConstantInt>(&Value))
-    if (std::optional<uint64_t> Bytes = getNonNegativeU64(Size->getValue()))
-      return AbstractValue::constant(*Bytes);
-  return AbstractValue::symbol(Value);
-}
-
-Observation makeObservation(const Instruction &I, const Value &Ptr,
-                            AbstractValue Size, AccessKind Kind,
-                            const DataLayout &DL, Align Alignment) {
-  AbstractAccess Access =
-      AbstractAccess::fromPointerAndSize(Ptr, std::move(Size), DL, Alignment);
-  Instruction *Inst = const_cast<Instruction *>(&I);
-  return Observation(Inst, std::move(Access), Kind,
-                     getInstructionProperties(I));
+void emplaceInstructionObservations(ProgramPoint &PP, const Instruction &Anchor,
+                                    const DataLayout &DL) {
+  if (const auto *Transfer = dyn_cast<AnyMemTransferInst>(&Anchor)) {
+    AbstractValue Length = getAccessSize(*Transfer->getLength());
+    ParsedObservation Dest = parsePointerObservation(
+        Anchor, *Transfer->getRawDest(), Length, AccessKind::Write, DL,
+        Transfer->getDestAlign().valueOrOne());
+    PP.emplaceObservation(Dest.Inst, std::move(Dest.Region), Dest.Kind,
+                          Dest.Properties);
+    ParsedObservation Src = parsePointerObservation(
+        Anchor, *Transfer->getRawSource(), std::move(Length), AccessKind::Read,
+        DL, Transfer->getSourceAlign().valueOrOne());
+    PP.emplaceObservation(Src.Inst, std::move(Src.Region), Src.Kind,
+                          Src.Properties);
+    return;
+  }
+  ParsedObservation Parsed = parseSingleInstructionObservation(Anchor, DL);
+  PP.emplaceObservation(Parsed.Inst, std::move(Parsed.Region), Parsed.Kind,
+                        Parsed.Properties);
 }
 
 void MemoryUse::set(MemoryObject *NewObject) {
@@ -277,7 +370,9 @@ const BarrierRestriction &Observation::getBarrierRestriction() const {
 }
 
 bool ProgramPointEdge::isOpenTo(const Observation &Obs) const {
-  return Obs.canCross(Barrier) && (!Iterated || Obs.isInvariantIn(*Iterated));
+  const Cycle *Iterated = getIteratedCycle();
+  return Obs.canCross(getBarrier()) &&
+         (!Iterated || Obs.isInvariantIn(*Iterated));
 }
 
 ObservationCoverage Observation::covers(const Observation &Other,
@@ -383,9 +478,9 @@ bool Observation::mergeWith(const Observation &Other, ScalarEvolution *SE) {
 
   // 3. Combine source provenance, access properties, and kind.
   if (PrependOther)
-    Insts.insert(Insts.begin(), Other.Insts.begin(), Other.Insts.end());
+    Insts.prepend(Other.getInstructions());
   else
-    Insts.append(Other.Insts);
+    Insts.append(Other.getInstructions());
 
   Properties |= Other.Properties;
   mergeKind(Other.Kind);
@@ -412,7 +507,7 @@ bool Observation::mergeInterleaved(ArrayRef<const Observation *> Others) {
   // No slice contains another, so the sources are appended in order.
   Region = std::move(*Merged);
   for (const Observation *Other : Others) {
-    Insts.append(Other->Insts);
+    Insts.append(Other->getInstructions());
     Properties |= Other->Properties;
     if (Kind != Other->Kind)
       Kind = AccessKind::ReadWrite;
@@ -423,7 +518,7 @@ bool Observation::mergeInterleaved(ArrayRef<const Observation *> Others) {
 }
 
 DebugLoc Observation::getStableDebugLoc() const {
-  for (const Instruction *I : Insts)
+  for (const Instruction *I : getInstructions())
     if (const DebugLoc &Loc = I->getStableDebugLoc())
       return Loc;
   return DebugLoc();
@@ -433,68 +528,9 @@ std::string Observation::toString() const { return printToString(*this); }
 
 Observation Observation::fromInstruction(const Instruction &I,
                                          const DataLayout &DL) {
-  if (isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(I)) {
-    // LLVM knows the pointer, the store size and the alignment of these
-    // accesses.
-    MemoryLocation Location = MemoryLocation::get(&I);
-    if (!Location.Ptr)
-      report_fatal_error("memory access instruction has no modeled pointer");
-    Align Alignment;
-    if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-      Alignment = RMW->getAlign();
-    else if (const auto *CmpXchg = dyn_cast<AtomicCmpXchgInst>(&I))
-      Alignment = CmpXchg->getAlign();
-    else
-      Alignment = getLoadStoreAlignment(&I);
-    AbstractValue Size =
-        Location.Size.hasValue() && !Location.Size.isScalable()
-            ? AbstractValue::constant(Location.Size.getValue().getFixedValue())
-            : AbstractValue::unknown();
-    AccessKind Kind = isa<LoadInst>(I)    ? AccessKind::Read
-                      : isa<StoreInst>(I) ? AccessKind::Write
-                                          : AccessKind::ReadWrite;
-    return makeObservation(I, *Location.Ptr, Size, Kind, DL, Alignment);
-  }
-  if (isa<AnyMemTransferInst>(I))
-    report_fatal_error(
-        "Observation::fromInstruction cannot represent a memory transfer");
-  if (const auto *MI = dyn_cast<AnyMemSetInst>(&I)) {
-    if (!MI->getRawDest())
-      report_fatal_error("memory access instruction has no modeled pointer");
-    return makeObservation(I, *MI->getRawDest(),
-                           getAccessSize(*MI->getLength()), AccessKind::Write,
-                           DL, MI->getDestAlign().valueOrOne());
-  }
-  if (isMaskedMemoryIntrinsic(I)) {
-    const auto &II = cast<IntrinsicInst>(I);
-    bool IsWrite = II.getIntrinsicID() == Intrinsic::masked_store;
-    unsigned PtrOperand = IsWrite ? 1 : 0;
-    unsigned MaskOperand = IsWrite ? 2 : 1;
-    Type *AccessType = IsWrite ? II.getArgOperand(0)->getType() : II.getType();
-    TypeSize ElementStoreSize =
-        DL.getTypeStoreSize(cast<VectorType>(AccessType)->getElementType());
-    if (ElementStoreSize.isScalable())
-      report_fatal_error("masked access has scalable element size");
-    AbstractAccess Bounds = AbstractAccess::fromPointerAndSize(
-        *II.getArgOperand(PtrOperand), getStoreSize(*AccessType, DL), DL,
-        II.getParamAlign(PtrOperand).valueOrOne());
-    const Value &Mask = *II.getArgOperand(MaskOperand);
-    std::optional<SmallBitVector> ConstantMask = getConstantMask(Mask);
-    MaskedRegion Region =
-        ConstantMask
-            ? MaskedRegion(Bounds, std::move(*ConstantMask),
-                           ElementStoreSize.getFixedValue())
-            : MaskedRegion(Bounds, Mask, ElementStoreSize.getFixedValue(),
-                           /*Comparable=*/!isa<Constant>(Mask));
-    return Observation(const_cast<Instruction *>(&I),
-                       MemoryRegion(std::move(Region)),
-                       IsWrite ? AccessKind::Write : AccessKind::Read,
-                       getInstructionProperties(I));
-  }
-  if (!I.mayReadOrWriteMemory())
-    report_fatal_error(
-        "Observation::fromInstruction expects a memory access instruction");
-  report_fatal_error("memory access instruction has no modeled pointer");
+  ParsedObservation Parsed = parseSingleInstructionObservation(I, DL);
+  return Observation(Parsed.Inst, std::move(Parsed.Region), Parsed.Kind,
+                     Parsed.Properties);
 }
 
 void Observation::print(raw_ostream &OS) const {

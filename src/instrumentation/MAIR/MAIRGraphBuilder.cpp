@@ -14,6 +14,8 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/ErrorHandling.h"
 
+#include <vector>
+
 using namespace llvm;
 
 namespace mair {
@@ -172,25 +174,50 @@ MAIRGraph MAIRGraph::buildWithPolicy(Function &F, const DominatorTree &DT,
     const Loop *Loop = LI.getLoopFor(&BB);
     return Loop ? *LoopGraphs.lookup(Loop) : Graph;
   };
-  using BlockPoints =
-      DenseMap<const BasicBlock *, SmallVector<ProgramPoint *, 4>>;
-  DenseMap<MAIRGraph *, BlockPoints> OrderedPPs;
+  const unsigned NumBlocks = F.size();
+  DenseMap<const BasicBlock *, unsigned> BlockIndex(NumBlocks);
+  struct BlockBuildInfo {
+    BasicBlock *BB = nullptr;
+    MAIRGraph *Scope = nullptr;
+    SmallVector<ProgramPoint *, 4> Points;
+    unsigned IDomIdx = ~0u;
+    unsigned IPDomIdx = ~0u;
+    BarrierSummary DomBarrier;
+    BarrierSummary PostDomBarrier;
+    SmallVector<const BasicBlock *, 2> DomCovered;
+    SmallVector<unsigned, 2> DomCoveredIdx;
+    SmallVector<const BasicBlock *, 2> PostDomCovered;
+    SmallVector<unsigned, 2> PostDomCoveredIdx;
+  };
+  std::vector<BlockBuildInfo> Blocks(NumBlocks);
+  SmallDenseMap<std::pair<MAIRGraph *, const BasicBlock *>,
+                SmallVector<ProgramPoint *, 2>, 4>
+      ExtraScopeBlockPPs;
+  if (LoopGraphs.empty()) {
+    Graph.BBEntryRepresentatives.reserve(NumBlocks);
+    Graph.BBExitRepresentatives.reserve(NumBlocks);
+  }
 
   const MAIRBarrierSites Barriers(F, Config.getBarrierPolicy());
 
   // ===========================================================
   // 1. Create program points for memory instructions and block boundaries
   // ===========================================================
+  unsigned NextBlockIdx = 0;
   for (BasicBlock &BB : F) {
+    const unsigned Idx = NextBlockIdx++;
+    BlockIndex[&BB] = Idx;
     MAIRGraph &Scope = ScopeFor(BB);
+    BlockBuildInfo &Info = Blocks[Idx];
+    Info.BB = &BB;
+    Info.Scope = &Scope;
     Scope.ForwardBarrier.add(Barriers.inBlock(BB, /*Forward=*/true));
     Scope.BackwardBarrier.add(Barriers.inBlock(BB, /*Forward=*/false));
-    auto &PPsInOneBB = OrderedPPs[&Scope][&BB];
-    PPsInOneBB.push_back(&Scope.createBBProgramPoint(BB, true));
+    Info.Points.push_back(&Scope.createBBProgramPoint(BB, true));
     for (Instruction &I : BB)
       if (isInterestingMop(I))
-        PPsInOneBB.push_back(&Scope.createInstProgramPoint(BB, I));
-    PPsInOneBB.push_back(&Scope.createBBProgramPoint(BB, false));
+        Info.Points.push_back(&Scope.createInstProgramPoint(BB, I));
+    Info.Points.push_back(&Scope.createBBProgramPoint(BB, false));
   }
   for (const Loop *Loop : LI.getLoopsInPreorder()) {
     MAIRGraph &Body = *LoopGraphs.lookup(Loop);
@@ -200,7 +227,11 @@ MAIRGraph MAIRGraph::buildWithPolicy(Function &F, const DominatorTree &DT,
         ProgramPointSite::anchored(*Preheader->getTerminator(),
                                    ProgramPointSite::Kind::BasicBlockExit),
         LoopProgramPoint::BoundaryKind::LoopPreheader, Body);
-    OrderedPPs[&Parent][Preheader].push_back(Body.LoopPreheader);
+    BlockBuildInfo &PreheaderInfo = Blocks[BlockIndex.find(Preheader)->second];
+    if (PreheaderInfo.Scope == &Parent)
+      PreheaderInfo.Points.push_back(Body.LoopPreheader);
+    else
+      ExtraScopeBlockPPs[{&Parent, Preheader}].push_back(Body.LoopPreheader);
     SmallVector<BasicBlock *, 4> ExitBlocks;
     Loop->getUniqueExitBlocks(ExitBlocks);
     for (BasicBlock *Exit : ExitBlocks) {
@@ -209,8 +240,13 @@ MAIRGraph MAIRGraph::buildWithPolicy(Function &F, const DominatorTree &DT,
                                      ProgramPointSite::Kind::BasicBlockEntry),
           LoopProgramPoint::BoundaryKind::LoopExit, Body);
       Body.LoopExits.push_back(&Boundary);
-      auto &Points = OrderedPPs[&Parent][Exit];
-      Points.insert(Points.begin(), &Boundary);
+      BlockBuildInfo &ExitInfo = Blocks[BlockIndex.find(Exit)->second];
+      if (ExitInfo.Scope == &Parent) {
+        ExitInfo.Points.insert(ExitInfo.Points.begin(), &Boundary);
+      } else {
+        auto &Points = ExtraScopeBlockPPs[{&Parent, Exit}];
+        Points.insert(Points.begin(), &Boundary);
+      }
     }
   }
 
@@ -220,81 +256,101 @@ MAIRGraph MAIRGraph::buildWithPolicy(Function &F, const DominatorTree &DT,
   // ===========================================================
   // 2. Connect program point edges inside each block
   // ===========================================================
-  for (auto &[Scope, BlockPPs] : OrderedPPs) {
-    for (auto &[BB, Points] : BlockPPs) {
-      for (unsigned I = 1; I < Points.size(); ++I) {
-        ProgramPoint &Prev = *Points[I - 1], &Next = *Points[I];
-        auto Between = instructionsBetween(Prev, Next);
-        Scope->addEdge(Prev, Next, PPEdgeKind::Dom, nullptr,
-                       Barriers.in(Between, /*Forward=*/true));
-        Scope->addEdge(Next, Prev, PPEdgeKind::PostDom, nullptr,
-                       Barriers.in(Between, /*Forward=*/false));
-      }
+  auto ConnectOrderedPoints = [&](MAIRGraph &Scope,
+                                  ArrayRef<ProgramPoint *> Points) {
+    for (unsigned I = 1; I < Points.size(); ++I) {
+      ProgramPoint &Prev = *Points[I - 1], &Next = *Points[I];
+      auto Between = instructionsBetween(Prev, Next);
+      Scope.addEdge(Prev, Next, PPEdgeKind::Dom, nullptr,
+                    Barriers.in(Between, /*Forward=*/true));
+      Scope.addEdge(Next, Prev, PPEdgeKind::PostDom, nullptr,
+                    Barriers.in(Between, /*Forward=*/false));
     }
-  }
+  };
+  for (BlockBuildInfo &Info : Blocks)
+    ConnectOrderedPoints(*Info.Scope, Info.Points);
+  for (auto &[Key, Points] : ExtraScopeBlockPPs)
+    ConnectOrderedPoints(*Key.first, Points);
 
   // ===========================================================
   // 3. Connect program point edges across blocks via DT/PDT
   // ===========================================================
   // The nearest strict (post-)dominator of BB in the scope of BB.
-  auto GetIDomInScope = [&](auto &Tree,
-                            const BasicBlock &BB) -> const BasicBlock * {
-    const DomTreeNode *Node = Tree.getNode(&BB);
+  auto GetIDomIdxInScope = [&](auto &Tree,
+                               const BlockBuildInfo &Info) -> unsigned {
+    const DomTreeNode *Node = Tree.getNode(Info.BB);
     while (Node && (Node = Node->getIDom())) {
       const BasicBlock *IDom = Node->getBlock();
-      if (!IDom || &ScopeFor(*IDom) == &ScopeFor(BB))
-        return IDom;
+      if (!IDom)
+        return ~0u;
+      const unsigned Idx = BlockIndex.find(IDom)->second;
+      if (Blocks[Idx].Scope == Info.Scope)
+        return Idx;
     }
-    return nullptr;
+    return ~0u;
   };
   // Blocks with the same witness share one barrier search, so collect the
-  // queries per witness first.
-  using CoveredBlocks = SmallVector<const BasicBlock *, 4>;
-  DenseMap<const BasicBlock *, CoveredBlocks> FwdQueries, BwdQueries;
-  for (BasicBlock &BB : F) {
-    if (const BasicBlock *IDom = GetIDomInScope(DT, BB))
-      FwdQueries[IDom].push_back(&BB);
-    if (const BasicBlock *IPDom = GetIDomInScope(PDT, BB))
-      BwdQueries[IPDom].push_back(&BB);
+  // queries per witness directly on the flat block table.
+  for (unsigned Idx = 0; Idx < NumBlocks; ++Idx) {
+    BlockBuildInfo &Info = Blocks[Idx];
+    if (const unsigned IDomIdx = GetIDomIdxInScope(DT, Info); IDomIdx != ~0u) {
+      Info.IDomIdx = IDomIdx;
+      Blocks[IDomIdx].DomCovered.push_back(Info.BB);
+      Blocks[IDomIdx].DomCoveredIdx.push_back(Idx);
+    }
+    if (const unsigned IPDomIdx = GetIDomIdxInScope(PDT, Info);
+        IPDomIdx != ~0u) {
+      Info.IPDomIdx = IPDomIdx;
+      Blocks[IPDomIdx].PostDomCovered.push_back(Info.BB);
+      Blocks[IPDomIdx].PostDomCoveredIdx.push_back(Idx);
+    }
   }
   // Forward, the witness at the end of the dominator also precedes its
   // terminator; backward, the covered observation at the end of its block
   // precedes the terminator of that block.
-  using Witness = std::pair<const BasicBlock *, BarrierSummary>;
-  auto ClassifyWitnesses = [&](const auto &Queries, bool Forward) {
+  auto ClassifyWitness = [&](const BasicBlock &WitnessBB,
+                             ArrayRef<const BasicBlock *> Covered,
+                             ArrayRef<unsigned> CoveredIdx, bool Forward) {
+    if (Covered.empty())
+      return;
     auto AtTerminator = [&](const BasicBlock &BB) -> const BarrierSummary & {
       return Barriers.at(*BB.getTerminator(), Forward);
     };
-    DenseMap<const BasicBlock *, Witness> Result;
-    for (const auto &[Block, Covered] : Queries) {
-      if (Forward && AtTerminator(*Block).isAlways()) {
-        for (const BasicBlock *BB : Covered)
-          Result[BB] = {Block, AtTerminator(*Block)};
-        continue;
-      }
-      auto Paths = Barriers.paths(*Block, Covered, Forward);
-      for (auto [BB, Path] : zip_equal(Covered, Paths)) {
-        // The terminator is outside the path's range, so its events are
-        // counted on their own.
-        BarrierSummary Barrier = Path;
-        Barrier.add(AtTerminator(Forward ? *Block : *BB));
-        Result[BB] = {Block, std::move(Barrier)};
-      }
+    if (Forward && AtTerminator(WitnessBB).isAlways()) {
+      const BarrierSummary &TermBarrier = AtTerminator(WitnessBB);
+      for (unsigned Idx : CoveredIdx)
+        Blocks[Idx].DomBarrier = TermBarrier;
+      return;
     }
-    return Result;
+    auto Paths = Barriers.paths(WitnessBB, Covered, Forward);
+    for (unsigned I = 0; I < Covered.size(); ++I) {
+      // The terminator is outside the path's range, so its events are counted
+      // on their own.
+      BarrierSummary Barrier = Paths[I];
+      Barrier.add(AtTerminator(Forward ? WitnessBB : *Covered[I]));
+      if (Forward)
+        Blocks[CoveredIdx[I]].DomBarrier = Barrier;
+      else
+        Blocks[CoveredIdx[I]].PostDomBarrier = Barrier;
+    }
   };
-  auto DomWitness = ClassifyWitnesses(FwdQueries, true);
-  auto PostDomWitness = ClassifyWitnesses(BwdQueries, false);
-  for (BasicBlock &BB : F) {
-    MAIRGraph &Scope = ScopeFor(BB);
-    BlockPoints &ScopePPs = OrderedPPs[&Scope];
-    if (auto [IDom, Barrier] = DomWitness.lookup(&BB); IDom)
-      Scope.addEdge(*ScopePPs[IDom].back(), *ScopePPs[&BB].front(),
-                    PPEdgeKind::Dom, nullptr, Barrier);
-    if (auto [IPDom, Barrier] = PostDomWitness.lookup(&BB); IPDom)
-      Scope.addEdge(*ScopePPs[IPDom].front(), *ScopePPs[&BB].back(),
-                    PPEdgeKind::PostDom,
-                    iteratedCycleBetween(BB, *IPDom, Cycles), Barrier);
+  for (const BlockBuildInfo &WitnessInfo : Blocks) {
+    ClassifyWitness(*WitnessInfo.BB, WitnessInfo.DomCovered,
+                    WitnessInfo.DomCoveredIdx, /*Forward=*/true);
+    ClassifyWitness(*WitnessInfo.BB, WitnessInfo.PostDomCovered,
+                    WitnessInfo.PostDomCoveredIdx, /*Forward=*/false);
+  }
+  for (const BlockBuildInfo &Info : Blocks) {
+    MAIRGraph &Scope = *Info.Scope;
+    if (Info.IDomIdx != ~0u)
+      Scope.addEdge(*Blocks[Info.IDomIdx].Points.back(), *Info.Points.front(),
+                    PPEdgeKind::Dom, nullptr, Info.DomBarrier);
+    if (Info.IPDomIdx != ~0u)
+      Scope.addEdge(
+          *Blocks[Info.IPDomIdx].Points.front(), *Info.Points.back(),
+          PPEdgeKind::PostDom,
+          iteratedCycleBetween(*Info.BB, *Blocks[Info.IPDomIdx].BB, Cycles),
+          Info.PostDomBarrier);
   }
 
   return Graph;

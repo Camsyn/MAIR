@@ -4400,3 +4400,48 @@ TEST(MAIRStatLog, CountsPassInputsOnlyWhenStatisticsConsumeThem) {
   EXPECT_EQ(Calls, StatisticsCompiledIn ? 1u : 0u);
   EXPECT_EQ(Counter.Total, StatisticsCompiledIn ? 7u : 0u);
 }
+
+TEST(MAIRGraphLayout, CompactEdgeAndArenaObservationLifecycle) {
+  EXPECT_EQ(sizeof(ProgramPointEdge), 2 * sizeof(void *));
+
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p) {
+entry:
+  %a0 = getelementptr i32, ptr %p, i64 0
+  %a1 = getelementptr i32, ptr %p, i64 1
+  %a2 = getelementptr i32, ptr %p, i64 2
+  %v0 = load i32, ptr %a0, align 4
+  %v1 = load i32, ptr %a1, align 4
+  %v2 = load i32, ptr %a2, align 4
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("f");
+  MAIRGraph Graph = buildGraph(F);
+  ASSERT_TRUE(Graph.verify());
+
+  // Standalone stack ProgramPoint still cleans up non-arena observations
+  // safely.
+  const ProgramPoint &First = *Graph.begin();
+  ProgramPoint Standalone("standalone", First.getSite(), First.getGuard());
+  Standalone.addObservation(
+      Observation({}, AbstractAccess(F.getArg(0), 0, 4), AccessKind::Read));
+  EXPECT_EQ(Standalone.size(), 1u);
+
+  // Merging observations across TinyPtrVector inline->heap transition keeps
+  // exact source order.
+  llvm::PassInstrumentationCallbacks PIC;
+  MAIRGraphAnalysisManager AM;
+  registerMAIRGraphAnalyses(AM, &PIC);
+  SimplifyGraphPass(1).run(Graph, AM);
+  LocationMergePass(1).run(Graph, AM);
+  ASSERT_TRUE(Graph.verify());
+  unsigned MaxSources = 0;
+  for (const ProgramPoint &PP : Graph)
+    for (const Observation &Obs : PP)
+      MaxSources = std::max<unsigned>(MaxSources, Obs.getInstructions().size());
+  EXPECT_EQ(MaxSources, 3u);
+}

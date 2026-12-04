@@ -5,6 +5,8 @@
 #include "llvm/ADT/BitmaskEnum.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/GraphTraits.h"
+#include "llvm/ADT/PointerIntPair.h"
+#include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -47,8 +49,20 @@
 #include <utility>
 #include <variant>
 
+namespace mair {
+class ProgramPoint;
+} // namespace mair
+
 namespace llvm {
 class SCEV;
+
+template <> struct PointerLikeTypeTraits<mair::ProgramPoint *> {
+  static inline void *getAsVoidPointer(mair::ProgramPoint *P) { return P; }
+  static inline mair::ProgramPoint *getFromVoidPointer(void *P) {
+    return static_cast<mair::ProgramPoint *>(P);
+  }
+  static constexpr int NumLowBitsAvailable = 3;
+};
 } // namespace llvm
 
 namespace mair {
@@ -606,36 +620,67 @@ using MemoryRegion = std::variant<AbstractAccess, MaskedRegion, PeriodicRegion>;
 class ProgramPointEdge {
   friend class MAIRGraph;
 
-  ProgramPoint *Node = nullptr;
-  PPEdgeKind Kind = PPEdgeKind::Dom;
-  BarrierSummary Barrier;
-  const llvm::Cycle *Iterated = nullptr;
+  // ProgramPoint and llvm::Cycle are at least 8-byte aligned (3 low bits).
+  // Pack the 3-bit BarrierCause mask with Node and (PPEdgeKind | Fact) with
+  // Iterated so every edge fits in two pointer words (16 bytes on 64-bit).
+  llvm::PointerIntPair<ProgramPoint *, 3, uint8_t> NodeAndCauses;
+  llvm::PointerIntPair<const llvm::Cycle *, 2, uint8_t> IteratedAndFlags;
+
+  static constexpr uint8_t KindBit = 1 << 0;
+  static constexpr uint8_t FactBit = 1 << 1;
+
+  static uint8_t encodeCauses(BarrierCause Causes) {
+    return static_cast<uint8_t>(Causes) & 0x7u;
+  }
+  static uint8_t encodeFlags(PPEdgeKind Kind, bool Fact) {
+    return (Kind == PPEdgeKind::PostDom ? KindBit : 0u) | (Fact ? FactBit : 0u);
+  }
+
+  void setBarrier(const BarrierSummary &Barrier) {
+    NodeAndCauses.setInt(encodeCauses(Barrier.getCauses()));
+    IteratedAndFlags.setInt(encodeFlags(getKind(), Barrier.hasFact()));
+  }
+  void setIteratedCycle(const llvm::Cycle *IteratedCycle) {
+    IteratedAndFlags.setPointer(IteratedCycle);
+  }
 
 public:
   ProgramPointEdge() = default;
   ProgramPointEdge(ProgramPoint &N, PPEdgeKind K,
                    const llvm::Cycle *IteratedCycle = nullptr,
                    const BarrierSummary &Barrier = {})
-      : Node(&N), Kind(K), Barrier(Barrier), Iterated(IteratedCycle) {}
+      : NodeAndCauses(&N, encodeCauses(Barrier.getCauses())),
+        IteratedAndFlags(IteratedCycle, encodeFlags(K, Barrier.hasFact())) {}
 
   ProgramPoint &getNode() const {
+    ProgramPoint *Node = NodeAndCauses.getPointer();
     assert(Node && "MAIR program point edge has no endpoint");
     return *Node;
   }
-  PPEdgeKind getKind() const { return Kind; }
-  const BarrierSummary &getBarrier() const { return Barrier; }
-  bool isDom() const { return Kind == PPEdgeKind::Dom; }
-  bool isPostDom() const { return Kind == PPEdgeKind::PostDom; }
+  PPEdgeKind getKind() const {
+    return (IteratedAndFlags.getInt() & KindBit) ? PPEdgeKind::PostDom
+                                                 : PPEdgeKind::Dom;
+  }
+  BarrierSummary getBarrier() const {
+    return BarrierSummary(static_cast<BarrierCause>(NodeAndCauses.getInt()),
+                          (IteratedAndFlags.getInt() & FactBit) != 0);
+  }
+  bool isDom() const { return getKind() == PPEdgeKind::Dom; }
+  bool isPostDom() const { return getKind() == PPEdgeKind::PostDom; }
   /// The outermost cycle of which another iteration may start between the
   /// post-dominated program point and its post-dominator; null if there is
   /// none, and always null on a Dom edge. A value defined in that cycle may
   /// differ at the two ends, so only observations that are invariant in the
   /// cycle may be related along the edge. See iteratedCycleBetween() in
   /// MAIRGraphBuilder.cpp for the example and the reasoning.
-  const llvm::Cycle *getIteratedCycle() const { return Iterated; }
+  const llvm::Cycle *getIteratedCycle() const {
+    return IteratedAndFlags.getPointer();
+  }
   /// Whether the cycle and barrier on this edge allow relating \p Obs.
   bool isOpenTo(const Observation &Obs) const;
 };
+static_assert(sizeof(ProgramPointEdge) == 2 * sizeof(void *),
+              "ProgramPointEdge should fit in two pointer words");
 
 /// The operand edge from an Observation user to a MemoryObject, analogous to
 /// llvm::Use. It maintains the object's intrusive use-list.
@@ -836,7 +881,93 @@ struct ObservationCoverage {
 class Observation final
     : public ilist_node_with_parent<Observation, ProgramPoint,
                                     ilist_parent<ProgramPoint>> {
-  SmallVector<Instruction *, 2> Insts;
+  /// Compact provenance storage: stores the common single non-null Instruction*
+  /// inline in one pointer word and spills multi-source or null-element lists.
+  class ProvenanceList {
+    using VecTy = SmallVector<Instruction *, 4>;
+    llvm::PointerUnion<Instruction *, VecTy *> Val;
+
+  public:
+    ProvenanceList() = default;
+    explicit ProvenanceList(ArrayRef<Instruction *> Elts) {
+      if (Elts.empty())
+        return;
+      if (Elts.size() == 1 && Elts[0] != nullptr) {
+        Val = Elts[0];
+        return;
+      }
+      Val = new VecTy(Elts.begin(), Elts.end());
+    }
+    ~ProvenanceList() {
+      if (auto *V = llvm::dyn_cast_if_present<VecTy *>(Val))
+        delete V;
+    }
+    ProvenanceList(const ProvenanceList &) = delete;
+    ProvenanceList &operator=(const ProvenanceList &) = delete;
+
+    ArrayRef<Instruction *> slice() const {
+      if (Val.isNull())
+        return {};
+      if (llvm::isa<Instruction *>(Val))
+        return ArrayRef<Instruction *>(Val.getAddrOfPtr1(), 1);
+      return *llvm::cast<VecTy *>(Val);
+    }
+    const Instruction *front() const {
+      ArrayRef<Instruction *> S = slice();
+      return S.empty() ? nullptr : S.front();
+    }
+    void append(ArrayRef<Instruction *> More) {
+      if (More.empty())
+        return;
+      if (Val.isNull()) {
+        if (More.size() == 1 && More[0] != nullptr)
+          Val = More[0];
+        else
+          Val = new VecTy(More.begin(), More.end());
+        return;
+      }
+      if (llvm::isa<Instruction *>(Val)) {
+        auto *V = new VecTy();
+        V->reserve(1 + More.size());
+        V->push_back(llvm::cast<Instruction *>(Val));
+        V->append(More.begin(), More.end());
+        Val = V;
+        return;
+      }
+      auto *V = llvm::cast<VecTy *>(Val);
+      if (More.data() >= V->begin() && More.data() < V->end()) {
+        VecTy Copy(More.begin(), More.end());
+        V->append(Copy.begin(), Copy.end());
+        return;
+      }
+      V->append(More.begin(), More.end());
+    }
+    void prepend(ArrayRef<Instruction *> More) {
+      if (More.empty())
+        return;
+      if (Val.isNull()) {
+        append(More);
+        return;
+      }
+      if (llvm::isa<Instruction *>(Val)) {
+        auto *V = new VecTy();
+        V->reserve(More.size() + 1);
+        V->append(More.begin(), More.end());
+        V->push_back(llvm::cast<Instruction *>(Val));
+        Val = V;
+        return;
+      }
+      auto *V = llvm::cast<VecTy *>(Val);
+      if (More.data() >= V->begin() && More.data() < V->end()) {
+        VecTy Copy(More.begin(), More.end());
+        V->insert(V->begin(), Copy.begin(), Copy.end());
+        return;
+      }
+      V->insert(V->begin(), More.begin(), More.end());
+    }
+  };
+
+  ProvenanceList Insts;
   MemoryRegion Region;
   AccessKind Kind = AccessKind::Read;
   AccessProperty Properties = AccessProperty::None;
@@ -846,8 +977,15 @@ class Observation final
   enum class CoverageRole : uint8_t { Ordinary, Witness, Residual };
   CoverageRole Role = CoverageRole::Ordinary;
   uint8_t Level = 1;
+  bool ArenaAllocated = false;
   /// Fixed base operand, analogous to a single llvm::User operand.
   MemoryUse BaseUse;
+
+  struct UninitializedTag {};
+  Observation(UninitializedTag, ArrayRef<Instruction *> I, MemoryRegion &&R,
+              AccessKind K, AccessProperty P, CoverageRole CR, bool InArena)
+      : Insts(I), Region(std::move(R)), Kind(K), Properties(P), Role(CR),
+        ArenaAllocated(InArena), BaseUse(*this) {}
 
 public:
   Observation() = default;
@@ -856,8 +994,7 @@ public:
       : Observation(I, MemoryRegion(std::move(A)), K, P) {}
   Observation(ArrayRef<Instruction *> I, MemoryRegion R, AccessKind K,
               AccessProperty P = AccessProperty::None)
-      : Insts(I.begin(), I.end()), Region(std::move(R)), Kind(K), Properties(P),
-        BaseUse(*this) {
+      : Insts(I), Region(std::move(R)), Kind(K), Properties(P), BaseUse(*this) {
     MAIROptimizationConfig::generic().initializeObservation(*this);
   }
 
@@ -866,10 +1003,8 @@ public:
   Observation(Observation &&) = delete;
   Observation &operator=(Observation &&) = delete;
 
-  ArrayRef<Instruction *> getInstructions() const { return Insts; }
-  const Instruction *getInstruction() const {
-    return Insts.empty() ? nullptr : Insts.front();
-  }
+  ArrayRef<Instruction *> getInstructions() const { return Insts.slice(); }
+  const Instruction *getInstruction() const { return Insts.front(); }
   /// First non-empty stable debug location among the original accesses, in
   /// `Insts` order. Empty when none of them has one.
   llvm::DebugLoc getStableDebugLoc() const;
@@ -986,12 +1121,13 @@ public:
   using const_iterator = ObservationListType::const_iterator;
   using ObservationComparator = bool (*)(const Observation &,
                                          const Observation &);
-  using EdgeListType = SmallVector<ProgramPointEdge, 4>;
+  using EdgeListType = SmallVector<ProgramPointEdge, 2>;
 
 private:
   friend class Observation;
 
-  std::string Name;
+  mutable std::string Name;
+  unsigned DefaultNameID = ~0u;
   Kind PointKind = Kind::Ordinary;
   ProgramPointSite Site;
   ProgramPointGuard Guard = AlwaysGuard{};
@@ -1017,7 +1153,7 @@ public:
   ProgramPoint(ProgramPoint &&) = delete;
   ProgramPoint &operator=(ProgramPoint &&) = delete;
 
-  StringRef getName() const { return Name; }
+  StringRef getName() const;
   Kind getKind() const { return PointKind; }
   bool isLoopProgramPoint() const { return PointKind == Kind::Loop; }
   const ProgramPointSite &getSite() const { return Site; }
@@ -1086,6 +1222,21 @@ private:
   friend class MAIRGraph;
   friend class MAIRVerifier;
   friend class LoopProgramPoint;
+  friend void emplaceInstructionObservations(ProgramPoint &PP,
+                                             const Instruction &Anchor,
+                                             const DataLayout &DL);
+
+  struct ObservationDisposer {
+    void operator()(Observation *Obs) const;
+  };
+  Observation &emplaceObservation(
+      ArrayRef<Instruction *> Insts, MemoryRegion &&R, AccessKind K,
+      AccessProperty P,
+      Observation::CoverageRole Role = Observation::CoverageRole::Ordinary);
+
+  ProgramPoint(unsigned DefaultID, const Instruction &Anchor,
+               SiteKind K = SiteKind::MemoryInst);
+  ProgramPoint(unsigned DefaultID, ProgramPointSite S, ProgramPointGuard G);
 
   static ObservationListType ProgramPoint::*getSublistAccess(Observation *) {
     return &ProgramPoint::Observations;
@@ -1094,6 +1245,8 @@ private:
   /// the front of this list. The observations keep their identity and order.
   void takeObservationsFrom(ProgramPoint &Other);
 };
+static_assert(alignof(ProgramPoint) >= 8,
+              "ProgramPoint pointer tagging requires 8-byte alignment");
 
 class LoopProgramPoint final : public ProgramPoint {
 public:
@@ -1105,6 +1258,8 @@ private:
 
 public:
   LoopProgramPoint(StringRef Name, ProgramPointSite Site, BoundaryKind Kind,
+                   MAIRGraph &LoopGraph);
+  LoopProgramPoint(unsigned DefaultID, ProgramPointSite Site, BoundaryKind Kind,
                    MAIRGraph &LoopGraph);
   BoundaryKind getBoundaryKind() const { return Boundary; }
   bool isLoopPreheader() const {
@@ -1379,7 +1534,7 @@ private:
                                            MAIRGraph &LoopGraph);
 
   template <class T, class... Args> T &allocateNode(Args &&...ArgsPack);
-  std::string createProgramPointName();
+  unsigned allocateProgramPointID();
   ProgramPoint &addProgramPoint(ProgramPoint &PP);
   MemoryObject &getOrCreateMemoryObject(const Value &Base);
   void registerObservation(Observation &Obs);

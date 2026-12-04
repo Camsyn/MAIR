@@ -44,6 +44,7 @@ struct MAIRGraphResources {
   std::optional<llvm::TargetLibraryInfoImpl> OwnedLibraryImpl;
   std::optional<llvm::TargetLibraryInfo> OwnedLibrary;
   SpecificBumpPtrAllocator<MemoryObject> MemoryObjectAllocator;
+  llvm::BumpPtrAllocator ObservationAllocator;
   MAIRScalarExprOwner ScalarExprOwner;
   SpecificBumpPtrAllocator<MAIRScalarExprNode> ScalarExprAllocator;
   DenseMap<const Value *, MemoryObject *> MemoryObjects;
@@ -114,13 +115,9 @@ inline void printAbstractValue(raw_ostream &OS, const AbstractValue &Value) {
 
 bool isMaskedMemoryIntrinsic(const Instruction &I);
 
-/// A constant length in bytes, or the length value itself as a symbol.
-AbstractValue getAccessSize(const Value &Value);
-
-/// The observation of \p I accessing \p Size bytes at \p Ptr, which \p I
-/// declares aligned to \p Alignment.
-Observation makeObservation(const Instruction &I, const Value &Ptr,
-                            AbstractValue Size, AccessKind Kind,
-                            const DataLayout &DL, Align Alignment);
+/// Append the initial observation(s) of memory instruction \p Anchor to \p PP
+/// directly inside its owning graph's arena.
+void emplaceInstructionObservations(ProgramPoint &PP, const Instruction &Anchor,
+                                    const DataLayout &DL);
 
 } // namespace mair

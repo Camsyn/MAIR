@@ -2,8 +2,6 @@
 
 #include "MAIR/MAIRInternal.h"
 
-#include "llvm/ADT/DepthFirstIterator.h"
-#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
@@ -18,41 +16,9 @@
 
 using namespace llvm;
 
-namespace {
-
-struct MAIRScopeTree {
-  mair::MAIRGraph *Root = nullptr;
-};
-
-mair::MAIRGraph *scopeChild(const std::unique_ptr<mair::MAIRGraph> &Child) {
-  return Child.get();
-}
-
-} // namespace
-
-namespace llvm {
-
-template <> struct GraphTraits<MAIRScopeTree *> {
-  using NodeRef = mair::MAIRGraph *;
-  using ChildIteratorType = decltype(map_iterator(
-      std::declval<NodeRef>()->children().begin(), scopeChild));
-
-  static NodeRef getEntryNode(MAIRScopeTree *Tree) { return Tree->Root; }
-
-  static ChildIteratorType child_begin(NodeRef Scope) {
-    return map_iterator(Scope->children().begin(), scopeChild);
-  }
-
-  static ChildIteratorType child_end(NodeRef Scope) {
-    return map_iterator(Scope->children().end(), scopeChild);
-  }
-};
-
-} // namespace llvm
-
 void mair::MAIRGraph::propagateBarrier() {
-  MAIRScopeTree Tree{this};
-  for (MAIRGraph *Scope : post_order(&Tree))
+  SmallVector<MAIRGraph *, 8> Scopes = graphs();
+  for (MAIRGraph *Scope : reverse(Scopes))
     for (const auto &Child : Scope->ChildGraphs) {
       Scope->ForwardBarrier.add(Child->ForwardBarrier);
       Scope->BackwardBarrier.add(Child->BackwardBarrier);
@@ -209,8 +175,34 @@ ProgramPoint::ProgramPoint(StringRef N, ProgramPointSite S, ProgramPointGuard G)
     RepresentedBlocks.insert(Site.getBasicBlock());
 }
 
+ProgramPoint::ProgramPoint(unsigned DefaultID, const Instruction &Anchor,
+                           SiteKind K)
+    : ProgramPoint(DefaultID, ProgramPointSite::anchored(Anchor, K),
+                   AlwaysGuard{}) {}
+
+ProgramPoint::ProgramPoint(unsigned DefaultID, ProgramPointSite S,
+                           ProgramPointGuard G)
+    : DefaultNameID(DefaultID), Site(std::move(S)), Guard(std::move(G)) {
+  assert(Site.getBasicBlock() && "a program point must have an anchor");
+  if (!Site.isEdge())
+    RepresentedBlocks.insert(Site.getBasicBlock());
+}
+
+StringRef ProgramPoint::getName() const {
+  if (Name.empty() && DefaultNameID != ~0u)
+    Name = ("pp" + utostr(DefaultNameID));
+  return Name;
+}
+
+void ProgramPoint::ObservationDisposer::operator()(Observation *Obs) const {
+  if (Obs->ArenaAllocated)
+    Obs->~Observation();
+  else
+    delete Obs;
+}
+
 ProgramPoint::~ProgramPoint() {
-  Observations.clearAndDispose(std::default_delete<Observation>());
+  Observations.clearAndDispose(ObservationDisposer{});
 }
 
 LoopProgramPoint::LoopProgramPoint(StringRef Name, ProgramPointSite Site,
@@ -220,17 +212,38 @@ LoopProgramPoint::LoopProgramPoint(StringRef Name, ProgramPointSite Site,
   PointKind = ProgramPoint::Kind::Loop;
 }
 
-Observation &ProgramPoint::addObservation(const Observation &A) {
-  auto &Node = *new Observation(A.getInstructions(), A.getRegion(), A.getKind(),
-                                A.getProperties());
-  Node.Role = A.Role;
+LoopProgramPoint::LoopProgramPoint(unsigned DefaultID, ProgramPointSite Site,
+                                   BoundaryKind Kind, MAIRGraph &LoopGraph)
+    : ProgramPoint(DefaultID, std::move(Site), AlwaysGuard{}), Boundary(Kind),
+      Body(&LoopGraph) {
+  PointKind = ProgramPoint::Kind::Loop;
+}
+
+Observation &ProgramPoint::emplaceObservation(ArrayRef<Instruction *> Insts,
+                                              MemoryRegion &&R, AccessKind K,
+                                              AccessProperty P,
+                                              Observation::CoverageRole Role) {
+  MAIRGraph *Graph = getParent();
+  void *Mem =
+      Graph ? Graph->Resources->ObservationAllocator.Allocate<Observation>()
+            : ::operator new(sizeof(Observation));
+  auto &Node = *new (Mem) Observation(Observation::UninitializedTag{}, Insts,
+                                      std::move(R), K, P, Role,
+                                      /*InArena=*/Graph != nullptr);
   Observations.push_back(Node);
   Node.setParent(this);
-  if (MAIRGraph *Graph = getParent())
+  if (Graph)
     Graph->registerObservation(Node);
+  else
+    MAIROptimizationConfig::generic().initializeObservation(Node);
   ++NumObservations;
   Sorted = false;
   return Node;
+}
+
+Observation &ProgramPoint::addObservation(const Observation &A) {
+  return emplaceObservation(A.getInstructions(), MemoryRegion(A.getRegion()),
+                            A.getKind(), A.getProperties(), A.Role);
 }
 
 const ProgramPointEdge *ProgramPoint::findChild(const ProgramPoint &PP,
@@ -255,6 +268,11 @@ bool ProgramPoint::hasCompatibleMergeSemantics(
 }
 
 void ProgramPoint::sort(ObservationComparator Compare) {
+  if (NumObservations <= 1) {
+    Sorted = true;
+    SortedWith = Compare;
+    return;
+  }
   if (Sorted && SortedWith == Compare)
     return;
   Observations.sort(Compare);
@@ -266,7 +284,7 @@ ProgramPoint::iterator ProgramPoint::erase(iterator It) {
   assert(It != Observations.end() && "Cannot erase end iterator");
   --NumObservations;
   // Destroying the observation unlinks it from its memory object.
-  return Observations.eraseAndDispose(It, std::default_delete<Observation>());
+  return Observations.eraseAndDispose(It, ObservationDisposer{});
 }
 
 ProgramPoint::iterator ProgramPoint::erase(Observation &Obs) {
@@ -302,7 +320,7 @@ void ProgramPoint::takeObservationsFrom(ProgramPoint &Other) {
 std::string ProgramPoint::toString() const { return printToString(*this); }
 
 void ProgramPoint::print(raw_ostream &OS) const {
-  OS << Name << ": ";
+  OS << getName() << ": ";
   if (const auto *LoopPP = dyn_cast<LoopProgramPoint>(this)) {
     OS << (LoopPP->isLoopPreheader() ? "loop-preheader=" : "loop-exit=");
     printValueName(OS, *LoopPP->getLoopGraph().getLoop()->getHeader());
@@ -408,8 +426,19 @@ MAIRGraph::~MAIRGraph() { clearStorage(); }
 
 SmallVector<MAIRGraph *, 8> MAIRGraph::graphs() {
   assertLive("iterate");
-  MAIRScopeTree Tree{this};
-  return SmallVector<MAIRGraph *, 8>(depth_first(&Tree));
+  SmallVector<MAIRGraph *, 8> Result;
+  if (ChildGraphs.empty()) {
+    Result.push_back(this);
+    return Result;
+  }
+  SmallVector<MAIRGraph *, 8> Worklist{this};
+  while (!Worklist.empty()) {
+    MAIRGraph *Scope = Worklist.pop_back_val();
+    Result.push_back(Scope);
+    for (const auto &Child : reverse(Scope->ChildGraphs))
+      Worklist.push_back(Child.get());
+  }
+  return Result;
 }
 
 SmallVector<const MAIRGraph *, 8> MAIRGraph::graphs() const {
@@ -418,8 +447,13 @@ SmallVector<const MAIRGraph *, 8> MAIRGraph::graphs() const {
 }
 
 SmallVector<ProgramPoint *, 16> MAIRGraph::allProgramPoints() {
+  SmallVector<MAIRGraph *, 8> Scopes = graphs();
+  size_t Total = 0;
+  for (const MAIRGraph *Graph : Scopes)
+    Total += Graph->size();
   SmallVector<ProgramPoint *, 16> Result;
-  for (MAIRGraph *Graph : graphs())
+  Result.reserve(Total);
+  for (MAIRGraph *Graph : Scopes)
     for (ProgramPoint &PP : *Graph)
       Result.push_back(&PP);
   return Result;
@@ -464,8 +498,8 @@ T &MAIRGraph::allocateNode(Args &&...ArgsPack) {
     return *new (GraphAllocator.Allocate()) T(std::forward<Args>(ArgsPack)...);
 }
 
-std::string MAIRGraph::createProgramPointName() {
-  return (Twine("pp") + Twine(Resources->NextProgramPointID++)).str();
+unsigned MAIRGraph::allocateProgramPointID() {
+  return Resources->NextProgramPointID++;
 }
 
 ProgramPoint &MAIRGraph::addProgramPoint(ProgramPoint &PP) {
@@ -582,7 +616,7 @@ ProgramPoint &MAIRGraph::createBBProgramPoint(const BasicBlock &BB,
       IsEntry ? &*BB.getFirstNonPHIIt() : BB.getTerminator();
   assert(Anchor && "a basic-block program point must have an anchor");
   ProgramPoint &PP = addProgramPoint(allocateNode<ProgramPoint>(
-      createProgramPointName(), *Anchor,
+      allocateProgramPointID(), *Anchor,
       IsEntry ? ProgramPoint::SiteKind::BasicBlockEntry
               : ProgramPoint::SiteKind::BasicBlockExit));
   (IsEntry ? BBEntryRepresentatives : BBExitRepresentatives)[&BB] = &PP;
@@ -595,19 +629,9 @@ ProgramPoint &MAIRGraph::createInstProgramPoint(const BasicBlock &BB,
   assert(Anchor.getParent() == &BB &&
          "a memory-instruction program point anchor must belong to its block");
   auto &PP = addProgramPoint(allocateNode<ProgramPoint>(
-      createProgramPointName(), Anchor, ProgramPoint::SiteKind::MemoryInst));
-  const DataLayout &DL = Anchor.getModule()->getDataLayout();
-  if (const auto *Transfer = dyn_cast<AnyMemTransferInst>(&Anchor)) {
-    AbstractValue Length = getAccessSize(*Transfer->getLength());
-    PP.addObservation(makeObservation(Anchor, *Transfer->getRawDest(), Length,
-                                      AccessKind::Write, DL,
-                                      Transfer->getDestAlign().valueOrOne()));
-    PP.addObservation(makeObservation(Anchor, *Transfer->getRawSource(), Length,
-                                      AccessKind::Read, DL,
-                                      Transfer->getSourceAlign().valueOrOne()));
-  } else {
-    PP.addObservation(Observation::fromInstruction(Anchor, DL));
-  }
+      allocateProgramPointID(), Anchor, ProgramPoint::SiteKind::MemoryInst));
+  emplaceInstructionObservations(PP, Anchor,
+                                 Anchor.getModule()->getDataLayout());
   return PP;
 }
 
@@ -615,7 +639,7 @@ ProgramPoint &MAIRGraph::createProgramPoint(ProgramPointSite Site,
                                             ProgramPointGuard Guard) {
   assertLive("create a program point on");
   return addProgramPoint(allocateNode<ProgramPoint>(
-      createProgramPointName(), std::move(Site), std::move(Guard)));
+      allocateProgramPointID(), std::move(Site), std::move(Guard)));
 }
 
 LoopProgramPoint &
@@ -623,7 +647,7 @@ MAIRGraph::createLoopProgramPoint(ProgramPointSite Site,
                                   LoopProgramPoint::BoundaryKind Kind,
                                   MAIRGraph &LoopGraph) {
   assertLive("create a loop program point on");
-  auto &PP = allocateNode<LoopProgramPoint>(createProgramPointName(),
+  auto &PP = allocateNode<LoopProgramPoint>(allocateProgramPointID(),
                                             std::move(Site), Kind, LoopGraph);
   addProgramPoint(PP);
   return PP;
@@ -732,6 +756,7 @@ void MAIRGraph::clearStorage() {
   LoopPointAllocator.DestroyAll();
   ProgramPoints.clear();
   if (OwnedResources) {
+    Resources->ObservationAllocator.Reset();
     Resources->ScalarExprAllocator.DestroyAll();
     Resources->MemoryObjectAllocator.DestroyAll();
     Resources->MemoryObjects.clear();
@@ -858,14 +883,17 @@ void MAIRGraph::addEdge(ProgramPoint &From, ProgramPoint &To, PPEdgeKind Kind,
   // invariant in it is invariant in the other too.
   auto ParentIt = findEdge(To.Parents, From, Kind);
   assert(ParentIt != To.Parents.end() && "MAIR edge lists are not symmetric");
-  ChildIt->Barrier.add(Barrier);
-  ParentIt->Barrier = ChildIt->Barrier;
-  if (!Iterated || (ChildIt->Iterated && ChildIt->Iterated->contains(Iterated)))
+  BarrierSummary MergedBarrier = ChildIt->getBarrier();
+  MergedBarrier.add(Barrier);
+  ChildIt->setBarrier(MergedBarrier);
+  ParentIt->setBarrier(MergedBarrier);
+  const Cycle *PrevIterated = ChildIt->getIteratedCycle();
+  if (!Iterated || (PrevIterated && PrevIterated->contains(Iterated)))
     return;
-  assert((!ChildIt->Iterated || Iterated->contains(ChildIt->Iterated)) &&
+  assert((!PrevIterated || Iterated->contains(PrevIterated)) &&
          "cycles iterated along one edge must be nested");
-  ChildIt->Iterated = Iterated;
-  ParentIt->Iterated = Iterated;
+  ChildIt->setIteratedCycle(Iterated);
+  ParentIt->setIteratedCycle(Iterated);
 }
 
 void MAIRGraph::removeEdge(ProgramPoint &From, ProgramPoint &To,

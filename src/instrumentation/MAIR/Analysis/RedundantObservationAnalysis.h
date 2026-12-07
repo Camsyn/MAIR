@@ -14,6 +14,8 @@
 
 namespace mair {
 
+class SymbolicRangeOracle;
+
 /// Which program points can witness the observations of which others.
 ///
 /// A source program point reaches a target when a path of one or more typed
@@ -88,7 +90,8 @@ public:
   bool
   isCovered(const Observation &Obs,
             const llvm::SmallPtrSetImpl<const Observation *> &ExcludedSources,
-            llvm::ScalarEvolution *SE = nullptr) const;
+            llvm::ScalarEvolution *SE = nullptr,
+            SymbolicRangeOracle *Oracle = nullptr) const;
   size_t getNumRelations() const { return Relations.size(); }
 
 private:

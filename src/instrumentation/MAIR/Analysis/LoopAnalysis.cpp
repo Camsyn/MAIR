@@ -431,6 +431,16 @@ const SCEV *getSCEVOf(const MAIRScalarExpr &Expr, ScalarEvolution &SE) {
     auto *V = const_cast<Value *>(Expr.getLLVMValue());
     return V && SE.isSCEVable(V->getType()) ? SE.getSCEV(V) : nullptr;
   }
+  case Kind::PtrToInt: {
+    if (Expr.operands().size() != 1 || !Ty->isIntegerTy())
+      return nullptr;
+    const SCEV *Operand = getSCEVOf(Expr.operands().front(), SE);
+    if (!Operand || !Operand->getType()->isPointerTy() ||
+        SE.getTypeSizeInBits(Operand->getType()) != Ty->getIntegerBitWidth())
+      return nullptr;
+    const SCEV *IntExpr = SE.getLosslessPtrToIntExpr(Operand);
+    return isa<SCEVCouldNotCompute>(IntExpr) ? nullptr : IntExpr;
+  }
   case Kind::Truncate:
   case Kind::ZeroExtend:
   case Kind::SignExtend: {

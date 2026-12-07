@@ -29,6 +29,7 @@ set(MAIR_TEST_SOURCES
   ObjectBoundsEliminationPassTest.cpp
   RedundantObservationEliminationPassTest.cpp
   SimplifyGraphPassTest.cpp
+  SymbolicRangeOracleTest.cpp
   $<TARGET_OBJECTS:MAIRCore>
 )
 

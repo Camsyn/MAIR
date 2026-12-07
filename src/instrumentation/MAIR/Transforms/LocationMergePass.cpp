@@ -1,12 +1,14 @@
 #include "MAIR/Transforms/LocationMergePass.h"
 #include "MAIR/Analysis/LoopAnalysis.h"
 #include "MAIR/Analysis/MAIRStatAnalysis.h"
+#include "MAIR/Analysis/SymbolicRangeOracle.h"
 #include "MAIR/MAIR.h"
 #include "MAIR/MAIRStatLog.h"
 
 #include "llvm/ADT/Statistic.h"
 
 #include <iterator>
+#include <optional>
 
 using namespace llvm;
 
@@ -24,17 +26,14 @@ namespace {
 using ObservationIterator = ProgramPoint::iterator;
 
 enum class MergeClass : uint8_t {
-  ConcreteContiguous,
-  NonConcreteContiguous,
+  Contiguous,
   Masked,
   Periodic,
 };
 
 MergeClass getMergeClass(const Observation &Obs) {
-  if (Obs.hasConcreteRange())
-    return MergeClass::ConcreteContiguous;
   if (Obs.isContiguous())
-    return MergeClass::NonConcreteContiguous;
+    return MergeClass::Contiguous;
   if (Obs.getMaskedRegion())
     return MergeClass::Masked;
   return MergeClass::Periodic;
@@ -73,6 +72,10 @@ bool compareForLocationMerge(const Observation &LHS, const Observation &RHS) {
   MergeClass RClass = getMergeClass(RHS);
   if (LClass != RClass)
     return LClass < RClass;
+
+  if (LClass == MergeClass::Contiguous &&
+      LHS.hasConcreteRange() != RHS.hasConcreteRange())
+    return LHS.hasConcreteRange();
 
   const AbstractAccess *LBounds = getLocationBounds(LHS);
   const AbstractAccess *RBounds = getLocationBounds(RHS);
@@ -124,21 +127,126 @@ bool mergeConcreteRange(ProgramPoint &PP, ObservationIterator Begin,
   return Changed;
 }
 
-bool mergeNonConcreteRange(ProgramPoint &PP, ObservationIterator Begin,
-                           ObservationIterator End, ScalarEvolution *SE) {
+bool mergeNonConcretePairwise(ProgramPoint &PP, ObservationIterator Begin,
+                              ObservationIterator End, ScalarEvolution *SE,
+                              SymbolicRangeOracle *Oracle,
+                              const Instruction *Context) {
   bool Changed = false;
 
   for (ObservationIterator Current = Begin; Current != End; ++Current) {
     for (ObservationIterator Next = std::next(Current); Next != End;) {
-      if (!Current->mergeWith(*Next, SE)) {
+      bool MergedOK = false;
+      if (Oracle && Current->isContiguous() && Next->isContiguous()) {
+        if (std::optional<AbstractAccess> Merged =
+                Oracle->tryMergeContiguous(*Current, *Next, Context)) {
+          MergedOK = Current->mergeContiguous(*Next, std::move(*Merged));
+          if (MergedOK)
+            Oracle->invalidate(*Current);
+        }
+      } else {
+        MergedOK = Current->mergeWith(*Next, SE);
+      }
+      if (!MergedOK) {
         ++Next;
         continue;
       }
+      if (Oracle)
+        Oracle->invalidate(*Next);
       eraseMergedObservation(PP, Next);
       Next = std::next(Current);
       Changed = true;
     }
   }
+  return Changed;
+}
+
+/// Merge a Contiguous run [Begin, End) containing at least one non-concrete
+/// observation:
+/// 1. Sweep the concrete prefix in O(C).
+/// 2. Sort constant-sized affine observations (including negative constant GEP
+///    offsets under Anchor::Zero and struct fields under a shared anchor) in
+///    O(K log K) and sweep in O(K).
+/// 3. Run pairwise symbolic abutment/containment on any remaining variable-size
+///    or opaque items (such as [0, len) + [len, len + 1)).
+bool mergeMixedContiguousRun(ProgramPoint &PP, ObservationIterator Begin,
+                             ObservationIterator SymBegin,
+                             ObservationIterator End, ScalarEvolution *SE,
+                             SymbolicRangeOracle *Oracle,
+                             const Instruction *Context) {
+  bool Changed = false;
+  if (Begin != SymBegin && std::next(Begin) != SymBegin)
+    Changed |= mergeConcreteRange(PP, Begin, SymBegin, SE);
+
+  if (!Oracle)
+    return Changed |
+           mergeNonConcretePairwise(PP, Begin, End, SE, nullptr, Context);
+
+  struct AnchoredEntry {
+    ObservationIterator It;
+    uint32_t GroupId;
+    int64_t Start;
+    int64_t End;
+    unsigned Order;
+    bool Erased = false;
+  };
+  SmallDenseMap<SymbolicAnchor, uint32_t, 8> AnchorGroups;
+  SmallVector<AnchoredEntry, 16> Anchored;
+  bool HasVariableOrOpaque = false;
+  unsigned Order = 0;
+  for (ObservationIterator It = Begin; It != End; ++It, ++Order) {
+    const SymbolicRange &R = Oracle->getRange(*It);
+    if (R.HasConstSize && !R.StartAnchor.isOpaque()) {
+      auto [GIt, Inserted] =
+          AnchorGroups.try_emplace(R.StartAnchor, AnchorGroups.size());
+      Anchored.push_back({It, GIt->second, R.StartDelta, R.EndDelta, Order});
+    } else {
+      HasVariableOrOpaque = true;
+    }
+  }
+
+  if (Anchored.size() > 1) {
+    llvm::sort(Anchored, [](const AnchoredEntry &A, const AnchoredEntry &B) {
+      if (A.GroupId != B.GroupId)
+        return A.GroupId < B.GroupId;
+      if (A.Start != B.Start)
+        return A.Start < B.Start;
+      if (A.End != B.End)
+        return A.End > B.End;
+      return A.Order < B.Order;
+    });
+
+    for (size_t I = 0; I < Anchored.size();) {
+      size_t J = I + 1;
+      while (J < Anchored.size() && Anchored[J].GroupId == Anchored[I].GroupId)
+        ++J;
+
+      size_t CurIdx = I;
+      for (size_t NextIdx = I + 1; NextIdx < J; ++NextIdx) {
+        if (Anchored[NextIdx].Start > Anchored[CurIdx].End) {
+          CurIdx = NextIdx;
+          continue;
+        }
+        std::optional<AbstractAccess> Merged = Oracle->tryMergeContiguous(
+            *Anchored[CurIdx].It, *Anchored[NextIdx].It, Context);
+        if (!Merged || !Anchored[CurIdx].It->mergeContiguous(
+                           *Anchored[NextIdx].It, std::move(*Merged))) {
+          CurIdx = NextIdx;
+          continue;
+        }
+        Anchored[CurIdx].End =
+            std::max(Anchored[CurIdx].End, Anchored[NextIdx].End);
+        Oracle->invalidate(*Anchored[CurIdx].It);
+        Oracle->invalidate(*Anchored[NextIdx].It);
+        eraseMergedObservation(PP, Anchored[NextIdx].It);
+        Anchored[NextIdx].Erased = true;
+        Changed = true;
+      }
+      I = J;
+    }
+  }
+
+  if (HasVariableOrOpaque)
+    Changed |= mergeNonConcretePairwise(PP, Begin, End, SE, Oracle, Context);
   return Changed;
 }
 
@@ -156,7 +264,6 @@ SmallVector<int64_t, 4> findInterleavedGroup(ArrayRef<int64_t> Slices,
     const uint64_t M = AbsStride / Gap;
     if (AbsStride % Gap != 0 || M > Slices.size() + 1)
       continue;
-    // Current is slice -Lowest of the group starting at distance Lowest * g.
     const int64_t G = Gap;
     for (int64_t Lowest = 1 - static_cast<int64_t>(M); Lowest <= 0; ++Lowest) {
       SmallVector<int64_t, 4> Group;
@@ -171,9 +278,7 @@ SmallVector<int64_t, 4> findInterleavedGroup(ArrayRef<int64_t> Slices,
 }
 
 /// Merge each group of periodic observations that are the interleaved slices
-/// of one periodic region (PeriodicRegion::mergeInterleaved). A group is found
-/// from its member listed first, which absorbs the others, so no observation
-/// at or before Current is erased.
+/// of one periodic region (PeriodicRegion::mergeInterleaved).
 bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
                            ObservationIterator End) {
   bool Changed = false;
@@ -186,9 +291,6 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
       continue;
     }
     const DataLayout &DL = Provenance->getDataLayout();
-    // 1. Collect the first candidate slice at each distinct start distance in
-    // list order, so that sources are appended in order; equal regions were
-    // merged before.
     SmallVector<int64_t, 4> Distances;
     SmallVector<ObservationIterator, 4> Candidates;
     for (ObservationIterator Next = std::next(Current); Next != End; ++Next)
@@ -203,14 +305,12 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
       ++Current;
       continue;
     }
-    // 2. Select the largest gap-free interleaved group around Current.
     SmallVector<int64_t, 4> Group = findInterleavedGroup(
         Distances, Region->getStride().getConstant().abs().getZExtValue());
     if (Group.empty()) {
       ++Current;
       continue;
     }
-    // 3. Merge the selected slices into Current and erase the absorbed ones.
     SmallVector<ObservationIterator, 4> Members;
     SmallVector<const Observation *, 4> Others;
     for (auto [D, It] : zip(Distances, Candidates))
@@ -225,18 +325,21 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
     for (ObservationIterator It : Members)
       eraseMergedObservation(PP, It);
     Changed = true;
-    // The merged region has a smaller stride and may interleave again.
   }
   return Changed;
 }
 
-bool mergeLocations(ProgramPoint &PP, ScalarEvolution *SE) {
+bool mergeLocations(ProgramPoint &PP, ScalarEvolution *SE,
+                    SymbolicRangeOracle *Oracle) {
   if (PP.size() <= 1)
     return false;
   // 1. Sort observations by memory object, capability, level, and offset.
   PP.sort(compareForLocationMerge);
 
-  // 2. Partition into compatible merge runs and merge pairwise or interleaved.
+  const Instruction *Context = &PP.getAnchor();
+
+  // 2. Partition into compatible merge runs and merge concrete, affine, or
+  // interleaved observations.
   bool Changed = false;
   for (ObservationIterator Begin = PP.begin(); Begin != PP.end();) {
     if (!Begin->isMergeable()) {
@@ -248,15 +351,24 @@ bool mergeLocations(ProgramPoint &PP, ScalarEvolution *SE) {
     while (End != PP.end() && hasSameMergeClass(*Begin, *End))
       ++End;
 
-    // Symbolic ranges and periodic regions have no order to sort by, so they
-    // try every pair.
-    if (Begin->hasConcreteRange())
-      Changed |= mergeConcreteRange(PP, Begin, End, SE);
-    else
-      Changed |= mergeNonConcreteRange(PP, Begin, End, SE);
-    // Slices that leave gaps do not merge pairwise; they may interleave.
-    if (getMergeClass(*Begin) == MergeClass::Periodic)
-      Changed |= mergeInterleavedRange(PP, Begin, End);
+    MergeClass Class = getMergeClass(*Begin);
+    if (Class == MergeClass::Contiguous) {
+      ObservationIterator SymBegin = Begin;
+      while (SymBegin != End && SymBegin->hasConcreteRange())
+        ++SymBegin;
+      if (SymBegin == End) {
+        // Pure concrete fast path: untouched O(C) linear sweep.
+        Changed |= mergeConcreteRange(PP, Begin, End, SE);
+      } else {
+        Changed |= mergeMixedContiguousRun(PP, Begin, SymBegin, End, SE, Oracle,
+                                           Context);
+      }
+    } else {
+      Changed |= mergeNonConcretePairwise(PP, Begin, End, SE,
+                                          /*Oracle=*/nullptr, Context);
+      if (Class == MergeClass::Periodic)
+        Changed |= mergeInterleavedRange(PP, Begin, End);
+    }
     Begin = End;
   }
   return Changed;
@@ -269,22 +381,27 @@ PreservedAnalyses LocationMergePass::run(MAIRGraph &G,
   MAIRStatScope Scope("locationmerge", Ordinal, G, NumInputObservations, [&] {
     return MAIRStat::compute(G).getNumObservations();
   });
-  bool NeedsSE = false;
+  bool NeedsOracle = false;
   for (const ProgramPoint &PP : G) {
     if (PP.size() <= 1)
       continue;
     for (const Observation &Obs : PP)
       if (Obs.isMergeable() && !Obs.hasConcreteRange()) {
-        NeedsSE = true;
+        NeedsOracle = true;
         break;
       }
-    if (NeedsSE)
+    if (NeedsOracle)
       break;
   }
-  ScalarEvolution *SE = NeedsSE ? getOptionalSE(G, AM) : nullptr;
+  ScalarEvolution *SE = NeedsOracle ? getOptionalSE(G, AM) : nullptr;
+  AssumptionCache *AC = NeedsOracle ? getOptionalAC(G, AM) : nullptr;
+  std::optional<SymbolicRangeOracle> Oracle;
+  if (NeedsOracle)
+    Oracle.emplace(G, SE, AC);
+
   bool Changed = false;
   for (ProgramPoint &PP : G)
-    Changed |= mergeLocations(PP, SE);
+    Changed |= mergeLocations(PP, SE, Oracle ? &*Oracle : nullptr);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 

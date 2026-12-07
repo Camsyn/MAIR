@@ -1,0 +1,224 @@
+#pragma once
+
+#include "MAIR/MAIR.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseMapInfo.h"
+#include "llvm/ADT/PointerIntPair.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <cstdint>
+#include <optional>
+#include <utility>
+
+namespace llvm {
+class AssumptionCache;
+class BasicBlock;
+class DataLayout;
+class DominatorTree;
+class Instruction;
+class Loop;
+class ScalarEvolution;
+class SCEV;
+} // namespace llvm
+
+namespace mair {
+
+/// Canonical base-relative symbolic origin stripped of constant byte offsets.
+/// Fits in a single 8-byte pointer word.
+class SymbolicAnchor {
+public:
+  enum class Kind : uint8_t {
+    Zero = 0,     ///< Pure signed constant byte offset from Base.
+    IRValue = 1,  ///< Single unscaled LLVM Value* byte offset.
+    Interned = 2, ///< Interned linear/SCEV expression owned by the oracle.
+    Opaque = 3,   ///< Unanalyzable; Payload is a unique Observation/Value tag.
+  };
+
+private:
+  llvm::PointerIntPair<const void *, 2, Kind> Repr;
+
+public:
+  SymbolicAnchor() = default;
+  SymbolicAnchor(Kind K, const void *Ptr) : Repr(Ptr, K) {}
+
+  static SymbolicAnchor zero() { return {Kind::Zero, nullptr}; }
+  static SymbolicAnchor irValue(const llvm::Value &V) {
+    return {Kind::IRValue, &V};
+  }
+  static SymbolicAnchor interned(uintptr_t Id) {
+    // Shift left by 3 so the low 2 bits remain zero for PointerIntPair.
+    return {Kind::Interned, reinterpret_cast<const void *>(Id << 3)};
+  }
+  static SymbolicAnchor opaque(const void *UniqueTag) {
+    return {Kind::Opaque, UniqueTag};
+  }
+
+  Kind getKind() const { return Repr.getInt(); }
+  bool isZero() const { return getKind() == Kind::Zero; }
+  bool isOpaque() const { return getKind() == Kind::Opaque; }
+  const void *getPayload() const { return Repr.getPointer(); }
+  const void *getOpaqueValue() const { return Repr.getOpaqueValue(); }
+
+  friend bool operator==(SymbolicAnchor LHS, SymbolicAnchor RHS) {
+    return LHS.Repr == RHS.Repr;
+  }
+  friend bool operator!=(SymbolicAnchor LHS, SymbolicAnchor RHS) {
+    return !(LHS == RHS);
+  }
+};
+
+/// Base-relative affine endpoints [StartAnchor + StartDelta, EndAnchor +
+/// EndDelta) cached lazily inside SymbolicRangeOracle for non-concrete
+/// observations.
+struct SymbolicRange {
+  const llvm::Value *Base = nullptr;
+  SymbolicAnchor StartAnchor;
+  int64_t StartDelta = 0;
+  SymbolicAnchor EndAnchor;
+  int64_t EndDelta = 0;
+  const llvm::SCEV *OffsetSCEV = nullptr;
+  const llvm::SCEV *SizeSCEV = nullptr;
+  bool HasConstSize = false;
+  bool HasKnownSize = false;
+  bool Tier2Populated = false;
+
+  uint64_t getConstSize() const {
+    assert(HasConstSize && "range does not have a constant byte size");
+    return static_cast<uint64_t>(EndDelta) - static_cast<uint64_t>(StartDelta);
+  }
+};
+
+enum class RangeRelation : uint8_t {
+  Unknown = 0,
+  Disjoint,
+  LeftAbutsRight,     ///< A.End == B.Begin
+  RightAbutsLeft,     ///< B.End == A.Begin
+  Equal,              ///< A.Begin == B.Begin && A.End == B.End
+  AContainsB,         ///< B is a subset of A
+  BContainsA,         ///< A is a subset of B
+  OverlapsContiguous, ///< Overlapping without containment; union is gap-free
+};
+
+struct SymbolicQueryBudget {
+  unsigned MaxCandidatesPerTarget = 32;
+  unsigned MaxSCEVNormalizations = 2048;
+  unsigned MaxPredicateQueries = 256;
+
+  unsigned NormalizationsUsed = 0;
+  unsigned PredicateQueriesUsed = 0;
+
+  bool canNormalizeSCEV() const {
+    return NormalizationsUsed < MaxSCEVNormalizations;
+  }
+  bool canQueryPredicate() const {
+    return PredicateQueriesUsed < MaxPredicateQueries;
+  }
+};
+
+/// On-demand, pass-scoped symbolic range normalizer and two-range solver.
+/// Keeps Observation (168B) and AbstractAccess (56B) completely untouched so
+/// concrete-range fast paths pay zero memory or branch overhead.
+class SymbolicRangeOracle {
+public:
+  struct LinearTerm {
+    const llvm::Value *Val = nullptr;
+    int64_t Scale = 0;
+    bool ZeroExtended = false;
+
+    bool operator==(const LinearTerm &Other) const {
+      return Val == Other.Val && Scale == Other.Scale &&
+             ZeroExtended == Other.ZeroExtended;
+    }
+  };
+
+private:
+  MAIRGraph &Graph;
+  const llvm::DataLayout *DL = nullptr;
+  llvm::ScalarEvolution *SE = nullptr;
+  llvm::AssumptionCache *AC = nullptr;
+  SymbolicQueryBudget Budget;
+
+  llvm::SmallDenseMap<const Observation *, SymbolicRange, 32> RangeCache;
+  llvm::SmallVector<llvm::SmallVector<LinearTerm, 2>, 16> InternedLinearAnchors;
+  llvm::DenseMap<const llvm::SCEV *, uintptr_t> InternedSCEVAnchors;
+  uintptr_t NextInternId = 1;
+
+  struct DomConstraintCacheEntry;
+  std::unique_ptr<DomConstraintCacheEntry> DomCache;
+  llvm::DenseMap<uint64_t, RangeRelation> RelationMemo;
+
+  uintptr_t internLinearTerms(llvm::ArrayRef<LinearTerm> Terms);
+  uintptr_t internSCEVAnchor(const llvm::SCEV *S);
+  void populateTier2(const Observation &Obs, SymbolicRange &R);
+
+public:
+  explicit SymbolicRangeOracle(MAIRGraph &G,
+                               llvm::ScalarEvolution *SE = nullptr,
+                               llvm::AssumptionCache *AC = nullptr,
+                               SymbolicQueryBudget B = {});
+  ~SymbolicRangeOracle();
+
+  SymbolicRangeOracle(const SymbolicRangeOracle &) = delete;
+  SymbolicRangeOracle &operator=(const SymbolicRangeOracle &) = delete;
+
+  SymbolicQueryBudget &getBudget() { return Budget; }
+  llvm::ScalarEvolution *getSE() const { return SE; }
+
+  /// Invalidate cached entry when an Observation is mutated in-place or erased.
+  void invalidate(const Observation &Obs) { RangeCache.erase(&Obs); }
+
+  /// Lazy decomposition of a contiguous or masked-bounds observation.
+  const SymbolicRange &getRange(const Observation &Obs);
+
+  /// Fast outer constant bounds [Lo, Hi) of Obs's byte offset footprint
+  /// relative to Base, using Tier-1 KnownBits or Tier-2 SCEV ConstantRange +
+  /// loop guards.
+  std::optional<std::pair<int64_t, int64_t>>
+  getFastOuterBounds(const Observation &Obs,
+                     const llvm::Loop *ContextLoop = nullptr);
+
+  /// Whether Obs's byte footprint provably lies within concrete [Begin, End)
+  /// relative to Base when execution reaches Ctx.
+  bool isContainedInConcrete(const Observation &Obs, uint64_t Begin,
+                             uint64_t End,
+                             const llvm::Instruction *Ctx = nullptr);
+
+  /// General two-range relation at Ctx (assumes both share a Base).
+  RangeRelation relate(const Observation &A, const Observation &B,
+                       const llvm::Instruction *Ctx = nullptr);
+
+  /// Whether Witness covers Target at Ctx (checking observation metadata +
+  /// symbolic range containment).
+  bool covers(const Observation &Witness, const Observation &Target,
+              const llvm::Instruction *Ctx = nullptr);
+
+  /// Attempt gap-free merge of two contiguous observations A and B (including
+  /// negative constant offsets and symbolic-length endpoint abutment such as
+  /// [0, len) + [len, len + c)), returning the merged AbstractAccess if valid.
+  std::optional<AbstractAccess>
+  tryMergeContiguous(const Observation &A, const Observation &B,
+                     const llvm::Instruction *Ctx = nullptr);
+};
+
+} // namespace mair
+
+namespace llvm {
+template <> struct DenseMapInfo<mair::SymbolicAnchor> {
+  static mair::SymbolicAnchor getEmptyKey() {
+    return mair::SymbolicAnchor(mair::SymbolicAnchor::Kind::Opaque,
+                                DenseMapInfo<const void *>::getEmptyKey());
+  }
+  static mair::SymbolicAnchor getTombstoneKey() {
+    return mair::SymbolicAnchor(mair::SymbolicAnchor::Kind::Opaque,
+                                DenseMapInfo<const void *>::getTombstoneKey());
+  }
+  static unsigned getHashValue(const mair::SymbolicAnchor &Val) {
+    return DenseMapInfo<const void *>::getHashValue(Val.getOpaqueValue());
+  }
+  static bool isEqual(const mair::SymbolicAnchor &LHS,
+                      const mair::SymbolicAnchor &RHS) {
+    return LHS == RHS;
+  }
+};
+} // namespace llvm

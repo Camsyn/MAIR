@@ -487,6 +487,25 @@ bool Observation::mergeWith(const Observation &Other, ScalarEvolution *SE) {
   return true;
 }
 
+bool Observation::mergeContiguous(const Observation &Other,
+                                  AbstractAccess Merged) {
+  if (!canMergeObservations(*this, Other) || Merged.getBase() != getBase())
+    return false;
+  const auto *ThisAccess = getContiguousRegion();
+  const auto *OtherAccess = Other.getContiguousRegion();
+  if (!ThisAccess || !OtherAccess)
+    return false;
+  const bool PrependOther = Merged == *OtherAccess && Merged != *ThisAccess;
+  Region = std::move(Merged);
+  if (PrependOther)
+    Insts.prepend(Other.getInstructions());
+  else
+    Insts.append(Other.getInstructions());
+  Properties |= Other.Properties;
+  mergeKind(Other.Kind);
+  return true;
+}
+
 bool Observation::mergeInterleaved(ArrayRef<const Observation *> Others) {
   const PeriodicRegion *ThisPeriodic = getPeriodicRegion();
   const Instruction *Provenance = getInstruction();

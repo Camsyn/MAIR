@@ -1,6 +1,8 @@
 #include "MAIR/Analysis/RedundantObservationAnalysis.h"
+#include "MAIR/Analysis/SymbolicRangeOracle.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
@@ -53,7 +55,7 @@ RedundantObservationInfo::findRelation(const RelationKey &Key) const {
 bool RedundantObservationInfo::isCovered(
     const Observation &Obs,
     const SmallPtrSetImpl<const Observation *> &ExcludedSources,
-    ScalarEvolution *SE) const {
+    ScalarEvolution *SE, SymbolicRangeOracle *Oracle) const {
   if (!mayBeCovered(Obs))
     return false;
   const ProgramPoint *Target = Obs.getParent();
@@ -70,10 +72,28 @@ bool RedundantObservationInfo::isCovered(
   const unsigned Component = Reach.ComponentOf[PointIndex.find(Target)->second];
   if (Reach.NumReachingObservations[Component] == 0)
     return false;
+
+  const bool TargetConcrete = Obs.hasConcreteRange();
+  unsigned SymbolicProbes = 0;
+  const unsigned MaxSymbolicProbes =
+      Oracle ? Oracle->getBudget().MaxCandidatesPerTarget : 0;
+
   auto Covers = [&](const Observation &Source) {
-    return !ExcludedSources.contains(&Source) &&
-           Source.covers(Obs, SE).isFull() &&
-           (closedCycles(Source) & ~Closed) == 0;
+    // 1. Cheapest metadata & cycle-invariance filters run before any range or
+    // symbolic solver query.
+    if (ExcludedSources.contains(&Source) ||
+        Source.getLevel() < Obs.getLevel() ||
+        (closedCycles(Source) & ~Closed) != 0)
+      return false;
+    // 2. Concrete-vs-concrete fast path never touches SymbolicRangeOracle.
+    if (TargetConcrete && Source.hasConcreteRange())
+      return Source.covers(Obs).isFull();
+    if (!Oracle)
+      return Source.covers(Obs, SE).isFull();
+    if (SymbolicProbes >= MaxSymbolicProbes)
+      return Source.covers(Obs, SE).isFull();
+    ++SymbolicProbes;
+    return Oracle->covers(Source, Obs, &Target->getAnchor());
   };
 
   // A witness is an observation of the same memory object at a reaching

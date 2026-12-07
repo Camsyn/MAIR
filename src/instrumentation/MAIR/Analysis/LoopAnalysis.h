@@ -119,4 +119,12 @@ inline llvm::ScalarEvolution *getOptionalSE(MAIRGraph &G,
   return Loops.isAvailable() ? &Loops.getSE() : nullptr;
 }
 
+inline llvm::AssumptionCache *getOptionalAC(MAIRGraph &G,
+                                            MAIRGraphAnalysisManager &AM) {
+  if (!AM.isPassRegistered<LoopAnalysis>())
+    return nullptr;
+  MAIRLoopInfo &Loops = AM.getResult<LoopAnalysis>(G);
+  return Loops.isAvailable() ? &Loops.getAssumptionCache() : nullptr;
+}
+
 } // namespace mair

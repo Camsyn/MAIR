@@ -2,6 +2,7 @@
 #include "MAIR/Analysis/LoopAnalysis.h"
 #include "MAIR/Analysis/MAIRStatAnalysis.h"
 #include "MAIR/Analysis/RedundantObservationAnalysis.h"
+#include "MAIR/Analysis/SymbolicRangeOracle.h"
 #include "MAIR/MAIRStatLog.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
@@ -9,6 +10,7 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/CheckedArithmetic.h"
 
+#include <algorithm>
 #include <array>
 #include <iterator>
 #include <optional>
@@ -39,6 +41,7 @@ struct ConcreteRange {
 
 struct ConcreteObservation {
   Observation *Obs = nullptr;
+  uint64_t Begin = 0;
   uint64_t End = 0;
 };
 
@@ -106,25 +109,139 @@ unsigned eraseObservations(SmallVectorImpl<Observation *> &Observations) {
   return Observations.size();
 }
 
-/// Select the observations of [Begin, End), the observations of one memory
-/// object that have no concrete range, that another of them covers. Every
-/// pair is tried. Targets are visited last to first and witnesses first to
-/// last, so of two observations that cover each other the first in the list
-/// stays. A witness is never deleted afterwards: coverage need not be
-/// transitive (cross-atomic coverage needs both sides mergeable), so each
-/// deleted observation keeps its own witness.
+/// Sweep a sorted ConcreteRun in O(C), appending covered observations to
+/// Redundant and optionally collecting surviving concrete observations.
+void sweepConcreteRun(ArrayRef<ConcreteObservation> ConcreteRun,
+                      SmallVectorImpl<Observation *> &Redundant,
+                      SmallVectorImpl<ConcreteObservation> *Survivors) {
+  if (ConcreteRun.size() == 1) {
+    if (Survivors && ConcreteRun.front().Obs->isDeletable())
+      Survivors->push_back(ConcreteRun.front());
+    return;
+  }
+  WitnessesByAtomicity AllWitnesses{};
+  WitnessesByAtomicity MergeableWitnesses{};
+  for (const ConcreteObservation &Candidate : ConcreteRun) {
+    Observation &Obs = *Candidate.Obs;
+    const unsigned Atomicity = Obs.isAtomic();
+    bool Covered = Obs.isDeletable() &&
+                   hasCoveringWitness(AllWitnesses[Atomicity], Candidate);
+    if (!Covered && Obs.isDeletable() && Obs.isMergeable())
+      Covered = hasCoveringWitness(MergeableWitnesses[!Atomicity], Candidate);
+
+    if (Covered) {
+      Redundant.push_back(&Obs);
+      continue;
+    }
+
+    // An unmovable pinned observation (such as a CallLike memcpy/memset) only
+    // absorbs *earlier* movable accesses into its ProgramPoint during
+    // SimplifyGraph, so it must not cover co-located observations here; it
+    // witnesses *later* program points in doInterROE.
+    if (!Obs.isDeletable())
+      continue;
+
+    if (Survivors)
+      Survivors->push_back(Candidate);
+
+    updateWitness(AllWitnesses[Atomicity], Candidate);
+    if (Obs.isMergeable())
+      updateWitness(MergeableWitnesses[Atomicity], Candidate);
+  }
+}
+
+/// Eliminate covered non-concrete observations of one memory object within PP.
+/// Constant-sized affine observations sharing an anchor are swept in
+/// O(S log S); remaining symbolic observations use bounded pairwise checks.
 void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
                              ProgramPoint::iterator End,
+                             const Instruction *Context,
                              SmallVectorImpl<Observation *> &Redundant,
-                             ScalarEvolution *SE) {
+                             SmallVectorImpl<Observation *> &Survivors,
+                             SmallPtrSetImpl<const Observation *> &Witnesses,
+                             ScalarEvolution *SE, SymbolicRangeOracle *Oracle) {
+  SmallPtrSet<const Observation *, 8> Deleted;
+  auto CoversPair = [&](const Observation &W, const Observation &T) {
+    return Oracle ? Oracle->covers(W, T, Context) : W.covers(T, SE).isFull();
+  };
+
+  // 1. O(S log S) affine-anchor sweep for constant-sized symbolic accesses when
+  // the group is large enough to benefit over direct pairwise checks.
+  unsigned RunSize = std::distance(Begin, End);
+  if (Oracle && RunSize > 4) {
+    struct AnchoredItem {
+      Observation *Obs;
+      uint32_t GroupId;
+      int64_t Start;
+      int64_t End;
+      unsigned Order;
+    };
+    SmallDenseMap<SymbolicAnchor, uint32_t, 8> AnchorGroups;
+    SmallVector<AnchoredItem, 16> Anchored;
+    unsigned Idx = 0;
+    for (Observation &Obs : make_range(Begin, End)) {
+      const SymbolicRange &R = Oracle->getRange(Obs);
+      if (Obs.isContiguous() && R.HasConstSize && !R.StartAnchor.isOpaque()) {
+        auto [It, Inserted] =
+            AnchorGroups.try_emplace(R.StartAnchor, AnchorGroups.size());
+        Anchored.push_back({&Obs, It->second, R.StartDelta, R.EndDelta, Idx});
+      }
+      ++Idx;
+    }
+    if (Anchored.size() > 1 && AnchorGroups.size() < Anchored.size()) {
+      llvm::sort(Anchored, [](const AnchoredItem &A, const AnchoredItem &B) {
+        if (A.GroupId != B.GroupId)
+          return A.GroupId < B.GroupId;
+        if (A.Start != B.Start)
+          return A.Start < B.Start;
+        if (A.End != B.End)
+          return A.End > B.End;
+        if (A.Obs->getLevel() != B.Obs->getLevel())
+          return A.Obs->getLevel() > B.Obs->getLevel();
+        return A.Order < B.Order;
+      });
+      for (size_t I = 0; I < Anchored.size();) {
+        size_t J = I + 1;
+        while (J < Anchored.size() &&
+               Anchored[J].GroupId == Anchored[I].GroupId)
+          ++J;
+        for (size_t T = I + 1; T < J; ++T) {
+          Observation &Target = *Anchored[T].Obs;
+          if (!Target.isDeletable())
+            continue;
+          for (size_t W = I; W < T; ++W) {
+            if (Anchored[W].End < Anchored[T].End)
+              continue;
+            Observation &Wit = *Anchored[W].Obs;
+            if (Deleted.contains(&Wit) || !CoversPair(Wit, Target))
+              continue;
+            Deleted.insert(&Target);
+            Witnesses.insert(&Wit);
+            Redundant.push_back(&Target);
+            break;
+          }
+        }
+        I = J;
+      }
+    }
+  }
+
+  // 2. Pairwise coverage on remaining non-concrete observations (capped per
+  // target so large symbolic runs stay strictly linear).
   auto Run = make_range(Begin, End);
-  SmallPtrSet<const Observation *, 8> Deleted, Witnesses;
+  const unsigned MaxProbes =
+      Oracle ? Oracle->getBudget().MaxCandidatesPerTarget : 32;
   for (Observation &Target : reverse(Run)) {
-    if (Witnesses.contains(&Target))
+    if (Deleted.contains(&Target) || Witnesses.contains(&Target) ||
+        !Target.isDeletable())
       continue;
+    unsigned Probes = 0;
     for (Observation &Witness : Run) {
-      if (&Witness == &Target || Deleted.contains(&Witness) ||
-          !Witness.covers(Target, SE).isFull())
+      if (&Witness == &Target || Deleted.contains(&Witness))
+        continue;
+      if (++Probes > MaxProbes && Oracle)
+        break;
+      if (!CoversPair(Witness, Target))
         continue;
       Deleted.insert(&Target);
       Witnesses.insert(&Witness);
@@ -132,83 +249,168 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
       break;
     }
   }
+
+  for (Observation &Obs : Run)
+    if (!Deleted.contains(&Obs))
+      Survivors.push_back(&Obs);
 }
 
-unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE) {
+/// Bridge Concrete <-> Symbolic coverage within one ProgramPoint for a single
+/// MemoryObject without affecting pure-concrete O(C) runs.
+void eliminateCrossGroupIntra(
+    ArrayRef<ConcreteObservation> SurvivingConcrete,
+    ArrayRef<Observation *> SurvivingSymbolic,
+    const SmallPtrSetImpl<const Observation *> &ProtectedSymbolic,
+    const Instruction *Context, const Loop *ContextLoop,
+    SymbolicRangeOracle &Oracle, SmallVectorImpl<Observation *> &Redundant) {
+  if (SurvivingConcrete.empty() || SurvivingSymbolic.empty())
+    return;
+
+  const bool DistinguishVol = SurvivingConcrete.front()
+                                  .Obs->getParent()
+                                  ->getParent()
+                                  ->getOptimizationConfig()
+                                  .distinguishesVolatile();
+  auto MetadataCompatible = [&](const Observation &W, const Observation &T) {
+    if (!T.isDeletable() || W.getLevel() < T.getLevel())
+      return false;
+    if (W.isAtomic() != T.isAtomic() && (!W.isMergeable() || !T.isMergeable()))
+      return false;
+    if (DistinguishVol && W.isVolatile() != T.isVolatile())
+      return false;
+    return true;
+  };
+
+  SmallPtrSet<const Observation *, 8> DeletedSymbolic;
+  SmallPtrSet<const Observation *, 8> ProtectedConcrete;
+
+  // 1. Concrete covers Symbolic (preferred first so concrete checks survive
+  // over symbolic ones when both cover each other).
+  for (Observation *Target : SurvivingSymbolic) {
+    if (ProtectedSymbolic.contains(Target) || !Target->isDeletable() ||
+        (!Target->isContiguous() && !Target->isMasked()))
+      continue;
+
+    // Fast O(log C') check using outer constant bounds when available.
+    auto Outer = Oracle.getFastOuterBounds(*Target, ContextLoop);
+    bool Covered = false;
+    if (Outer && Outer->first >= 0) {
+      uint64_t SymLo = static_cast<uint64_t>(Outer->first);
+      uint64_t SymHi = static_cast<uint64_t>(Outer->second);
+      auto Upper =
+          llvm::upper_bound(SurvivingConcrete, SymLo,
+                            [](uint64_t Val, const ConcreteObservation &C) {
+                              return Val < C.Begin;
+                            });
+      for (auto It = SurvivingConcrete.begin(); It != Upper; ++It) {
+        if (It->End >= SymHi && MetadataCompatible(*It->Obs, *Target)) {
+          ProtectedConcrete.insert(It->Obs);
+          DeletedSymbolic.insert(Target);
+          Redundant.push_back(Target);
+          Covered = true;
+          break;
+        }
+      }
+    }
+    if (Covered)
+      continue;
+
+    // Contextual fallback (bounded to <= 8 candidate concrete witnesses).
+    unsigned Checked = 0;
+    for (const ConcreteObservation &Cand : SurvivingConcrete) {
+      if (!MetadataCompatible(*Cand.Obs, *Target))
+        continue;
+      if (++Checked > 8)
+        break;
+      if (Oracle.isContainedInConcrete(*Target, Cand.Begin, Cand.End,
+                                       Context)) {
+        ProtectedConcrete.insert(Cand.Obs);
+        DeletedSymbolic.insert(Target);
+        Redundant.push_back(Target);
+        break;
+      }
+    }
+  }
+
+  // 2. Symbolic covers Concrete (for example LPOC [a, 4*n) covering a[0] at a
+  // guarded loop exit).
+  SmallPtrSet<const Observation *, 8> DeletedConcrete;
+  for (Observation *Witness : SurvivingSymbolic) {
+    if (DeletedSymbolic.contains(Witness) || !Witness->isContiguous())
+      continue;
+    unsigned Checked = 0;
+    for (const ConcreteObservation &Cand : SurvivingConcrete) {
+      Observation *Target = Cand.Obs;
+      if (DeletedConcrete.contains(Target) ||
+          ProtectedConcrete.contains(Target) ||
+          !MetadataCompatible(*Witness, *Target))
+        continue;
+      if (++Checked > 16)
+        break;
+      if (Oracle.covers(*Witness, *Target, Context)) {
+        DeletedConcrete.insert(Target);
+        Redundant.push_back(Target);
+      }
+    }
+  }
+}
+
+unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE,
+                    SymbolicRangeOracle *Oracle) {
   SmallVector<Observation *, 16> Redundant;
 
-  // Phase 1 considers only observations from the same ProgramPoint.  Sorting
-  // makes each base's concrete contiguous observations one interval-sweep run,
-  // followed by a run of its other observations.
-  //
-  // The sort is stable, so of observations with equal ranges and levels the
-  // first in the list stays. In default<O1>, which the sanitizers run, motion
-  // merges such observations into one and keeps all their sources. Without
-  // merging, in default<Og>, invariant motion and periodic combination append
-  // them in the list order of the loop's graph, which follows the block
-  // layout, not necessarily the order their sources run in.
   for (ProgramPoint &PP : G) {
     if (PP.size() <= 1)
       continue;
     // 1. Sort observations so containing concrete intervals precede covered
-    // ones.
+    // ones, followed by non-concrete observations of the same MemoryObject.
     PP.sort(compareForCoverage);
 
-    // 2. Eliminate non-concrete runs pairwise and sweep concrete runs by
-    // level. The other observations of an object follow its concrete ones.
-    for (auto Begin = PP.begin(); Begin != PP.end();) {
-      std::optional<ConcreteRange> FirstRange = getConcreteRange(*Begin);
-      if (!FirstRange) {
-        auto End = std::next(Begin);
-        while (End != PP.end() &&
-               &End->getMemoryObject() == &Begin->getMemoryObject())
-          ++End;
-        eliminateNonConcreteRun(Begin, End, Redundant, SE);
-        Begin = End;
-        continue;
-      }
+    const Instruction *Context = &PP.getAnchor();
+    const Loop *ContextLoop =
+        G.hasLoopInfo() ? G.getLoopInfo().getLoopFor(Context->getParent())
+                        : nullptr;
 
-      SmallVector<ConcreteObservation, 8> ConcreteRun{
-          {&*Begin, FirstRange->End}};
-      auto End = std::next(Begin);
-      for (; End != PP.end() &&
-             &End->getMemoryObject() == &Begin->getMemoryObject();
-           ++End) {
-        std::optional<ConcreteRange> Range = getConcreteRange(*End);
+    // 2. Process one MemoryObject run at a time.
+    for (auto ObjBegin = PP.begin(); ObjBegin != PP.end();) {
+      const MemoryObject &Object = ObjBegin->getMemoryObject();
+      SmallVector<ConcreteObservation, 8> ConcreteRun;
+      auto SymBegin = ObjBegin;
+      for (; SymBegin != PP.end() && &SymBegin->getMemoryObject() == &Object;
+           ++SymBegin) {
+        std::optional<ConcreteRange> Range = getConcreteRange(*SymBegin);
         if (!Range)
           break;
-        ConcreteRun.push_back({&*End, Range->End});
+        ConcreteRun.push_back({&*SymBegin, Range->Begin, Range->End});
       }
-      Begin = End;
-      if (ConcreteRun.size() == 1)
+      auto ObjEnd = SymBegin;
+      while (ObjEnd != PP.end() && &ObjEnd->getMemoryObject() == &Object)
+        ++ObjEnd;
+
+      const bool HasSymbolic = SymBegin != ObjEnd;
+      if (!HasSymbolic) {
+        // Pure concrete fast path: O(C) sweep with zero symbolic allocations.
+        if (ConcreteRun.size() > 1)
+          sweepConcreteRun(ConcreteRun, Redundant, /*Survivors=*/nullptr);
+        ObjBegin = ObjEnd;
         continue;
-
-      WitnessesByAtomicity AllWitnesses{};
-      WitnessesByAtomicity MergeableWitnesses{};
-      // Equal atomicity is directly comparable. Cross-atomic coverage requires
-      // both observations to be mergeable, hence the second witness table.
-      for (const ConcreteObservation &Candidate : ConcreteRun) {
-        Observation &Obs = *Candidate.Obs;
-        const unsigned Atomicity = Obs.isAtomic();
-        bool Covered = hasCoveringWitness(AllWitnesses[Atomicity], Candidate);
-        if (!Covered && Obs.isMergeable())
-          Covered =
-              hasCoveringWitness(MergeableWitnesses[!Atomicity], Candidate);
-
-        if (Covered) {
-          Redundant.push_back(&Obs);
-          continue;
-        }
-
-        // A pinned observation can witness later deletions, but it is not a
-        // candidate for deletion itself.
-        if (!Obs.isDeletable())
-          continue;
-
-        updateWitness(AllWitnesses[Atomicity], Candidate);
-        if (Obs.isMergeable())
-          updateWitness(MergeableWitnesses[Atomicity], Candidate);
       }
+
+      SmallVector<ConcreteObservation, 8> SurvivingConcrete;
+      if (!ConcreteRun.empty())
+        sweepConcreteRun(ConcreteRun, Redundant, &SurvivingConcrete);
+
+      SmallVector<Observation *, 8> SurvivingSymbolic;
+      SmallPtrSet<const Observation *, 8> ProtectedSymbolic;
+      eliminateNonConcreteRun(SymBegin, ObjEnd, Context, Redundant,
+                              SurvivingSymbolic, ProtectedSymbolic, SE, Oracle);
+
+      if (Oracle && !SurvivingConcrete.empty() && !SurvivingSymbolic.empty())
+        eliminateCrossGroupIntra(SurvivingConcrete, SurvivingSymbolic,
+                                 ProtectedSymbolic, Context, ContextLoop,
+                                 *Oracle, Redundant);
+
+      ObjBegin = ObjEnd;
     }
   }
 
@@ -223,7 +425,6 @@ SmallVector<ProgramPoint *, 32> dominatedFirst(MAIRGraph &G) {
   SmallVector<ProgramPoint *, 32> Order;
   Order.reserve(G.size());
   SmallPtrSet<const ProgramPoint *, 32> Visited;
-  // A program point and the index of the next child edge to look at.
   SmallVector<std::pair<ProgramPoint *, unsigned>, 16> Stack;
   for (ProgramPoint &Root : G) {
     if (!Visited.insert(&Root).second)
@@ -246,42 +447,21 @@ SmallVector<ProgramPoint *, 32> dominatedFirst(MAIRGraph &G) {
 }
 
 unsigned doInterROE(MAIRGraph &G, const RedundantObservationInfo &Info,
-                    ScalarEvolution *SE) {
+                    ScalarEvolution *SE, SymbolicRangeOracle *Oracle) {
   if (Info.getNumRelations() == 0)
     return 0;
   SmallPtrSet<const Observation *, 16> ExcludedSources;
   SmallVector<Observation *, 16> Redundant;
 
-  // Query one post-intra data-flow snapshot while excluding observations
-  // already selected by this phase from serving as later witnesses.
-  //
-  // The order decides which of two observations that cover each other
-  // stays: the one examined second, because the first is removed and no
-  // longer witnesses. Of two observations with equal levels where A dominates B
-  // and B post-dominates A, A stays, as it runs first:
-  //
-  //   entry: %a = load i32, ptr %p   ; stays
-  //          br i1 %c, label %then, label %join
-  //   then:  br label %join
-  //   join:  %b = load i32, ptr %p   ; removed
-  //
-  // So every program point is examined before the program points that
-  // reach it along Dom edges. The list order of the graph follows the block
-  // layout, which need not be a dominance order. Program points that no Dom
-  // path connects keep the order of the traversal; any order is sound, it
-  // only picks the survivor. Observations of one program point never witness
-  // each other here, so their order does not matter.
   for (ProgramPoint *PP : dominatedFirst(G)) {
     for (Observation &Obs : *PP) {
-      if (!Info.isCovered(Obs, ExcludedSources, SE))
+      if (!Info.isCovered(Obs, ExcludedSources, SE, Oracle))
         continue;
       ExcludedSources.insert(&Obs);
       Redundant.push_back(&Obs);
     }
   }
 
-  // The analysis retains source pointers, so physical deletion remains after
-  // all inter-program-point coverage decisions.
   return eraseObservations(Redundant);
 }
 
@@ -322,8 +502,6 @@ unsigned narrowPartialOverlaps(MAIRGraph &G) {
     return SharedSources->contains(Obs.getInstruction());
   };
 
-  // Propagate only the nearest retained load through empty points on a single
-  // forward Dom chain. No PostDom edges or unions at joins are witnesses.
   unsigned Narrowed = 0;
   DenseMap<const ProgramPoint *, Observation *> Out;
   auto Order = dominatedFirst(G);
@@ -385,26 +563,32 @@ RedundantObservationEliminationPass::run(MAIRGraph &G,
   MAIRStatScope Scope("roe", Ordinal, G, NumInputObservations, [&] {
     return MAIRStat::compute(G).getNumObservations();
   });
-  // 1. Eliminate observations covered within the same program point. Scalar
-  // evolution proves constant distances between symbolic addresses and is
-  // queried only when a multi-use object has a non-concrete observation.
-  bool NeedsSE = false;
+  // 1. Construct the symbolic range oracle on demand only when a multi-use
+  // memory object has at least one non-concrete observation.
+  bool NeedsOracle = false;
   for (const ProgramPoint &PP : G) {
     for (const Observation &Obs : PP)
       if (!Obs.hasConcreteRange() && Obs.getMemoryObject().getNumUses() >= 2) {
-        NeedsSE = true;
+        NeedsOracle = true;
         break;
       }
-    if (NeedsSE)
+    if (NeedsOracle)
       break;
   }
-  ScalarEvolution *SE = NeedsSE ? getOptionalSE(G, AM) : nullptr;
-  const unsigned NumEliminatedIntra = doIntraROE(G, SE);
+  ScalarEvolution *SE = NeedsOracle ? getOptionalSE(G, AM) : nullptr;
+  AssumptionCache *AC = NeedsOracle ? getOptionalAC(G, AM) : nullptr;
+  std::optional<SymbolicRangeOracle> Oracle;
+  if (NeedsOracle)
+    Oracle.emplace(G, SE, AC);
+
+  const unsigned NumEliminatedIntra =
+      doIntraROE(G, SE, Oracle ? &*Oracle : nullptr);
 
   // 2. Recompute cross-block reachability on the post-intra graph and
   // eliminate inter-program-point redundancies.
   RedundantObservationInfo Info = RedundantObservationAnalysis().run(G, AM);
-  const unsigned NumEliminatedInter = doInterROE(G, Info, SE);
+  const unsigned NumEliminatedInter =
+      doInterROE(G, Info, SE, Oracle ? &*Oracle : nullptr);
 
   // 3. Optionally narrow partially covered aligned loads and record
   // statistics.

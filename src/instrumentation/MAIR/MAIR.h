@@ -1074,6 +1074,7 @@ public:
                              llvm::ScalarEvolution *SE = nullptr) const;
   void retainResidual(Observation &Witness, AbstractAccess Residual);
   bool mergeWith(const Observation &Other, llvm::ScalarEvolution *SE = nullptr);
+  bool mergeContiguous(const Observation &Other, AbstractAccess Merged);
   /// Merge \p Others into this periodic observation if together they are the
   /// interleaved slices of one periodic region
   /// (PeriodicRegion::mergeInterleaved). Their sources are appended in order.

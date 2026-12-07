@@ -254,8 +254,10 @@ pp14: preds=[pp13(dom)], succs=[pp13(pdom)]
 pp15: loop-preheader=%loop, preds=[pp3(dom), pp13(pdom)], succs=[pp3(pdom), pp16(dom), pp17(dom)]
 
 pp16: loop-exit=%loop, preds=[pp9(pdom), pp15(dom)], succs=[pp9(dom)]
+  o: read ptr %a, (8 + (8 * zext(%i to i67))), align 8
 
 pp17: loop-exit=%loop, preds=[pp11(pdom), pp15(dom)], succs=[pp11(dom)]
+  o: read ptr %a, (8 + (8 * zext((18446744073709551615 + %n) to i68))), align 8
 
 }
 
@@ -263,7 +265,6 @@ mair graph of fn @find of loop %loop {
 pp4: preds=[pp5(pdom)], succs=[pp5(dom)]
 
 pp5: preds=[pp4(dom), pp6(pdom)], succs=[pp4(pdom), pp6(dom)]
-  o: read ptr %a + %pa, 8, align 8
 
 pp6: preds=[pp5(dom)], succs=[pp5(pdom), pp7(dom)]
 

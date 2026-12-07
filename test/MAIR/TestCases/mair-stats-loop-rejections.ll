@@ -56,8 +56,9 @@ exit:
   ret void
 }
 
-; lpoc rej-multiexit for a[i], liom rej-multiexit for *c: the loop leaves from
-; two blocks, and *c runs after the first exit test.
+; Two dedicated exits (%found and %miss) are within the 4-exit cap: lpoc
+; summarizes a[i] per exit and liom sinks *c (guarded at %found, unguarded at
+; %miss).
 define i64 @find(ptr %a, ptr %c, i64 %n, i64 %x) {
 entry:
   br label %loop
@@ -80,6 +81,42 @@ found:
   ret i64 %i
 
 miss:
+  ret i64 -1
+}
+
+; lpoc rej-multiexit for a[i], liom rej-multiexit for *c: 5 dedicated exits
+; exceed MaxMultiExitTargets (4).
+define i64 @five_exits(ptr %a, ptr %c, i64 %n, i32 %tag) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ %inc, %latch ], [ 0, %entry ]
+  %pa = getelementptr inbounds i64, ptr %a, i64 %i
+  %v = load i64, ptr %pa, align 8
+  switch i32 %tag, label %latch [
+    i32 0, label %e0
+    i32 1, label %e1
+    i32 2, label %e2
+    i32 3, label %e3
+  ]
+
+latch:
+  %w = load i64, ptr %c, align 8
+  call void @use(i64 %w)
+  %inc = add nuw nsw i64 %i, 1
+  %end = icmp eq i64 %inc, %n
+  br i1 %end, label %e4, label %loop
+
+e0:
+  ret i64 %v
+e1:
+  ret i64 1
+e2:
+  ret i64 2
+e3:
+  ret i64 3
+e4:
   ret i64 -1
 }
 
@@ -150,5 +187,5 @@ exit:
 }
 
 ; The flag load of no_count runs before the exit test and is summarized.
-; CHECK:      liom{{ +}}in 13  exit 2  rej-cond 1  rej-multiexit 1{{$}}
-; CHECK-NEXT: lpoc{{ +}}in 15  range 4  exit-trip 1  rej-nonaffine 1  rej-cond 1  rej-multiexit 1  rej-nocount 1{{$}}
+; CHECK:      liom{{ +}}in 17  exit 3  rej-cond 1  rej-multiexit 1{{$}}
+; CHECK-NEXT: lpoc{{ +}}in 20  range 5  exit-trip 2  rej-nonaffine 1  rej-cond 1  rej-multiexit 1  rej-nocount 1{{$}}

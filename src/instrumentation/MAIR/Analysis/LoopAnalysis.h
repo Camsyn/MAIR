@@ -28,11 +28,17 @@ class MAIRLoopInfo {
       LoopHasIrreducibleCFG;
 
 public:
+  static constexpr unsigned MaxMultiExitTargets = 4;
+
   MAIRLoopInfo() = default;
   MAIRLoopInfo(MAIRGraph &G, llvm::FunctionAnalysisManager &FAM);
 
   bool isAvailable() const { return Graph && FAM && Func && LI && DT && PDT; }
   const llvm::DominatorTree *getDominatorTree() const { return DT; }
+  const llvm::BasicBlock *getMotionSourceBlock(const ProgramPoint &PP,
+                                               const llvm::Loop &L) const {
+    return getMotionSource(PP, L);
+  }
 
   llvm::Loop *getLoopFor(const ProgramPoint &PP) const;
   bool isValueAvailableAt(const llvm::Value &V,
@@ -58,11 +64,29 @@ public:
   getExitValueExecutionCountSCEV(const ProgramPoint &PP, const llvm::Loop &L,
                                  const ProgramPointSite &Site,
                                  bool *CountsBackedges = nullptr) const;
+  const llvm::SCEV *
+  getExecutionCountAtExitSCEV(const ProgramPoint &PP, const llvm::Loop &L,
+                              const llvm::BasicBlock &ExitBB,
+                              const ProgramPointSite &Site, bool &UsesExitTrip,
+                              bool &UsesExitCounter,
+                              bool AllowExactSCEV = true) const;
   bool isLoopInvariant(const Observation &Obs, const llvm::Loop &L) const;
   llvm::Loop *getTopInvariantLoop(const Observation &Obs,
                                   llvm::Loop &Start) const;
   bool canHoistToPreheader(const ProgramPoint &PP, const llvm::Loop &L) const;
   bool canSinkToExit(const ProgramPoint &PP, const llvm::Loop &L) const;
+  bool getDedicatedExitBoundaries(
+      const llvm::Loop &L,
+      llvm::SmallVectorImpl<LoopProgramPoint *> &Exits) const;
+  bool hasUnsupportedMultiExitCount(const llvm::Loop &L) const;
+  bool canSinkToExits(const ProgramPoint &PP, const llvm::Loop &L,
+                      llvm::SmallVectorImpl<LoopProgramPoint *> &Exits) const;
+  MAIRGraph *findOwningScope(MAIRGraph &Start,
+                             const llvm::BasicBlock &BB) const;
+  ProgramPoint *
+  findExitPointInScope(MAIRGraph &Scope, const ProgramPointSite &Site,
+                       const ProgramPointGuard &Guard,
+                       LoopProgramPoint *Boundary = nullptr) const;
   ProgramPoint *getPreheaderExit(const llvm::Loop &L) const;
   std::optional<MAIRLoopExit> describeUniqueExit(const llvm::Loop &L) const;
   ProgramPoint *getUniqueExitEntry(const llvm::Loop &L) const;

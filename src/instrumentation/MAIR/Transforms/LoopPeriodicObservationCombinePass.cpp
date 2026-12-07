@@ -710,12 +710,14 @@ resolveNarrowIndex(const NarrowIndex &Narrow, const SCEV *Count, const Loop &L,
   return std::make_pair(Recurrence, Distinct);
 }
 
-struct AggregatePlan {
-  ProgramPointSite TargetSite;
-  // Null if the parent graph has no unguarded program point at the site yet.
-  ProgramPoint *Target = nullptr;
+struct ExitAggregateTarget {
+  LoopProgramPoint *Boundary = nullptr;
   MemoryRegion Region;
-  // The trip count was read off induction variables at the exit, or counts
+};
+
+struct AggregatePlan {
+  SmallVector<ExitAggregateTarget, 4> Targets;
+  // The trip count was read off induction variables at an exit, or counts
   // the backedges with a counter materialization inserts.
   bool UsesExitTrip = false;
   bool UsesExitCounter = false;
@@ -752,14 +754,14 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
                             ? getSCEVOf(Periodic->getStart(), SE)
                             : Location->getAddressSCEV(
                                   SE, AbstractAccess::ZeroOffsetBase::Analyzed);
-  const SCEVAddRecExpr *Recurrence = nullptr;
+  const SCEVAddRecExpr *BaseRecurrence = nullptr;
   if (const auto *AddRec = dyn_cast_or_null<SCEVAddRecExpr>(Address))
     if (AddRec->isAffine() && AddRec->getLoop() == &RelevantLoop)
-      Recurrence = AddRec;
+      BaseRecurrence = AddRec;
   // Otherwise the address may be a narrow index of this loop, resolved once
   // the count is known.
   std::optional<NarrowIndex> Narrow;
-  if (!Recurrence && !IsNested) {
+  if (!BaseRecurrence && !IsNested) {
     for (Instruction *I : Obs.getInstructions()) {
       const Value *Pointer = I ? llvm::getLoadStorePointerOperand(I) : nullptr;
       if (!Pointer)
@@ -767,106 +769,135 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
       const auto *Candidate =
           dyn_cast<SCEVAddRecExpr>(SE.getSCEV(const_cast<Value *>(Pointer)));
       if (!Candidate || !Candidate->isAffine() ||
-          (Recurrence && Recurrence != Candidate)) {
-        Recurrence = nullptr;
+          (BaseRecurrence && BaseRecurrence != Candidate)) {
+        BaseRecurrence = nullptr;
         break;
       }
-      Recurrence = Candidate;
+      BaseRecurrence = Candidate;
     }
-    if (!Recurrence)
+    if (!BaseRecurrence)
       Narrow = matchNarrowIndex(Address, RelevantLoop, SE);
   }
-  if (!Narrow && (!Recurrence || Recurrence->getLoop() != &RelevantLoop))
+  if (!Narrow &&
+      (!BaseRecurrence || BaseRecurrence->getLoop() != &RelevantLoop))
     return std::nullopt;
 
-  // 3. Resolve the unique exit target and the exact or exit-value trip count.
-  std::optional<ProgramPointSite> TargetSite = Loops.getExitSite(RelevantLoop);
-  if (!TargetSite || !Loops.canSinkToExit(PP, RelevantLoop) ||
-      !Loops.isValueAvailableAt(*Base, *TargetSite))
+  // 3. Resolve 1..4 dedicated exits and synthesize an exact prefix summary for
+  // every exit block before committing.
+  SmallVector<LoopProgramPoint *, 4> Boundaries;
+  if (!Loops.executesOncePerRelevantIteration(PP, RelevantLoop) ||
+      !Loops.canSinkToExits(PP, RelevantLoop, Boundaries))
     return std::nullopt;
-  // Without a computable trip count, read the count off induction variables
-  // at the exit (docs/mair-loops.md, 数据相关的出口).
-  const SCEV *ExecutionCount =
-      Loops.getExactExecutionCountSCEV(PP, RelevantLoop);
-  const bool UsesExitTrip = !ExecutionCount;
-  bool UsesExitCounter = false;
-  if (UsesExitTrip)
-    ExecutionCount = Loops.getExitValueExecutionCountSCEV(
-        PP, RelevantLoop, *TargetSite, &UsesExitCounter);
-  if (!ExecutionCount)
+  if (Boundaries.size() > 1 &&
+      SE.getSmallConstantMaxTripCount(&RelevantLoop) == 1)
     return std::nullopt;
-  const Loop *Counted = UsesExitCounter ? &RelevantLoop : nullptr;
-  // The accesses at a narrow index summarize as the distinct addresses they
-  // visit, the first ones of a recurrence.
-  if (Narrow) {
-    auto Resolved =
-        resolveNarrowIndex(*Narrow, ExecutionCount, RelevantLoop, SE);
-    if (!Resolved)
-      return std::nullopt;
-    std::tie(Recurrence, ExecutionCount) = *Resolved;
-  }
 
-  // 4. Build the aggregate as a contiguous range or an explicit periodic
-  // region with no later dependence on LLVM SCEV objects.
-  MemoryRegion Aggregate;
-  if (IsNested) {
-    std::optional<AbstractAccess> Range =
-        Periodic ? buildNestedPeriodicAggregate(*G.getParent(), Obs, *Periodic,
-                                                *Recurrence, ExecutionCount, SE,
-                                                Loops, *TargetSite, Counted)
-                 : buildNestedRangeAggregate(*G.getParent(), Obs, *Recurrence,
-                                             ExecutionCount, SE, Loops,
-                                             *TargetSite, Counted);
-    if (!Range)
-      return std::nullopt;
-    Aggregate = *Range;
-  } else if (std::optional<AbstractAccess> Range = buildContiguousAggregate(
-                 *G.getParent(), Obs, *Recurrence, ExecutionCount, AccessSize,
-                 SE, Loops, *TargetSite, Counted)) {
-    Aggregate = *Range;
-  } else {
+  auto BuildForExit = [&](LoopProgramPoint &Boundary, bool AllowExactSCEV,
+                          MemoryRegion &OutRegion, bool &ExitTrip,
+                          bool &ExitCounter) -> bool {
+    const BasicBlock *ExitBB = Boundary.getBasicBlock();
+    const ProgramPointSite &TargetSite = Boundary.getSite();
+    if (!ExitBB || !Loops.isValueAvailableAt(*Base, TargetSite))
+      return false;
+
+    const SCEV *ExecutionCount = Loops.getExecutionCountAtExitSCEV(
+        PP, RelevantLoop, *ExitBB, TargetSite, ExitTrip, ExitCounter,
+        AllowExactSCEV);
+    if (!ExecutionCount)
+      return false;
+
+    const Loop *Counted = ExitCounter ? &RelevantLoop : nullptr;
+    const SCEVAddRecExpr *Recurrence = BaseRecurrence;
+    if (Narrow) {
+      auto Resolved =
+          resolveNarrowIndex(*Narrow, ExecutionCount, RelevantLoop, SE);
+      if (!Resolved)
+        return false;
+      std::tie(Recurrence, ExecutionCount) = *Resolved;
+    }
+
+    // 4. Build the aggregate as a contiguous range or an explicit periodic
+    // region with no later dependence on LLVM SCEV objects.
+    MAIRGraph &ExprOwner = *G.getParent();
+    if (IsNested) {
+      std::optional<AbstractAccess> Range =
+          Periodic
+              ? buildNestedPeriodicAggregate(ExprOwner, Obs, *Periodic,
+                                             *Recurrence, ExecutionCount, SE,
+                                             Loops, TargetSite, Counted)
+              : buildNestedRangeAggregate(ExprOwner, Obs, *Recurrence,
+                                          ExecutionCount, SE, Loops, TargetSite,
+                                          Counted);
+      if (!Range)
+        return false;
+      OutRegion = *Range;
+      return true;
+    }
+    if (std::optional<AbstractAccess> Range = buildContiguousAggregate(
+            ExprOwner, Obs, *Recurrence, ExecutionCount, AccessSize, SE, Loops,
+            TargetSite, Counted)) {
+      OutRegion = *Range;
+      return true;
+    }
+
     const SCEV *Start = Recurrence->getStart();
     const SCEV *Stride = Recurrence->getStepRecurrence(SE);
     if (!Start->getType()->isPointerTy() || !Stride->getType()->isIntegerTy() ||
         !ExecutionCount->getType()->isIntegerTy())
-      return std::nullopt;
+      return false;
     if (const auto *ConstantStride = dyn_cast<SCEVConstant>(Stride))
       if (ConstantStride->getAPInt().isZero())
-        return std::nullopt;
+        return false;
 
-    SCEVExprConverter Converter(*G.getParent(), Loops, *TargetSite, Counted);
+    SCEVExprConverter Converter(ExprOwner, Loops, TargetSite, Counted);
     if (!Converter.canConvert(Stride) || !Converter.canConvert(ExecutionCount))
-      return std::nullopt;
+      return false;
     std::optional<MAIRScalarExpr> StartExpr = representPeriodicStart(
-        Start, Obs, Converter, *G.getParent(), SE, Loops, *TargetSite);
+        Start, Obs, Converter, ExprOwner, SE, Loops, TargetSite);
     if (!StartExpr)
-      return std::nullopt;
+      return false;
     MAIRScalarExpr StrideExpr = Converter.convert(Stride);
     Type *SizeType = Type::getInt64Ty(Start->getType()->getContext());
     MAIRScalarExpr SizeExpr =
-        G.getParent()->createConstantExpr(*SizeType, APInt(64, AccessSize));
+        ExprOwner.createConstantExpr(*SizeType, APInt(64, AccessSize));
     MAIRScalarExpr CountExpr = Converter.convert(ExecutionCount);
-    // Each trip starts where Location does in that iteration.
-    Aggregate = PeriodicRegion(Location->getBase(), *StartExpr, StrideExpr,
+    OutRegion = PeriodicRegion(Location->getBase(), *StartExpr, StrideExpr,
                                SizeExpr, CountExpr, Location->getAlign());
-  }
+    return true;
+  };
 
-  return AggregatePlan{
-      *TargetSite,
-      Loops.findExitPoint(RelevantLoop, *TargetSite, AlwaysGuard{}),
-      std::move(Aggregate),
-      UsesExitTrip,
-      UsesExitCounter,
-      Narrow.has_value()};
+  AggregatePlan Plan;
+  Plan.UsesWrapIndex = Narrow.has_value();
+  Plan.Targets.reserve(Boundaries.size());
+  for (LoopProgramPoint *Boundary : Boundaries) {
+    MemoryRegion ExitRegion;
+    bool ExitTrip = false;
+    bool ExitCounter = false;
+    if (!BuildForExit(*Boundary, /*AllowExactSCEV=*/true, ExitRegion, ExitTrip,
+                      ExitCounter)) {
+      // If a multi-exit loop's exact SCEV exit count could not be lowered at
+      // this exit site, retry reading the dynamic header IV / backedge count.
+      if (RelevantLoop.getExitingBlock() ||
+          !BuildForExit(*Boundary, /*AllowExactSCEV=*/false, ExitRegion,
+                        ExitTrip, ExitCounter))
+        return std::nullopt;
+    }
+    Plan.UsesExitTrip |= ExitTrip;
+    Plan.UsesExitCounter |= ExitCounter;
+    Plan.Targets.push_back({Boundary, std::move(ExitRegion)});
+  }
+  return Plan;
 }
 
-void commitAggregate(MAIRGraph &G, Observation &Obs, AggregatePlan Plan,
+void commitAggregate(MAIRGraph &, Observation &Obs, AggregatePlan Plan,
                      bool MergeEquivalentObservations) {
-  ProgramPoint *TargetPP = Plan.Target;
-  if (!TargetPP)
-    TargetPP = &G.getParent()->createProgramPoint(Plan.TargetSite);
-  addOrMergeObservation(*TargetPP, Obs, Plan.Region,
-                        MergeEquivalentObservations);
+  assert(!Plan.Targets.empty() && "aggregate plan has no exit targets");
+  bool AnyRange = false;
+  for (ExitAggregateTarget &Entry : Plan.Targets) {
+    AnyRange |= std::holds_alternative<AbstractAccess>(Entry.Region);
+    addOrMergeObservation(*Entry.Boundary, Obs, Entry.Region,
+                          MergeEquivalentObservations);
+  }
   Obs.getParent()->erase(Obs);
   ++NumAggregatedObservations;
   if (Plan.UsesExitTrip)
@@ -875,7 +906,7 @@ void commitAggregate(MAIRGraph &G, Observation &Obs, AggregatePlan Plan,
     MAIRStatScope::add(MAIRStatField::ExitCounter);
   if (Plan.UsesWrapIndex)
     MAIRStatScope::add(MAIRStatField::WrapIndex);
-  if (std::holds_alternative<AbstractAccess>(Plan.Region)) {
+  if (AnyRange) {
     ++NumRangeAggregates;
     MAIRStatScope::add(MAIRStatField::Range);
   } else {
@@ -930,16 +961,22 @@ std::optional<MAIRStatField> classifyRejection(MAIRGraph &G,
   }
   if (!Loops.executesOncePerRelevantIteration(PP, L))
     return MAIRStatField::RejectConditional;
-  if (!L.getExitingBlock() || !L.getUniqueExitBlock())
+  if (Loops.hasUnsupportedMultiExitCount(L))
     return MAIRStatField::RejectMultiExit;
-  const SCEV *Count = Loops.getExactExecutionCountSCEV(PP, L);
-  if (!Count)
-    if (std::optional<ProgramPointSite> Site = Loops.getExitSite(L))
-      Count = Loops.getExitValueExecutionCountSCEV(PP, L, *Site);
-  if (!Count)
-    return MAIRStatField::RejectNoCount;
-  if (Narrow && !resolveNarrowIndex(*Narrow, Count, L, SE))
-    return MAIRStatField::RejectWrap;
+  SmallVector<LoopProgramPoint *, 4> Exits;
+  if (!Loops.canSinkToExits(PP, L, Exits))
+    return MAIRStatField::RejectOther;
+  for (LoopProgramPoint *Boundary : Exits) {
+    bool ExitTrip = false;
+    bool ExitCounter = false;
+    const SCEV *Count = Loops.getExecutionCountAtExitSCEV(
+        PP, L, *Boundary->getBasicBlock(), Boundary->getSite(), ExitTrip,
+        ExitCounter);
+    if (!Count)
+      return MAIRStatField::RejectNoCount;
+    if (Narrow && !resolveNarrowIndex(*Narrow, Count, L, SE))
+      return MAIRStatField::RejectWrap;
+  }
   return MAIRStatField::RejectOther;
 }
 

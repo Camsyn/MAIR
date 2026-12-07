@@ -95,7 +95,7 @@ barrier 也要考虑重复执行：被覆盖的一端所在块如果能在不经
 
 `functions` 是被统计的不同 LLVM 函数数。两个匿名函数分别计数；同一函数被多个 pass 或多个循环访问时只计一次。
 
-`lpoc` 和 `liom` 行还说明为什么有 Observation 留在循环里（每次本层调用各计一次）。`lpoc` 只计地址随循环变化的 Observation，`liom` 只计循环不变的，各按下列顺序取第一个不满足的条件：`rej-barrier`（循环里有 barrier），`rej-nonaffine`（地址不是本循环的仿射递推，仅 `lpoc`），`rej-cond`（来源不是每轮恰执行一次，含 `liom` 跳过的带 guard 的 ProgramPoint），`rej-multiexit`（不止一个 exiting block 或出口块），`rej-nocount`（既没有 SCEV 算出的次数，也得不到出口处的次数，仅 `lpoc`；自建计数器之后只剩来源与 exiting block 互不支配的情形），`rej-wrap`（地址是窄下标，但回绕后的足迹不是从起点开始的前缀，仅 `lpoc`，见“窄下标回环访问”；窄下标不计入 `rej-nonaffine`，先按其后的条件分类），`rej-other`（其余，如原子访问、非连续区域、起点或次数无法在出口表达、出口不后支配来源）。分类只在 `-mair-stats` 下计算，不影响优化。`exit-trip` 是 `range`/`periodic` 中在出口处求次数的个数，`exit-counter` 是其中用自建计数器的个数（见“数据相关的出口”），`wrap-index` 是其中地址为窄下标的个数（见“窄下标回环访问”）。实现在 `classifyRejection`（`LoopPeriodicObservationCombinePass.cpp`、`LoopInvariantObservationMotionPass.cpp`），测试 `test/MAIR/TestCases/mair-stats-loop-rejections.ll`，以及 `loop-early-exit.ll` 和 `asan/mair-early-exit-oob.c` 的 `STATS`（后者含 `rej-barrier`）。
+`lpoc` 和 `liom` 行还说明为什么有 Observation 留在循环里（每次本层调用各计一次）。`lpoc` 只计地址随循环变化的 Observation，`liom` 只计循环不变的，各按下列顺序取第一个不满足的条件：`rej-barrier`（循环里有 barrier），`rej-nonaffine`（地址不是本循环的仿射递推，仅 `lpoc`），`rej-cond`（来源不是每轮恰执行一次，含 `liom` 跳过的带 guard 的 ProgramPoint），`rej-multiexit`（dedicated 出口块数超过上限 4 或缺少 dedicated exits），`rej-nocount`（既没有 SCEV 算出的次数，也得不到出口处的次数，仅 `lpoc`；包括来源与 exiting block 互不支配，或同一出口块的多个 exiting 前驱在 `BTC` 与 `BTC + 1` 上不一致的情形），`rej-wrap`（地址是窄下标，但回绕后的足迹不是从起点开始的前缀，仅 `lpoc`，见“窄下标回环访问”；窄下标不计入 `rej-nonaffine`，先按其后的条件分类），`rej-other`（其余，如原子访问、EHPad 出口、非连续区域、起点或次数无法在出口表达、单出口不后支配来源）。分类只在 `-mair-stats` 下计算，不影响优化。`exit-trip` 是 `range`/`periodic` 中在出口处求次数的个数，`exit-counter` 是其中用自建计数器的个数（见“数据相关的出口”），`wrap-index` 是其中地址为窄下标的个数（见“窄下标回环访问”）。实现在 `classifyRejection`（`LoopPeriodicObservationCombinePass.cpp`、`LoopInvariantObservationMotionPass.cpp`），测试 `test/MAIR/TestCases/mair-stats-loop-rejections.ll`，以及 `loop-early-exit.ll` 和 `asan/mair-early-exit-oob.c` 的 `STATS`（后者含 `rej-barrier`）。
 
 sanitizer 编译还会多一行 `select`，在优化之后统计 lowering 去向：`in` 是非 call-like 的终态 Observation，`lowered` 交给 MAIR 物化，`native` 退回 sanitizer 自己逐访问插桩；`multi`（多源，合并产物）、`symbolic`（非常量偏移/大小或非连续区间，含 periodic）、`vector`、`shared`（来源同时被一个退回的 Observation 持有）说明退回原因，其余退回原因是 sanitizer 自身判定（如 ASan 安全栈访问、TSan 未逃逸 alloca）。`fallback` 是退回 native 的来源指令数。实现在 `selectMaterializableObservations`（`src/instrumentation/MAIR/Materialization/MAIRMaterialization.cpp`），测试 `test/MAIR/TestCases/asan/mair-select-stats.c`。这几个原因字段只描述 Observation 的形状；ASan 已能 lowering 多源、符号区间、periodic 和固定宽度向量（见“ASan 的 lowering”），在 ASan 下它们只剩 masked 区域和来源本身被 ASan 拒绝的情况。
 
@@ -103,7 +103,7 @@ sanitizer 编译还会多一行 `select`，在优化之后统计 lowering 去向
 
 循环按方向汇总本层及子循环内指令的 barrier 原因和事实。导出 Observation 后仍保留摘要。提升、下沉和周期合并要求访问的内存对象在两个方向都能跨过摘要。合并只改区域，不改对象，因此不必重查。`barrier(always)` 阻断所有对象。
 
-提升到 preheader 要求来源块支配循环的每个 exiting block，即任何出口都只能在来源块执行之后走到（`MAIRLoopInfo::canHoistToPreheader`，`src/instrumentation/MAIR/Analysis/LoopAnalysis.cpp`）。这个条件蕴含“来源块后支配 preheader”。反过来，控制流可以不经过来源块就离开内层循环，再从外层循环绕回来。没有出口的循环改为要求来源块支配每个 latch。不满足条件的访问仍可用“来源执行过”的 guard 下沉到唯一出口。多出口循环需要在每条出口边放带 guard 的副本并改写 CFG，尚未实现。ASan 和 TSan 都允许沿 PostDom 边传播覆盖。可能抛异常或不返回的调用目前不算反向 barrier，它的检查因此可能落在一次提前退出之后；见下文的 TODO。原子访问仍然不能搬。
+提升到 preheader 要求来源块支配循环的每个 exiting block，即任何出口都只能在来源块执行之后走到（`MAIRLoopInfo::canHoistToPreheader`，`src/instrumentation/MAIR/Analysis/LoopAnalysis.cpp`）。这个条件蕴含“来源块后支配 preheader”。反过来，控制流可以不经过来源块就离开内层循环，再从外层循环绕回来。没有出口的循环改为要求来源块支配每个 latch。不满足条件的访问仍可下沉到 `1..4` 个非 EHPad 的 dedicated 出口块（`MAIRLoopInfo::canSinkToExits`）：对来源块支配的出口块直接复用 `LoopExit` 边界（无需 guard 分支），对其余出口块在其所属祖先图作用域（`findOwningScope`，支持跨多层循环直接退出）放置带“来源执行过” guard 的副本，并保留 `noreturn`/`unreachable` 出口块入口处的检查。ASan 和 TSan 都允许沿 PostDom 边传播覆盖。可能抛异常或不返回的调用目前不算反向 barrier，它的检查因此可能落在一次提前退出之后；见下文的 TODO。原子访问仍然不能搬。
 
 带“来源访问执行过”条件的下沉，以本次循环调用的 preheader 为 guard 重置位置。嵌套循环的下一次调用不会继承上一次调用的 true 状态。整树统一生成物化计划，统一 prepare/apply；完成后整树都进入 consumed 状态。
 
@@ -237,9 +237,9 @@ e2e 的 `instrumented_mops`（MAIR 变体，oracle 全部通过；无 MAIR → �
 
 条件（全部满足才用；任一不满足就留在循环里，`-mair-stats` 记为 `rej-nocount` 或更前的原因）：
 
-- 来源每轮恰执行一次：always guard、锚定 site、直接属于该循环、支配唯一 latch、循环体内无不可归约环（与精确次数相同）；对象可跨过循环正反向的全部 barrier，唯一出口后支配来源（`canSinkToExit`）。
-- 只有一个 exiting block，它直接属于该循环（不在子循环里），且只有一个出口块。
-- 来源与 exiting block 之间有支配关系。来源支配 exiting block（在退出判断之前），退出的那一轮也执行了它，次数为 `BTC + 1`，区域为 `[S, addr_last + size)`；exiting block 支配来源（在判断之后），退出的那一轮没执行它，次数为 `BTC`，区域为 `[S, addr_exit)`，0 轮时为空。两者都没有则不汇总（`rej-nocount`，测试 `mair-stats-loop-rejections.ll` 的 `no_count`）。次数都比 BTC 宽一位，与精确次数的处理相同。
+- 来源每轮恰执行一次：always guard、锚定 site、直接属于该循环、支配唯一 latch、循环体内无不可归约环（与精确次数相同）；对象可跨过循环正反向的全部 barrier。
+- 循环具有 `1..4` 个非 EHPad 的 dedicated 出口块（`canSinkToExits`）；对每个出口块，其全部 exiting 前驱均直接属于该循环（不在子循环里），且单趟循环（`SmallConstantMaxTripCount == 1`）的多出口不复制。
+- 对每个出口块，来源与该出口块的全部 exiting 前驱在“退出那一轮是否执行了来源”上一致（`MAIRLoopInfo::getExecutionCountAtExitSCEV`）。来源支配该 exiting 前驱（在退出判断之前），退出的那一轮也执行了它，次数为 `BTC + 1`，区域为 `[S, addr_last + size)`；exiting 前驱支配来源（在判断之后），退出的那一轮没执行它，次数为 `BTC`，区域为 `[S, addr_exit)`，0 轮时为空。若任一前驱与来源互不支配，或同一出口块的不同 exiting 前驱一前一后结论不一，则不汇总（`rej-nocount`，测试 `mair-stats-loop-rejections.ll` 的 `no_count`）。若某出口块有唯一前驱且支配 latch，`SE.getExitCount(&L, UniquePred)` 可给出精确次数时优先采用精确次数（如查找循环未命中出口的 `n`），否则在出口读取表头归纳变量或自建计数器。所有出口块均成功构建区域才原子提交。次数都比 BTC 宽一位，与精确次数的处理相同。
 
 复用的归纳变量：
 
@@ -288,8 +288,8 @@ WP5 曾用“4096 兜底”接受没有 wrap 标志、不比地址窄、步长�
 改为“复用或自建计数器”并删去 4096 兜底之后（WP5b，同样的度量方法，基线为当时的 main）：默认参数下 7zip 与 sqlite3 的所有统计完全不变，没有一个循环需要自建计数器，4096 兜底接受过的计数器全是步长 1 的 64 位计数器，照样复用。`-fno-strict-overflow` 下指针变量没有 wrap 标志，原来全靠 4096 兜底：7zip 的 `exit-trip` 为 261 → 264（ASan）、251 → 254（TSan），其中 77、81 个改用自建计数器；sqlite3 的 `exit-trip` 不变，1–3 个用自建计数器。删去 4096 兜底没有丢失任何汇总。记录见 `.tasks/WP5b_20261117_1720/worklog.md`。
 
 TODO：
-- 多出口（N4 第二步），包括一个 exiting block 用 `switch` 跳到多个出口块：需要在每条出口边放各自的区域，扩展物化。
-- `cur + zext i32 {…}` 这类 32 位无符号下标（`wrap_idx`、LzFind）：起点为 0 的已按“窄下标回环访问”汇总；LzFind 的起点不为 0、证不出不回绕，且是多出口，见该节结论。
+- 同一 dedicated 出口块混合了 `BTC` 前驱与 `BTC + 1` 前驱（如未旋转循环中同一 `exit` 同时承接判断前早退和判断后正常退出），或 `> 4` 出口的 `switch` 循环：需拆边或附加尾元素 guard，视实测剩余 `rej-nocount`/`rej-multiexit` 收益再议。
+- `cur + zext i32 {…}` 这类 32 位无符号下标（`wrap_idx`、LzFind）：起点为 0 的已按“窄下标回环访问”汇总；LzFind 的起点不为 0、证不出不回绕，见该节结论。
 
 测试：`test/MAIR/TestCases/loop-early-exit.ll`（正例 `until_neg`、判断之后的写 `store_after_test`、指针归纳变量、`copy_until`、32 位 `nsw` 计数器、无 wrap 标志的 `size_t` 计数器、`ptrtoint` 精确次数、步长超过一页的 `size_t` 计数器；负例条件执行、多出口；统计行），`test/MAIR/TestCases/loop-exit-counter.ll`（复用无标志的 64 位计数器、复用带 `nsw` 的 32 位计数器；回绕的 `u8`、`i16`、`i32` 计数器和无标志的指针、步长为 2 的 `size_t` 计数器改用 `backedges`；统计行含 `exit-counter`），`test/MAIR/TestCases/asan/mair-exit-counter-oob.c` 与 `tsan/mair-exit-counter-race.c`（`-fno-strict-overflow`，`u8` 计数器循环跑 301 轮，越界读写与第 256 个元素之后的竞争都报告，IR 中有 `%mair.count`），`test/MAIR/TestCases/asan/mair-early-exit-oob.c`（越界读、越界写、仅指针归纳变量的越界写都报告，界内不误报，barrier 负例），`test/MAIR/TestCases/tsan/mair-early-exit-race.c` 与 `mair-early-exit-race-norace.c`（竞争仍报告；区间不多出停止元素之后、判断之后未写的元素，0 轮时为空），单元测试 `LoopPeriodicObservationCombinePass.ReadsTheTripCountOffAnExitValue`（按 BTC 求值的读写大小）、`CountsTheBackedgesWithoutACounter`（按 BTC = 0/1/7/300 求值，IR 不变）、`ExitTripCountStopsAtACallBarrier`、`MAIRMaterialization.InsertsTheBackedgeCounterOnApplyOnly`、`MAIRSchema.PtrToIntExpressionVerifiesAndPrints`、`BackedgeCountExpressionVerifiesAndPrints`。
 
@@ -305,7 +305,7 @@ TODO：
   - `C` 的符号已知（常量；或 SCEV 证明 `C >= 0` / `C < 0`），且 `|C| * (2^w - 1) < 2^(N-1)`，`N` 是地址索引宽度。符号值的 `|C|` 取 SCEV 值域的上界：`unsigned` 行距 `zext i32` 的上界是 `2^32 - 1`，对 `u8`、`u16` 下标都满足；`int` 行距（`sext`）符号未知，64 位行距（哪怕已知非负）乘积可能越过 `2^63`，都拒绝（`u8_signed_pitch`、`u8_wide_pitch`）。理由：满足时每个偏移 `C * j`（`0 <= j < 2^w`）都是同号、不回绕的真整数，区域的各趟沿一个方向前进、不绕过地址空间，这是 periodic 区域的使用者（ASan 的 hull 快速路径、LocationMerge 的拼接与交错、外层循环再汇总）默认的前提。地址本身即使溢出也按 `2^N` 取模一致（运行时 `__asan_*_periodic`、`__tsan_*_periodic` 都按模运算逐趟计算），所以这条是为了让下游的推理简单可靠，而不是为了地址相等。
 - 次数与足迹：源 PP 这次运行执行 `T` 次（与普通 LPOC 相同：SCEV 精确次数、出口处读出的次数或自建计数器，见“数据相关的出口”）。第 `k` 次访问的下标是 `(S + k * s) mod 2^w`。向上时 `S, S + 2^p, ...` 在第 `2^(w-p)` 次回到 `S + 2^w ≡ S` 之前一直小于 `2^w`（最大是 `S + 2^w - 2^p < 2^w`），不回绕、互不相同；之后按同样顺序重访。所以 `T` 次访问恰好访问 `{S,+,s}` 的前 `min(T, 2^(w-p))` 项，向下同理（最小是 `S - 2^w + 2^p >= 0`）。区域就是递推 `{Base + C * S, +, C * s}` 的前 `min(T, 2^(w-p))` 项，交给 `buildContiguousAggregate` 或 periodic 分支：步长是常量且等于访问大小时是连续区间，否则是 periodic 区域（向下时 stride 为负，例如从 255 倒数、4 字节元素是起点 `a + 1020`、stride `-4`）。没有空洞，也不多出字节。
 - `T` 的宽度：`T` 比 BTC 宽一位，不会回绕。`T` 的类型比 `w - p` 宽时次数是 `umin(T, 2^(w-p))`，否则 `T < 2^(w-p)`，不需要 `umin`。常量 `T` 由 SCEV 直接折叠（300 轮的 `u8` 下标为 256）。MAIR 表达式已有 `UMin`，物化 lowering 成 `llvm.umin`，不需要新的表达式种类。
-- 合法性条件与普通 LPOC 完全相同：来源每轮恰执行一次、对象可跨过循环中的 barrier、唯一 exiting block 与出口块、出口后支配来源、`Base` 在出口可用。
+- 合法性条件与普通 LPOC 完全相同：来源每轮恰执行一次、对象可跨过循环中的 barrier、`1..4` 个非 EHPad dedicated 出口块且各出口块前驱计数一致、`Base` 在各出口可用。
 - 拒绝（`rej-wrap`）：
   - 起点超出上面的范围（`a[(u8)(i + k)]` 的下标是 `{k,+,1}`，`k` 为任意值；`i += 4` 从 4 起）：回绕后访问到起点之前（向下时之后），足迹不是从首个地址开始的前缀；不能用整个 `2^w` 窗口代替（多出的字节在 ASan 下误报、在 TSan 下造成假竞争）。
   - 符号扩展：下标到 `2^(w-1)` 后变成负数，足迹在 `Base` 两侧且不连续。带 `nsw` 的递推 SCEV 已折进扩展，不会走到这里。

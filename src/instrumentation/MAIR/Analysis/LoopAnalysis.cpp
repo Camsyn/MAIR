@@ -3,6 +3,7 @@
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopIterator.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
@@ -226,6 +227,95 @@ const SCEV *MAIRLoopInfo::getExitValueExecutionCountSCEV(
   return executionsFromBackedgeCount(SE, Backedges, RunsInLastIteration);
 }
 
+const SCEV *MAIRLoopInfo::getExecutionCountAtExitSCEV(
+    const ProgramPoint &PP, const Loop &L, const BasicBlock &ExitBB,
+    const ProgramPointSite &Site, bool &UsesExitTrip, bool &UsesExitCounter,
+    bool AllowExactSCEV) const {
+  UsesExitTrip = false;
+  UsesExitCounter = false;
+  if (!executesOncePerRelevantIteration(PP, L) || !L.hasDedicatedExits())
+    return nullptr;
+
+  const BasicBlock *Source = PP.getBasicBlock();
+  BasicBlock *Latch = L.getLoopLatch();
+  if (!Source || !Latch)
+    return nullptr;
+
+  // 1. Every predecessor of a dedicated exit block is an exiting block in L.
+  // Require all predecessors of ExitBB to belong directly to L and agree on
+  // whether Source executed in the exiting iteration.
+  std::optional<bool> AgreedRunsInLast;
+  unsigned NumPreds = 0;
+  const BasicBlock *UniquePred = ExitBB.getUniquePredecessor();
+  for (const BasicBlock *Pred : predecessors(&ExitBB)) {
+    ++NumPreds;
+    if (!L.contains(Pred) || LI->getLoopFor(Pred) != &L)
+      return nullptr;
+    const bool PredRuns = DT->dominates(Source, Pred);
+    if (!PredRuns && !DT->dominates(Pred, Source))
+      return nullptr;
+    if (AgreedRunsInLast && *AgreedRunsInLast != PredRuns)
+      return nullptr;
+    AgreedRunsInLast = PredRuns;
+  }
+  if (NumPreds == 0 || !AgreedRunsInLast)
+    return nullptr;
+  const bool RunsInLastIteration = *AgreedRunsInLast;
+
+  // 2. Prefer an exact SCEV exit count when computable for this exit.
+  ScalarEvolution &SE = getSE();
+  if (AllowExactSCEV) {
+    if (L.getExitingBlock()) {
+      const SCEV *BTC = SE.getBackedgeTakenCount(&L);
+      if (!isa<SCEVCouldNotCompute>(BTC) && BTC->getType()->isIntegerTy())
+        return executionsFromBackedgeCount(SE, BTC, RunsInLastIteration);
+    } else if (UniquePred && isa<BranchInst>(UniquePred->getTerminator()) &&
+               DT->dominates(UniquePred, Latch)) {
+      const SCEV *ExitBTC = SE.getExitCount(&L, UniquePred);
+      if (!isa<SCEVCouldNotCompute>(ExitBTC) &&
+          ExitBTC->getType()->isIntegerTy())
+        return executionsFromBackedgeCount(SE, ExitBTC, RunsInLastIteration);
+    }
+  }
+
+  // 3. Otherwise read BTC at ExitBB from an unwrapped header induction variable
+  // (through a uniform LCSSA phi if present, or directly from the dominating
+  // header), falling back to a materialized backedge counter in L's header.
+  UsesExitTrip = true;
+  auto ValueAtExit = [&](PHINode &IV) -> Value * {
+    for (const PHINode &Phi : ExitBB.phis())
+      if (Phi.getNumIncomingValues() >= 1 &&
+          all_of(Phi.incoming_values(),
+                 [&](const Value *V) { return V == &IV; }) &&
+          isValueAvailableAt(Phi, Site))
+        return const_cast<PHINode *>(&Phi);
+    return isValueAvailableAt(IV, Site) ? &IV : nullptr;
+  };
+
+  const SCEV *PointerCount = nullptr;
+  for (PHINode &IV : L.getHeader()->phis()) {
+    if (!SE.isSCEVable(IV.getType()) ||
+        (PointerCount && IV.getType()->isPointerTy()))
+      continue;
+    Value *Last = ValueAtExit(IV);
+    const SCEV *Count =
+        Last ? backedgeCountFromExitValue(SE, IV, L, *Last) : nullptr;
+    if (!Count)
+      continue;
+    if (IV.getType()->isIntegerTy())
+      return executionsFromBackedgeCount(SE, Count, RunsInLastIteration);
+    PointerCount = Count;
+  }
+  if (PointerCount)
+    return executionsFromBackedgeCount(SE, PointerCount, RunsInLastIteration);
+
+  UsesExitCounter = true;
+  Type *CountTy = Type::getIntNTy(SE.getContext(), UnwrappedCountBits);
+  const SCEV *Backedges = SE.getAddRecExpr(
+      SE.getZero(CountTy), SE.getOne(CountTy), &L, SCEV::FlagAnyWrap);
+  return executionsFromBackedgeCount(SE, Backedges, RunsInLastIteration);
+}
+
 bool MAIRLoopInfo::isLoopInvariant(const Value *V, const Loop &L) const {
   return V && L.isLoopInvariant(V);
 }
@@ -340,6 +430,78 @@ bool MAIRLoopInfo::canSinkToExit(const ProgramPoint &PP, const Loop &L) const {
     return false;
   std::optional<MAIRLoopExit> Exit = describeUniqueExit(L);
   return Exit && PDT->dominates(Exit->Exit, Source);
+}
+
+bool MAIRLoopInfo::getDedicatedExitBoundaries(
+    const Loop &L, SmallVectorImpl<LoopProgramPoint *> &Exits) const {
+  Exits.clear();
+  if (!isAvailable() || !Graph || !L.hasDedicatedExits())
+    return false;
+  MAIRGraph *Body = Graph->getLoopGraph(L);
+  if (!Body)
+    return false;
+  ArrayRef<LoopProgramPoint *> Boundaries = Body->getLoopExits();
+  if (Boundaries.empty() || Boundaries.size() > MaxMultiExitTargets)
+    return false;
+  for (LoopProgramPoint *Boundary : Boundaries) {
+    const BasicBlock *ExitBB = Boundary ? Boundary->getBasicBlock() : nullptr;
+    if (!ExitBB || ExitBB->isEHPad()) {
+      Exits.clear();
+      return false;
+    }
+    Exits.push_back(Boundary);
+  }
+  return true;
+}
+
+bool MAIRLoopInfo::hasUnsupportedMultiExitCount(const Loop &L) const {
+  if (!Graph)
+    return false;
+  if (!L.hasDedicatedExits())
+    return true;
+  MAIRGraph *Body = Graph->getLoopGraph(L);
+  if (!Body)
+    return false;
+  return Body->getLoopExits().size() > MaxMultiExitTargets;
+}
+
+bool MAIRLoopInfo::canSinkToExits(
+    const ProgramPoint &PP, const Loop &L,
+    SmallVectorImpl<LoopProgramPoint *> &Exits) const {
+  const BasicBlock *Source = getMotionSource(PP, L);
+  if (!Source || !getDedicatedExitBoundaries(L, Exits))
+    return false;
+  if (Exits.size() == 1) {
+    const BasicBlock *OnlyExit = Exits.front()->getBasicBlock();
+    if (!isa<UnreachableInst>(OnlyExit->getTerminator()) &&
+        !PDT->dominates(OnlyExit, Source)) {
+      Exits.clear();
+      return false;
+    }
+  }
+  return true;
+}
+
+MAIRGraph *MAIRLoopInfo::findOwningScope(MAIRGraph &Start,
+                                         const BasicBlock &BB) const {
+  for (MAIRGraph *Scope = &Start; Scope; Scope = Scope->getParent())
+    if (Scope->containsBlock(BB))
+      return Scope;
+  return nullptr;
+}
+
+ProgramPoint *MAIRLoopInfo::findExitPointInScope(
+    MAIRGraph &Scope, const ProgramPointSite &Site,
+    const ProgramPointGuard &Guard, LoopProgramPoint *Boundary) const {
+  auto Fits = [&](const ProgramPoint &PP) {
+    return PP.getSite() == Site && PP.getGuard() == Guard;
+  };
+  if (Boundary && Fits(*Boundary))
+    return Boundary;
+  for (ProgramPoint &PP : Scope)
+    if (Fits(PP))
+      return &PP;
+  return nullptr;
 }
 
 std::optional<MAIRLoopExit>

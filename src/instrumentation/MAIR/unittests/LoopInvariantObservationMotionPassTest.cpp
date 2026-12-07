@@ -420,12 +420,33 @@ exit:
   MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
   MAIRGraphAnalysisManager AM;
   registerMAIRGraphAnalyses(AM, &PIC, &FAM);
-  EXPECT_TRUE(
+  EXPECT_FALSE(
       runPassOnGraphTree(LoopInvariantObservationMotionPass(), Graph, AM)
           .areAllPreserved());
-  EXPECT_EQ(observationCount(Graph, "S"), 1u);
+  // Must NOT hoist unguarded to %Ho; instead sinks guarded/exit copies to
+  // %Lo.latch (in %Ho's loop scope) and %exit (in root function scope).
   EXPECT_EQ(observationCount(Graph, "Ho"), 0u);
-  EXPECT_TRUE(Graph.verify());
+  EXPECT_EQ(observationCount(Graph, "S"), 0u);
+  EXPECT_EQ(observationCount(Graph, "Lo.latch"), 1u);
+  EXPECT_EQ(observationCount(Graph, "exit"), 1u);
+  ASSERT_TRUE(Graph.verify(&llvm::errs()));
+
+  class DummyBackend final : public MAIRObservationBackend {
+  public:
+    unsigned Emitted = 0;
+    llvm::Error prepare(const MAIRMaterializationPlan &) override {
+      return llvm::Error::success();
+    }
+    void emit(const MaterializedProgramPoint &,
+              llvm::IRBuilderBase &) override {
+      ++Emitted;
+    }
+  } Backend;
+  auto InstRes = Graph.instantiate(FAM, Backend);
+  ASSERT_TRUE(static_cast<bool>(InstRes))
+      << llvm::toString(InstRes.takeError());
+  EXPECT_EQ(Backend.Emitted, 2u);
+  EXPECT_FALSE(llvm::verifyModule(*M, &llvm::errs()));
 }
 
 TEST(LoopInvariantObservationMotionPass, HoistsAnAccessEveryExitPathExecutes) {
@@ -924,6 +945,205 @@ latch:
     EXPECT_EQ(observationCount(Graph, "entry"), Hoisted ? 1u : 0u)
         << Name.str();
     EXPECT_TRUE(Graph.verify());
+  }
+}
+
+TEST(LoopInvariantObservationMotionPass,
+     SinksConditionalInvariantAccessAcrossMultipleDedicatedExits) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define i64 @search_sink(ptr %a, ptr %c, ptr %d, i64 %n, i64 %x, i1 %cond) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inc, %latch ]
+  %pa = getelementptr inbounds i64, ptr %a, i64 %i
+  %v = load i64, ptr %pa, align 8
+  %hit = icmp eq i64 %v, %x
+  br i1 %hit, label %found, label %body
+body:
+  br i1 %cond, label %then, label %latch
+then:
+  %vc = load i64, ptr %c, align 8
+  br label %latch
+latch:
+  store i64 1, ptr %d, align 8
+  %inc = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %inc, %n
+  br i1 %done, label %miss, label %loop
+found:
+  ret i64 %i
+miss:
+  ret i64 -1
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("search_sink");
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  normalizeMAIRLoops(F, FAM);
+  MAIRGraph Graph = createGraphWithFunctionAnalyses(
+      F, FAM, MAIROptimizationConfig::forAddressSanitizer());
+  MAIRGraphAnalysisManager AM;
+  registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+  EXPECT_FALSE(
+      runPassOnGraphTree(LoopInvariantObservationMotionPass(), Graph, AM)
+          .areAllPreserved());
+  EXPECT_EQ(observationCount(Graph, "then"), 0u);
+  EXPECT_EQ(observationCount(Graph, "latch"), 0u);
+  // Both %c and %d are placed at %found and %miss; %d dominates %miss so its
+  // placement at %miss is unguarded on the LoopExit boundary.
+  EXPECT_EQ(observationCount(Graph, "found"), 2u);
+  EXPECT_EQ(observationCount(Graph, "miss"), 2u);
+  ASSERT_TRUE(Graph.verify(&llvm::errs()));
+
+  class DummyBackend final : public MAIRObservationBackend {
+  public:
+    unsigned GuardedCount = 0;
+    unsigned UnguardedCount = 0;
+    llvm::Error prepare(const MAIRMaterializationPlan &) override {
+      return llvm::Error::success();
+    }
+    void emit(const MaterializedProgramPoint &PP,
+              llvm::IRBuilderBase &) override {
+      if (PP.Guarded)
+        ++GuardedCount;
+      else
+        ++UnguardedCount;
+    }
+  } Backend;
+  auto Res = Graph.instantiate(FAM, Backend);
+  ASSERT_TRUE(static_cast<bool>(Res)) << llvm::toString(Res.takeError());
+  EXPECT_GE(Backend.GuardedCount, 2u);
+  EXPECT_GE(Backend.UnguardedCount, 1u);
+  EXPECT_FALSE(llvm::verifyModule(*M, &llvm::errs()));
+}
+
+TEST(LoopInvariantObservationMotionPass,
+     PreservesCheckBeforeNoReturnDedicatedExitAndRejectsFiveExitsOrEHPad) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+declare void @fatal_abort() noreturn nounwind
+declare void @may_throw()
+declare i32 @__gxx_personality_v0(...)
+
+define void @with_noreturn_exit(ptr %a, ptr %c, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inc, %latch ]
+  %pa = getelementptr inbounds i64, ptr %a, i64 %i
+  %v = load i64, ptr %pa, align 8
+  %bad = icmp slt i64 %v, 0
+  br i1 %bad, label %abort.exit, label %latch
+latch:
+  store i64 1, ptr %c, align 8
+  %inc = add nuw i64 %i, 1
+  %done = icmp eq i64 %inc, %n
+  br i1 %done, label %ok.exit, label %loop
+abort.exit:
+  call void @fatal_abort()
+  unreachable
+ok.exit:
+  ret void
+}
+
+define i32 @five_exits(ptr %c, i32 %tag, i1 %flag) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %latch ]
+  br i1 %flag, label %S, label %dispatch
+S:
+  store i32 1, ptr %c, align 4
+  br label %dispatch
+dispatch:
+  switch i32 %tag, label %latch [
+    i32 0, label %e0
+    i32 1, label %e1
+    i32 2, label %e2
+    i32 3, label %e3
+  ]
+latch:
+  %inc = add i32 %i, 1
+  %done = icmp eq i32 %inc, 10
+  br i1 %done, label %e4, label %loop
+e0:
+  ret i32 0
+e1:
+  ret i32 1
+e2:
+  ret i32 2
+e3:
+  ret i32 3
+e4:
+  ret i32 4
+}
+
+define void @ehpad_exit(ptr %c, i1 %flag) personality ptr @__gxx_personality_v0 {
+entry:
+  br label %loop
+loop:
+  br i1 %flag, label %S, label %latch
+S:
+  store i32 1, ptr %c, align 4
+  br label %latch
+latch:
+  invoke void @may_throw() to label %loop unwind label %lpad
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+
+  {
+    llvm::Function &F = *M->getFunction("with_noreturn_exit");
+    normalizeMAIRLoops(F, FAM);
+    MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+    EXPECT_FALSE(
+        runPassOnGraphTree(LoopInvariantObservationMotionPass(), Graph, AM)
+            .areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "latch"), 0u);
+    // Must place a guarded check on abort.exit BEFORE @fatal_abort()!
+    EXPECT_EQ(observationCount(Graph, "abort.exit"), 1u);
+    EXPECT_EQ(observationCount(Graph, "ok.exit"), 1u);
+    EXPECT_TRUE(Graph.verify(&llvm::errs()));
+  }
+
+  {
+    llvm::Function &F = *M->getFunction("five_exits");
+    normalizeMAIRLoops(F, FAM);
+    MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+    EXPECT_TRUE(
+        runPassOnGraphTree(LoopInvariantObservationMotionPass(), Graph, AM)
+            .areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "S"), 1u);
+    EXPECT_TRUE(Graph.verify(&llvm::errs()));
+  }
+
+  {
+    llvm::Function &F = *M->getFunction("ehpad_exit");
+    normalizeMAIRLoops(F, FAM);
+    MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+    EXPECT_TRUE(
+        runPassOnGraphTree(LoopInvariantObservationMotionPass(), Graph, AM)
+            .areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "S"), 1u);
+    EXPECT_TRUE(Graph.verify(&llvm::errs()));
   }
 }
 

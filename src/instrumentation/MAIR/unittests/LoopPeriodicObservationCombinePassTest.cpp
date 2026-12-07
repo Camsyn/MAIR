@@ -1138,4 +1138,153 @@ TEST(LoopPeriodicObservationCombinePass,
   EXPECT_TRUE(Graph.verify());
 }
 
+TEST(LoopPeriodicObservationCombinePass,
+     SummarizesTwoExitSearchLoopWithExactPrefixPerExit) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define i64 @find_and_mark(ptr %a, ptr %b, i64 %n, i64 %x) {
+entry:
+  %pos = icmp sgt i64 %n, 0
+  br i1 %pos, label %preheader, label %done
+preheader:
+  br label %header
+header:
+  %i = phi i64 [ 0, %preheader ], [ %inc, %latch ]
+  %pa = getelementptr inbounds nuw i64, ptr %a, i64 %i
+  %v = load i64, ptr %pa, align 8
+  %hit = icmp eq i64 %v, %x
+  br i1 %hit, label %found, label %latch
+latch:
+  %pb = getelementptr inbounds nuw i64, ptr %b, i64 %i
+  store i64 1, ptr %pb, align 8
+  %inc = add nuw nsw i64 %i, 1
+  %end = icmp eq i64 %inc, %n
+  br i1 %end, label %miss, label %header
+found:
+  br label %done
+miss:
+  br label %done
+done:
+  %r = phi i64 [ -1, %entry ], [ -1, %miss ], [ %i, %found ]
+  ret i64 %r
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("find_and_mark");
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
+  MAIRGraphAnalysisManager AM;
+  registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+  EXPECT_FALSE(
+      runPassOnGraphTree(LoopPeriodicObservationCombinePass(), Graph, AM)
+          .areAllPreserved());
+  EXPECT_EQ(observationCount(Graph, "header"), 0u);
+  EXPECT_EQ(observationCount(Graph, "latch"), 0u);
+  EXPECT_EQ(observationCount(Graph, "found"), 2u);
+  EXPECT_EQ(observationCount(Graph, "miss"), 2u);
+  ASSERT_TRUE(Graph.verify(&llvm::errs()));
+
+  const llvm::Value *IV = &getBlock(F, "header").front();
+  const llvm::Value *ArgN = F.getArg(2);
+  for (const ProgramPoint &PP : testProgramPoints(Graph)) {
+    if (!PP.getBasicBlock())
+      continue;
+    llvm::StringRef BBName = PP.getBasicBlock()->getName();
+    if (BBName == "found") {
+      for (const Observation &Obs : PP) {
+        const AbstractAccess *Range = Obs.getContiguousRegion();
+        ASSERT_NE(Range, nullptr);
+        ASSERT_TRUE(Range->hasSizeExpr());
+        const bool IsLoad = Obs.isRead();
+        for (uint64_t BTC : {0, 1, 7}) {
+          EXPECT_EQ(evaluate(Range->getSizeExpr(), IV, BTC).getZExtValue(),
+                    8 * (IsLoad ? BTC + 1 : BTC));
+        }
+      }
+    } else if (BBName == "miss") {
+      for (const Observation &Obs : PP) {
+        const AbstractAccess *Range = Obs.getContiguousRegion();
+        ASSERT_NE(Range, nullptr);
+        ASSERT_TRUE(Range->hasSizeExpr());
+        for (uint64_t N : {1, 2, 8}) {
+          EXPECT_EQ(evaluate(Range->getSizeExpr(), ArgN, N).getZExtValue(),
+                    8 * N);
+        }
+      }
+    }
+  }
+}
+
+TEST(LoopPeriodicObservationCombinePass,
+     SummarizesSingleDedicatedExitWithMultipleExitingEdgesAndMixedPhi) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define i64 @rotated_break_search(ptr %a, ptr %b, i64 %n, i64 %x) {
+entry:
+  %pos = icmp ugt i64 %n, 0
+  br i1 %pos, label %preheader, label %ret
+preheader:
+  br label %header
+header:
+  %i = phi i64 [ 0, %preheader ], [ %inc, %latch ]
+  %pa = getelementptr inbounds nuw i64, ptr %a, i64 %i
+  %v = load i64, ptr %pa, align 8
+  %hit = icmp eq i64 %v, %x
+  br i1 %hit, label %loop.exit, label %latch
+latch:
+  %pb = getelementptr inbounds nuw i64, ptr %b, i64 %i
+  store i64 1, ptr %pb, align 8
+  %inc = add nuw i64 %i, 1
+  %end = icmp eq i64 %inc, %n
+  br i1 %end, label %loop.exit, label %header
+loop.exit:
+  ; Mixed LCSSA phi: %i on early break, %inc on full scan!
+  ; LPOC must read BTC from %i (in %header), NOT from %res!
+  %res = phi i64 [ %i, %header ], [ %inc, %latch ]
+  br label %ret
+ret:
+  %out = phi i64 [ 0, %entry ], [ %res, %loop.exit ]
+  ret i64 %out
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("rotated_break_search");
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
+  MAIRGraphAnalysisManager AM;
+  registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+  EXPECT_FALSE(
+      runPassOnGraphTree(LoopPeriodicObservationCombinePass(), Graph, AM)
+          .areAllPreserved());
+  // `a[i]` in %header dominates both exiting blocks (%header and %latch) -> BTC
+  // + 1! `b[i]` in %latch runs BTC times on %header->%loop.exit and BTC + 1
+  // times on %latch->%loop.exit, so it must stay in %latch!
+  EXPECT_EQ(observationCount(Graph, "header"), 0u);
+  EXPECT_EQ(observationCount(Graph, "latch"), 1u);
+  ASSERT_EQ(observationCount(Graph, "loop.exit"), 1u);
+  ASSERT_TRUE(Graph.verify(&llvm::errs()));
+
+  const llvm::Value *IV = &getBlock(F, "header").front();
+  for (const ProgramPoint &PP : testProgramPoints(Graph)) {
+    if (!PP.getBasicBlock() || PP.getBasicBlock()->getName() != "loop.exit" ||
+        PP.empty())
+      continue;
+    const AbstractAccess *Range = PP.begin()->getContiguousRegion();
+    ASSERT_NE(Range, nullptr);
+    ASSERT_TRUE(Range->hasSizeExpr());
+    for (uint64_t BTC : {0, 1, 5}) {
+      EXPECT_EQ(evaluate(Range->getSizeExpr(), IV, BTC).getZExtValue(),
+                8 * (BTC + 1));
+    }
+  }
+}
+
 } // namespace

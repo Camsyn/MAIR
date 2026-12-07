@@ -48,7 +48,7 @@ makeExecutionGuard(const Observation &Obs, BasicBlock *ResetBlock) {
   return AnyProvenanceExecutedGuard(Provenance, ResetBlock);
 }
 
-void moveObservationTo(Observation &Obs, ProgramPoint &Target,
+void copyObservationTo(const Observation &Obs, ProgramPoint &Target,
                        bool MergeEquivalentObservations) {
   Observation *Accumulator = MergeEquivalentObservations
                                  ? findEquivalentMovableObservation(Target, Obs)
@@ -60,16 +60,19 @@ void moveObservationTo(Observation &Obs, ProgramPoint &Target,
     assert(Merged && "exactly matching observations must be mergeable");
     (void)Merged;
   }
-  Obs.getParent()->erase(Obs);
 }
 
 enum class InvariantMotionKind { Preheader, Exit };
 
-struct InvariantMotionPlan {
-  ProgramPoint *Target = nullptr;
-  /// Where to create the target program point if Target is null.
-  std::optional<ProgramPointSite> NewTargetSite;
+struct InvariantMotionTarget {
+  MAIRGraph *OwnerScope = nullptr;
+  ProgramPoint *ExistingTarget = nullptr;
+  ProgramPointSite Site;
   ProgramPointGuard Guard = AlwaysGuard{};
+};
+
+struct InvariantMotionPlan {
+  SmallVector<InvariantMotionTarget, 4> Targets;
   InvariantMotionKind Kind = InvariantMotionKind::Preheader;
 };
 
@@ -78,7 +81,8 @@ std::optional<InvariantMotionPlan> findInvariantMotion(MAIRLoopInfo &Loops,
                                                        Observation &Obs,
                                                        const Loop &L) {
   // 1. Require a movable loop-invariant contiguous observation.
-  if (!Obs.isMovable() || Source.getParent()->blocksLoopMotion(Obs))
+  MAIRGraph *LoopGraph = Source.getParent();
+  if (!Obs.isMovable() || !LoopGraph || LoopGraph->blocksLoopMotion(Obs))
     return std::nullopt;
   const AbstractAccess *Region = Obs.getContiguousRegion();
   if (!Region || !Loops.isLoopInvariant(Obs, L))
@@ -87,57 +91,83 @@ std::optional<InvariantMotionPlan> findInvariantMotion(MAIRLoopInfo &Loops,
   // 2. Prefer hoisting unconditionally to the loop preheader.
   ProgramPoint *Preheader = Loops.getPreheaderExit(L);
   if (Preheader && Loops.canHoistToPreheader(Source, L) &&
-      isRegionAvailableAt(*Region, Preheader->getSite(), Loops))
-    return InvariantMotionPlan{Preheader, std::nullopt, AlwaysGuard{},
-                               InvariantMotionKind::Preheader};
+      isRegionAvailableAt(*Region, Preheader->getSite(), Loops)) {
+    InvariantMotionPlan Plan;
+    Plan.Kind = InvariantMotionKind::Preheader;
+    Plan.Targets.push_back({Preheader->getParent(), Preheader,
+                            Preheader->getSite(), AlwaysGuard{}});
+    return Plan;
+  }
 
-  // 3. Otherwise sink to the unique loop exit under an execution guard.
-  std::optional<ProgramPointSite> TargetSite = Loops.getExitSite(L);
-  if (!TargetSite || !Loops.canSinkToExit(Source, L))
+  // 3. Otherwise sink across 1..4 dedicated loop exits, placing an unguarded
+  // check on any exit dominated by Source and an execution-guarded check in the
+  // exit block's owning graph scope on all remaining exits.
+  SmallVector<LoopProgramPoint *, 4> Boundaries;
+  const BasicBlock *SourceBB = Loops.getMotionSourceBlock(Source, L);
+  if (!SourceBB || !Loops.canSinkToExits(Source, L, Boundaries))
+    return std::nullopt;
+  if (Boundaries.size() > 1 &&
+      Loops.getSE().getSmallConstantMaxTripCount(&L) == 1)
     return std::nullopt;
 
   std::optional<AnyProvenanceExecutedGuard> ExecutionGuard =
       makeExecutionGuard(Obs, L.getLoopPreheader());
-  if (!ExecutionGuard || !isRegionAvailableAt(*Region, *TargetSite, Loops))
-    return std::nullopt;
-
-  ProgramPointGuard Guard = std::move(*ExecutionGuard);
-  ProgramPoint *Target = Loops.findExitPoint(L, *TargetSite, Guard);
-  return InvariantMotionPlan{Target, TargetSite, std::move(Guard),
-                             InvariantMotionKind::Exit};
+  const DominatorTree *DT = Loops.getDominatorTree();
+  InvariantMotionPlan Plan;
+  Plan.Kind = InvariantMotionKind::Exit;
+  for (LoopProgramPoint *Boundary : Boundaries) {
+    const BasicBlock *ExitBB = Boundary->getBasicBlock();
+    const ProgramPointSite &TargetSite = Boundary->getSite();
+    if (!ExitBB || !isRegionAvailableAt(*Region, TargetSite, Loops))
+      return std::nullopt;
+    if (DT && DT->dominates(SourceBB, ExitBB)) {
+      Plan.Targets.push_back(
+          {Boundary->getParent(), Boundary, TargetSite, AlwaysGuard{}});
+      continue;
+    }
+    if (!ExecutionGuard)
+      return std::nullopt;
+    MAIRGraph *Owner = Loops.findOwningScope(*LoopGraph, *ExitBB);
+    if (!Owner)
+      return std::nullopt;
+    ProgramPointGuard Guard = *ExecutionGuard;
+    ProgramPoint *Existing =
+        Loops.findExitPointInScope(*Owner, TargetSite, Guard);
+    Plan.Targets.push_back({Owner, Existing, TargetSite, std::move(Guard)});
+  }
+  return Plan;
 }
 
 // Why findInvariantMotion left \p Obs in \p L, for -mair-stats. The first
 // failing check in the order below names the reason. Observations whose
 // region varies in the loop are LPOC's and not counted.
-std::optional<MAIRStatField> classifyRejection(const MAIRGraph &G,
-                                               MAIRLoopInfo &Loops,
-                                               const ProgramPoint &Source,
-                                               const Observation &Obs,
-                                               const Loop &L) {
+std::optional<MAIRStatField>
+classifyRejection(const MAIRGraph &G, MAIRLoopInfo &Loops, const ProgramPoint &,
+                  const Observation &Obs, const Loop &L) {
   if (!Loops.isLoopInvariant(Obs, L))
     return std::nullopt;
   if (!Obs.isMovable())
     return MAIRStatField::RejectOther;
   if (G.blocksLoopMotion(Obs))
     return MAIRStatField::RejectBarrier;
-  if (!Loops.executesOncePerRelevantIteration(Source, L))
-    return MAIRStatField::RejectConditional;
-  if (!L.getExitingBlock() || !L.getUniqueExitBlock())
+  if (Loops.hasUnsupportedMultiExitCount(L))
     return MAIRStatField::RejectMultiExit;
   return MAIRStatField::RejectOther;
 }
 
-void commitInvariantMotion(MAIRGraph &G, Observation &Obs,
+void commitInvariantMotion(MAIRGraph &, Observation &Obs,
                            InvariantMotionPlan Plan,
                            bool MergeEquivalentObservations) {
-  ProgramPoint *Target = Plan.Target;
-  if (!Target) {
-    assert(Plan.NewTargetSite && "new motion target requires a site");
-    Target =
-        &G.getParent()->createProgramPoint(*Plan.NewTargetSite, Plan.Guard);
+  assert(!Plan.Targets.empty() && "invariant motion plan has no targets");
+  for (InvariantMotionTarget &Entry : Plan.Targets) {
+    ProgramPoint *Target = Entry.ExistingTarget;
+    if (!Target) {
+      assert(Entry.OwnerScope && "new motion target requires an owning graph");
+      Target = &Entry.OwnerScope->createProgramPoint(Entry.Site, Entry.Guard);
+    }
+    copyObservationTo(Obs, *Target, MergeEquivalentObservations);
   }
-  moveObservationTo(Obs, *Target, MergeEquivalentObservations);
+  Obs.getParent()->erase(Obs);
   if (Plan.Kind == InvariantMotionKind::Preheader) {
     ++NumMovedToPreheaders;
     MAIRStatScope::add(MAIRStatField::Preheader);

@@ -291,27 +291,33 @@ void eliminateCrossGroupIntra(
         (!Target->isContiguous() && !Target->isMasked()))
       continue;
 
-    // Fast O(log C') check using outer constant bounds when available.
-    auto Outer = Oracle.getFastOuterBounds(*Target, ContextLoop);
-    bool Covered = false;
-    if (Outer && Outer->first >= 0) {
-      uint64_t SymLo = static_cast<uint64_t>(Outer->first);
-      uint64_t SymHi = static_cast<uint64_t>(Outer->second);
-      auto Upper =
-          llvm::upper_bound(SurvivingConcrete, SymLo,
-                            [](uint64_t Val, const ConcreteObservation &C) {
-                              return Val < C.Begin;
-                            });
-      for (auto It = SurvivingConcrete.begin(); It != Upper; ++It) {
-        if (It->End >= SymHi && MetadataCompatible(*It->Obs, *Target)) {
-          ProtectedConcrete.insert(It->Obs);
-          DeletedSymbolic.insert(Target);
-          Redundant.push_back(Target);
-          Covered = true;
-          break;
-        }
-      }
-    }
+    // Fast O(log C') check using outer constant bounds (KnownBits first, then
+    // on-demand FAM-cached LVI path bounds).
+    auto TryCoverWithOuterBounds =
+        [&](std::optional<std::pair<int64_t, int64_t>> Outer) {
+          if (!Outer || Outer->first < 0)
+            return false;
+          uint64_t SymLo = static_cast<uint64_t>(Outer->first);
+          uint64_t SymHi = static_cast<uint64_t>(Outer->second);
+          auto Upper =
+              llvm::upper_bound(SurvivingConcrete, SymLo,
+                                [](uint64_t Val, const ConcreteObservation &C) {
+                                  return Val < C.Begin;
+                                });
+          for (auto It = SurvivingConcrete.begin(); It != Upper; ++It) {
+            if (It->End >= SymHi && MetadataCompatible(*It->Obs, *Target)) {
+              ProtectedConcrete.insert(It->Obs);
+              DeletedSymbolic.insert(Target);
+              Redundant.push_back(Target);
+              return true;
+            }
+          }
+          return false;
+        };
+    bool Covered =
+        TryCoverWithOuterBounds(
+            Oracle.getFastOuterBounds(*Target, ContextLoop)) ||
+        TryCoverWithOuterBounds(Oracle.getLVIOuterBounds(*Target, Context));
     if (Covered || !Oracle.isSolverEnabled())
       continue;
 
@@ -579,9 +585,10 @@ RedundantObservationEliminationPass::run(MAIRGraph &G,
   AssumptionCache *AC = (NeedsOracle && isSymbolicSolverEnabled())
                             ? getOptionalAC(G, AM)
                             : nullptr;
+  LazyValueInfo *LVI = NeedsOracle ? getOptionalLVI(G, AM) : nullptr;
   std::optional<SymbolicRangeOracle> Oracle;
   if (NeedsOracle)
-    Oracle.emplace(G, SE, AC);
+    Oracle.emplace(G, SE, AC, LVI);
 
   const unsigned NumEliminatedIntra =
       doIntraROE(G, SE, Oracle ? &*Oracle : nullptr);

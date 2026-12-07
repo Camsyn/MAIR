@@ -75,3 +75,26 @@ entry:
   store i32 2, ptr %next, align 4
   ret void
 }
+
+; CHECK-LABEL: define void @lvi_branch_and_phi_covered(
+; CHECK:       ; o: write call ptr %p, 64
+; CHECK-NOT:   ; o: write ptr
+; CHECK:       ret void
+define void @lvi_branch_and_phi_covered(ptr %p, i64 %idx, i1 %cond) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %ok = icmp ult i64 %idx, 12
+  br i1 %ok, label %guarded, label %else
+guarded:
+  %g0 = getelementptr inbounds i32, ptr %p, i64 %idx
+  store i32 1, ptr %g0, align 4
+  br label %join
+else:
+  %sel = select i1 %cond, i64 2, i64 15
+  br label %join
+join:
+  %phi_idx = phi i64 [ %idx, %guarded ], [ %sel, %else ]
+  %g1 = getelementptr inbounds i32, ptr %p, i64 %phi_idx
+  store i32 2, ptr %g1, align 4
+  ret void
+}

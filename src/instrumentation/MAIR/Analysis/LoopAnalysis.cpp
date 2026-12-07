@@ -538,6 +538,13 @@ AssumptionCache &MAIRLoopInfo::getAssumptionCache() const {
   return FAM->getResult<AssumptionAnalysis>(*Func);
 }
 
+LazyValueInfo &MAIRLoopInfo::getLVI() const {
+  if (!FAM || !Func)
+    report_fatal_error("MAIR LoopAnalysis requires a FunctionAnalysisManager");
+  FAM->registerPass([] { return LazyValueAnalysis(); });
+  return FAM->getResult<LazyValueAnalysis>(*Func);
+}
+
 LoopAnalysis::Result LoopAnalysis::run(MAIRGraph &G,
                                        MAIRGraphAnalysisManager &) {
   if (!G.isLive())

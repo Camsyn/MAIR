@@ -28,6 +28,18 @@ __attribute__((noinline)) void covered_masked_store(uint8_t *__restrict p,
     p[idx & 15] = v;
 }
 
+// IR-LABEL: define {{.*}} @covered_branch_guarded_store(
+// IR:           call void @__asan_report_store16(
+// IR-NOT:       call void @__asan_report_store1(
+// IR:           ret void
+__attribute__((noinline)) void
+covered_branch_guarded_store(uint8_t *__restrict p, size_t idx, uint8_t v) {
+  *(uint64_t *)p = 1;
+  *(uint64_t *)(p + 8) = 2;
+  if (idx < 16)
+    p[idx] = v;
+}
+
 // IR-LABEL: define {{.*}} @uncovered_plus_one(
 // IR:           call void @__asan_report_store1(
 // IR:           ret void
@@ -52,6 +64,7 @@ int main(int argc, char **argv) {
     return 1;
   SinkPtr = buf;
   covered_masked_store(buf, idx, 1, 42);
+  covered_branch_guarded_store(buf, idx, 7);
   if (argc > 2)
     uncovered_plus_one(buf, idx, 1, 99);
   __asm__ volatile("" : : "r"(buf) : "memory");

@@ -5,6 +5,7 @@
 #include "MAIRHierarchyTestUtil.h"
 
 #include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -102,6 +103,7 @@ inline void registerLoopAnalyses(llvm::FunctionAnalysisManager &FAM,
   FAM.registerPass([] { return llvm::TargetIRAnalysis(); });
   FAM.registerPass([] { return llvm::AssumptionAnalysis(); });
   FAM.registerPass([] { return llvm::ScalarEvolutionAnalysis(); });
+  FAM.registerPass([] { return llvm::LazyValueAnalysis(); });
 }
 
 inline void

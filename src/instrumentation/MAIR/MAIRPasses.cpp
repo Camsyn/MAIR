@@ -13,6 +13,7 @@
 #include "MAIR/Transforms/SimplifyGraphPass.h"
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/Function.h"
@@ -77,6 +78,7 @@ void addHierarchyPass(MAIRGraphPassManager &PM, PassTs... Passes) {
 bool normalizeMAIRLoops(Function &F, FunctionAnalysisManager &FAM) {
   FAM.registerPass([] { return ScalarEvolutionAnalysis(); });
   FAM.registerPass([] { return MemorySSAAnalysis(); });
+  FAM.registerPass([] { return LazyValueAnalysis(); });
   if (FAM.getResult<llvm::LoopAnalysis>(F).empty())
     return false;
   PreservedAnalyses Preserved = LoopSimplifyPass().run(F, FAM);

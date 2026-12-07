@@ -17,6 +17,7 @@ class BasicBlock;
 class DataLayout;
 class DominatorTree;
 class Instruction;
+class LazyValueInfo;
 class Loop;
 class ScalarEvolution;
 class SCEV;
@@ -115,12 +116,15 @@ enum class RangeRelation : uint8_t {
 
 struct SymbolicQueryBudget {
   unsigned MaxCandidatesPerTarget = 32;
+  unsigned MaxLVIQueries = 32;
   unsigned MaxSCEVNormalizations = 2048;
   unsigned MaxPredicateQueries = 256;
 
+  unsigned LVIQueriesUsed = 0;
   unsigned NormalizationsUsed = 0;
   unsigned PredicateQueriesUsed = 0;
 
+  bool canQueryLVI() const { return LVIQueriesUsed < MaxLVIQueries; }
   bool canNormalizeSCEV() const {
     return NormalizationsUsed < MaxSCEVNormalizations;
   }
@@ -150,10 +154,14 @@ private:
   const llvm::DataLayout *DL = nullptr;
   llvm::ScalarEvolution *SE = nullptr;
   llvm::AssumptionCache *AC = nullptr;
+  llvm::LazyValueInfo *LVI = nullptr;
   SymbolicQueryBudget Budget;
   bool SolverEnabled = false;
 
   llvm::SmallDenseMap<const Observation *, SymbolicRange, 32> RangeCache;
+  llvm::SmallDenseMap<std::pair<const Observation *, const llvm::Instruction *>,
+                      std::pair<int64_t, int64_t>, 16>
+      LVIBoundsCache;
   llvm::SmallVector<llvm::SmallVector<LinearTerm, 2>, 16> InternedLinearAnchors;
   llvm::SmallDenseMap<std::pair<const llvm::Value *, uint64_t>, uintptr_t, 32>
       SingleTermAnchorIndex;
@@ -164,6 +172,14 @@ private:
   std::unique_ptr<DomConstraintCacheEntry> DomCache;
   llvm::DenseMap<uint64_t, RangeRelation> RelationMemo;
 
+  struct SinglePositiveTerm {
+    const llvm::Value *Val = nullptr;
+    int64_t Scale = 1;
+    bool ZeroExtended = false;
+  };
+
+  std::optional<SinglePositiveTerm>
+  extractSinglePositiveTerm(const SymbolicRange &R) const;
   uintptr_t internLinearTerms(llvm::ArrayRef<LinearTerm> Terms);
   uintptr_t internSCEVAnchor(const llvm::SCEV *S);
   void populateTier2(const Observation &Obs, SymbolicRange &R);
@@ -172,6 +188,7 @@ public:
   explicit SymbolicRangeOracle(MAIRGraph &G,
                                llvm::ScalarEvolution *SE = nullptr,
                                llvm::AssumptionCache *AC = nullptr,
+                               llvm::LazyValueInfo *LVI = nullptr,
                                SymbolicQueryBudget B = {});
   ~SymbolicRangeOracle();
 
@@ -183,7 +200,7 @@ public:
   bool isSolverEnabled() const { return SolverEnabled; }
 
   /// Invalidate cached entry when an Observation is mutated in-place or erased.
-  void invalidate(const Observation &Obs) { RangeCache.erase(&Obs); }
+  void invalidate(const Observation &Obs);
 
   /// Lazy decomposition of a contiguous or masked-bounds observation.
   const SymbolicRange &getRange(const Observation &Obs);
@@ -194,6 +211,11 @@ public:
   std::optional<std::pair<int64_t, int64_t>>
   getFastOuterBounds(const Observation &Obs,
                      const llvm::Loop *ContextLoop = nullptr);
+
+  /// On-demand path-sensitive outer bounds [Lo, Hi) at Ctx via FAM-cached
+  /// LazyValueInfo (branches, PHI merges, switches, and !range metadata).
+  std::optional<std::pair<int64_t, int64_t>>
+  getLVIOuterBounds(const Observation &Obs, const llvm::Instruction *Ctx);
 
   /// Whether Obs's byte footprint provably lies within concrete [Begin, End)
   /// relative to Base when execution reaches Ctx.

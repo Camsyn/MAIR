@@ -4,6 +4,7 @@
 #include "MAIR/Transforms/RedundantObservationEliminationPass.h"
 #include "MAIR/Transforms/SimplifyGraphPass.h"
 #include "MAIRPassTestUtil.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 
 using namespace mair;
 
@@ -485,6 +486,141 @@ entry:
     EXPECT_FALSE(
         Oracle.tryMergeContiguous(VarObs, *SecondObs, &PP0->getAnchor()));
   }
+}
+
+TEST(SymbolicRangeOracleTest,
+     LVICoversBranchPhiSwitchNegativeAndRangeMetadataByDefault) {
+  EXPECT_FALSE(isSymbolicSolverEnabled());
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+
+define void @branch_guarded_ok(ptr %p, i64 %idx) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %ok = icmp ult i64 %idx, 16
+  br i1 %ok, label %then, label %exit
+then:
+  %gep = getelementptr inbounds i32, ptr %p, i64 %idx
+  store i32 1, ptr %gep, align 4
+  br label %exit
+exit:
+  ret void
+}
+
+define void @branch_guarded_off_by_one(ptr %p, i64 %idx) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %ok = icmp ule i64 %idx, 16
+  br i1 %ok, label %then, label %exit
+then:
+  %gep = getelementptr inbounds i32, ptr %p, i64 %idx
+  store i32 1, ptr %gep, align 4
+  br label %exit
+exit:
+  ret void
+}
+
+define void @phi_join_covered(ptr %p, i1 %cond) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  br i1 %cond, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %idx = phi i64 [ 2, %left ], [ 11, %right ]
+  %gep = getelementptr inbounds i32, ptr %p, i64 %idx
+  store i32 7, ptr %gep, align 4
+  ret void
+}
+
+define void @switch_cases_covered(ptr %p, i64 %tag) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 32, i1 false)
+  switch i64 %tag, label %exit [
+    i64 1, label %hit
+    i64 4, label %hit
+    i64 7, label %hit
+  ]
+hit:
+  %gep = getelementptr inbounds i32, ptr %p, i64 %tag
+  store i32 9, ptr %gep, align 4
+  br label %exit
+exit:
+  ret void
+}
+
+define void @signed_negative_interior_ok(ptr %p, i64 %idx) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 16, i1 false)
+  %lo = icmp sge i64 %idx, -2
+  %hi = icmp slt i64 %idx, 6
+  %ok = and i1 %lo, %hi
+  br i1 %ok, label %then, label %exit
+then:
+  %mid = getelementptr inbounds i8, ptr %p, i64 8
+  %addr = getelementptr inbounds i8, ptr %mid, i64 %idx
+  store i8 3, ptr %addr, align 1
+  br label %exit
+exit:
+  ret void
+}
+
+define void @range_metadata_covered(ptr %p, ptr %idx_slot) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %idx = load i64, ptr %idx_slot, align 8, !range !0
+  %gep = getelementptr inbounds i32, ptr %p, i64 %idx
+  store i32 5, ptr %gep, align 4
+  ret void
+}
+
+; Regression for PostDom coverage when a post-dominating block defines a local
+; index instruction that does NOT dominate the earlier concrete observation.
+define void @postdom_local_index_does_not_crash(ptr %p, ptr %idx_slot, i1 %c) {
+entry:
+  store i32 1, ptr %p, align 4
+  br i1 %c, label %left, label %right
+left:
+  br label %exit
+right:
+  br label %exit
+exit:
+  %late_idx = load i64, ptr %idx_slot, align 8
+  %gep = getelementptr inbounds i32, ptr %p, i64 %late_idx
+  store i32 2, ptr %gep, align 4
+  ret void
+}
+
+!0 = !{i64 0, i64 16}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+
+  auto RunROE = [&](llvm::StringRef Name, bool CheckFAMCache = false) {
+    llvm::Function &F = *M->getFunction(Name);
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    MAIRGraphAnalysisManager AM;
+    MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    EXPECT_TRUE(Graph.verify());
+    if (CheckFAMCache)
+      EXPECT_NE(FAM.getCachedResult<llvm::LazyValueAnalysis>(F), nullptr);
+    return totalObservations(Graph);
+  };
+
+  EXPECT_EQ(RunROE("branch_guarded_ok", /*CheckFAMCache=*/true), 1u);
+  EXPECT_EQ(RunROE("branch_guarded_off_by_one"), 2u);
+  EXPECT_EQ(RunROE("phi_join_covered"), 1u);
+  EXPECT_EQ(RunROE("switch_cases_covered"), 1u);
+  EXPECT_EQ(RunROE("signed_negative_interior_ok"), 1u);
+  // range_metadata_covered has 1 load from %idx_slot + 1 memset on %p (store to
+  // %p[%idx] is eliminated!).
+  EXPECT_EQ(RunROE("range_metadata_covered"), 2u);
+  EXPECT_EQ(RunROE("postdom_local_index_does_not_crash"), 3u);
 }
 
 } // namespace

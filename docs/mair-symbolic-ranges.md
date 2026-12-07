@@ -12,7 +12,9 @@
 在 `SymbolicRangeOracle` 内部，连续区间（及 Masked 包络）按需归一化为基址相对仿射端点 `[StartAnchor + StartDelta, EndAnchor + EndDelta)`：
 
 1. **Tier 0（内联混凝土快路）**（默认开启）：纯 `uint64_t` 区间比较与 $O(C)$ 线性扫描。
-2. **Tier 1（`DataLayout` 结构仿射 + 单叶子 `KnownBits`）**（默认开启）：无须触发 `ScalarEvolution` 谓词查询或 `ConstraintSystem` 线性规划，剥离 GEP 常量链（含负常量偏移 `p[-k]` 统一归入 `SymbolicAnchor::Zero`）、`collectOffset`、`or disjoint` 与缓存的单叶子位掩码上界（如 `p[i & 63]` 被 `[p, p + 64)` 覆盖），并通过单因子哈希锚点表保持 $O(1)$ 驻留。
+2. **Tier 1 / 1.5（`DataLayout` 结构仿射 + 单叶子 `KnownBits` + `FAM` 共享惰性 `LazyValueInfo`）**（默认开启）：
+   - 无须触发 `ScalarEvolution` 谓词查询或 `ConstraintSystem` 线性规划，先剥离 GEP 常量链（含负常量偏移 `p[-k]` 统一归入 `SymbolicAnchor::Zero`）、`collectOffset`、`or disjoint` 与缓存的单叶子位掩码上界（如 `p[i & 63]` 被 `[p, p + 64)` 覆盖，0 次控制流遍历），并通过单因子哈希锚点表保持 $O(1)$ 驻留；
+   - 当存在具体见证区间 `[Begin, End)`（或同程序点动态前缀拼接）且局部 `KnownBits` 不足以证明包含时，按需复用 `FunctionAnalysisManager` 中跨 Pass 共享的 `LazyValueAnalysis`（`LVI->getConstantRange(V, Ctx, /*UndefAllowed=*/false)`，带 `{Obs, Ctx}` 缓存与每作用域 32 次查询预算），在毫秒级零额外开销下直接覆盖分支条件（`if (idx < 64)`）、跨分支 `PHI` 区间合并、`switch` 分支表、有符号负偏移内部指针及 IPSCCP/前端留下的 `!range` 元数据。
 3. **Tier 2（惰性 `ScalarEvolution` 仿射剥离与宽位差值证明）**（默认关闭，通过 `-mair-symbolic-solver` 开启）：
    - 递归剥离 `SCEVAddExpr`、`SCEVAddRecExpr::Start`、`SCEVMulExpr` 的常量偏移，并在 $M = \max(\text{IndexBits}, w_1, w_2) + 2$ 位宽下证明 $\widetilde{\Delta} \ge_s 0 \land \widetilde{\Delta} + \widetilde{S}_2 - \widetilde{S}_1 \le_s 0$ 及见证无截断条件。
 4. **Tier 3（LLVM 23 `llvm::ConstraintSystem` 支配链双系统线性求解）**（默认关闭，通过 `-mair-symbolic-solver` 开启）：

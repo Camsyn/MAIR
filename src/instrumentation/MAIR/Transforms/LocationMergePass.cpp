@@ -388,9 +388,10 @@ PreservedAnalyses LocationMergePass::run(MAIRGraph &G,
   AssumptionCache *AC = (NeedsOracle && isSymbolicSolverEnabled())
                             ? getOptionalAC(G, AM)
                             : nullptr;
+  LazyValueInfo *LVI = NeedsOracle ? getOptionalLVI(G, AM) : nullptr;
   std::optional<SymbolicRangeOracle> Oracle;
   if (NeedsOracle)
-    Oracle.emplace(G, SE, AC);
+    Oracle.emplace(G, SE, AC, LVI);
 
   bool Changed = false;
   for (ProgramPoint &PP : G)

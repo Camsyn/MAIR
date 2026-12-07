@@ -6,6 +6,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/ConstraintSystem.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -479,6 +480,25 @@ WidenedOffsetAndSize widenOffsetAndSizeSCEV(ScalarEvolution &SE,
           SE.getNoopOrZeroExtend(&SizeSCEV, WideTy)};
 }
 
+/// Whether LVI::getConstantRange(&V, &Ctx) satisfies all SSA dominance and
+/// reachability preconditions (integer Argument or dominating Instruction).
+bool canQueryLVIAt(const MAIRGraph &Graph, const Value &V,
+                   const Instruction &Ctx) {
+  if (!V.getType()->isIntegerTy() || !Graph.hasLoopInfo())
+    return false;
+  const Function *F = Ctx.getFunction();
+  if (!F)
+    return false;
+  const DominatorTree &DT = Graph.getDominatorTree();
+  if (!DT.isReachableFromEntry(Ctx.getParent()))
+    return false;
+  if (const auto *Arg = dyn_cast<Argument>(&V))
+    return Arg->getParent() == F;
+  if (const auto *I = dyn_cast<Instruction>(&V))
+    return I->getFunction() == F && DT.dominates(I, &Ctx);
+  return false;
+}
+
 /// Try proving S >=s 0 via SCEV range, loop guards, and dominating predicates
 /// (including K * zext(X) >= C constant-division peeling).
 bool proveSCEVNonNegative(ScalarEvolution &SE, const SCEV *S,
@@ -577,10 +597,16 @@ struct DualConstraintContext {
   const DataLayout &DL;
   AssumptionCache *AC = nullptr;
   const DominatorTree *DT = nullptr;
+  const MAIRGraph *OwnerGraph = nullptr;
+  LazyValueInfo *LVI = nullptr;
+  const Instruction *CtxI = nullptr;
 
   DualConstraintContext(const DataLayout &DL, AssumptionCache *AC,
-                        const DominatorTree *DT)
-      : DL(DL), AC(AC), DT(DT) {}
+                        const DominatorTree *DT,
+                        const MAIRGraph *OwnerGraph = nullptr,
+                        LazyValueInfo *LVI = nullptr,
+                        const Instruction *CtxI = nullptr)
+      : DL(DL), AC(AC), DT(DT), OwnerGraph(OwnerGraph), LVI(LVI), CtxI(CtxI) {}
 
   /// Build dense row [RHSConst, c_1, ..., c_N] for sum(c_i * v_i) <= RHSConst,
   /// padded to TotalVars + 1 as required by
@@ -634,23 +660,41 @@ struct DualConstraintContext {
       CS.addVariableRowFill(Row);
     };
 
-    // Seed natural bitwidth and KnownBits bounds for the newly introduced leaf.
+    // Seed natural bitwidth, KnownBits, and shared LVI bounds for the leaf.
     KnownBits Known = computeKnownBits(&V, DL, AC, nullptr, DT);
+    ConstantRange LVIRange(V.getType()->getIntegerBitWidth(), /*full=*/true);
+    if (LVI && CtxI && OwnerGraph && canQueryLVIAt(*OwnerGraph, V, *CtxI))
+      LVIRange = LVI->getConstantRange(const_cast<Value *>(&V),
+                                       const_cast<Instruction *>(CtxI),
+                                       /*UndefAllowed=*/false);
+    const bool HasLVI = !LVIRange.isEmptySet() && !LVIRange.isFullSet();
     if (!IsSigned) {
       AddVarBound(-1, 0);
       APInt MaxU = Known.getMaxValue();
+      if (HasLVI && LVIRange.getUnsignedMax().ult(MaxU))
+        MaxU = LVIRange.getUnsignedMax();
       if (MaxU.getActiveBits() <= 62)
         AddVarBound(1, static_cast<int64_t>(MaxU.getZExtValue()));
       APInt MinU = Known.getMinValue();
+      if (HasLVI && LVIRange.getUnsignedMin().ugt(MinU))
+        MinU = LVIRange.getUnsignedMin();
       if (!MinU.isZero() && MinU.getActiveBits() <= 62)
         AddVarBound(-1, -static_cast<int64_t>(MinU.getZExtValue()));
     } else {
-      if (Known.isNonNegative())
+      APInt MaxS = Known.getSignedMaxValue();
+      APInt MinS = Known.getSignedMinValue();
+      if (HasLVI) {
+        if (LVIRange.getSignedMax().slt(MaxS))
+          MaxS = LVIRange.getSignedMax();
+        if (LVIRange.getSignedMin().sgt(MinS))
+          MinS = LVIRange.getSignedMin();
+      }
+      if (Known.isNonNegative() || !MinS.isNegative())
         AddVarBound(-1, 0);
-      if (std::optional<int64_t> Hi = Known.getSignedMaxValue().trySExtValue();
+      if (std::optional<int64_t> Hi = MaxS.trySExtValue();
           Hi && *Hi < INT64_MAX)
         AddVarBound(1, *Hi);
-      if (std::optional<int64_t> Lo = Known.getSignedMinValue().trySExtValue();
+      if (std::optional<int64_t> Lo = MinS.trySExtValue();
           Lo && *Lo > INT64_MIN + 1)
         AddVarBound(-1, -*Lo);
     }
@@ -1181,14 +1225,50 @@ struct SymbolicRangeOracle::DomConstraintCacheEntry {
 
 SymbolicRangeOracle::SymbolicRangeOracle(MAIRGraph &G, ScalarEvolution *SE,
                                          AssumptionCache *AC,
+                                         LazyValueInfo *LVI,
                                          SymbolicQueryBudget B)
     : Graph(G),
       DL(G.getFunction() ? &G.getFunction()->getDataLayout() : nullptr), SE(SE),
-      AC(AC), Budget(B), SolverEnabled(isSymbolicSolverEnabled()),
+      AC(AC), LVI(LVI), Budget(B), SolverEnabled(isSymbolicSolverEnabled()),
       DomCache(SolverEnabled ? std::make_unique<DomConstraintCacheEntry>()
                              : nullptr) {}
 
 SymbolicRangeOracle::~SymbolicRangeOracle() = default;
+
+void SymbolicRangeOracle::invalidate(const Observation &Obs) {
+  RangeCache.erase(&Obs);
+  for (auto It = LVIBoundsCache.begin(); It != LVIBoundsCache.end();) {
+    auto Next = std::next(It);
+    if (It->first.first == &Obs)
+      LVIBoundsCache.erase(It);
+    It = Next;
+  }
+}
+
+std::optional<SymbolicRangeOracle::SinglePositiveTerm>
+SymbolicRangeOracle::extractSinglePositiveTerm(const SymbolicRange &R) const {
+  if (!R.HasConstSize || R.getConstSize() > static_cast<uint64_t>(INT64_MAX))
+    return std::nullopt;
+  SinglePositiveTerm Out;
+  if (R.StartAnchor.getKind() == SymbolicAnchor::Kind::IRValue) {
+    Out.Val = static_cast<const Value *>(R.StartAnchor.getPayload());
+  } else if (R.StartAnchor.getKind() == SymbolicAnchor::Kind::Interned) {
+    const uintptr_t Id = R.StartAnchor.getInternedId();
+    if (Id >= 1 && Id <= InternedLinearAnchors.size() &&
+        InternedLinearAnchors[Id - 1].size() == 1) {
+      const LinearTerm &T = InternedLinearAnchors[Id - 1][0];
+      if (T.Scale > 0) {
+        Out.Val = T.Val;
+        Out.Scale = T.Scale;
+        Out.ZeroExtended = T.ZeroExtended;
+      }
+    }
+  }
+  if (!Out.Val || !Out.Val->getType()->isIntegerTy() ||
+      Out.Val->getType()->getIntegerBitWidth() > 64)
+    return std::nullopt;
+  return Out;
+}
 
 uintptr_t SymbolicRangeOracle::internLinearTerms(ArrayRef<LinearTerm> Terms) {
   if (Terms.size() == 1) {
@@ -1376,50 +1456,30 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
   if (!SolverEnabled)
     CachedR.OuterBoundsChecked = true;
 
-  if (CachedR.HasConstSize &&
-      CachedR.getConstSize() <= static_cast<uint64_t>(INT64_MAX)) {
-    const Value *SingleVal = nullptr;
-    int64_t Scale = 1;
-    bool ZeroExt = false;
-    if (CachedR.StartAnchor.getKind() == SymbolicAnchor::Kind::IRValue) {
-      SingleVal = static_cast<const Value *>(CachedR.StartAnchor.getPayload());
-    } else if (CachedR.StartAnchor.getKind() ==
-               SymbolicAnchor::Kind::Interned) {
-      const uintptr_t Id = CachedR.StartAnchor.getInternedId();
-      if (Id >= 1 && Id <= InternedLinearAnchors.size() &&
-          InternedLinearAnchors[Id - 1].size() == 1) {
-        const LinearTerm &T = InternedLinearAnchors[Id - 1][0];
-        if (T.Scale > 0) {
-          SingleVal = T.Val;
-          Scale = T.Scale;
-          ZeroExt = T.ZeroExtended;
-        }
-      }
-    }
-    if (SingleVal && SingleVal->getType()->isIntegerTy()) {
-      const DominatorTree *DT = (SolverEnabled && Graph.hasLoopInfo())
-                                    ? &Graph.getDominatorTree()
-                                    : nullptr;
-      AssumptionCache *QueryAC = SolverEnabled ? AC : nullptr;
-      KnownBits Known = computeKnownBits(SingleVal, *DL, QueryAC, nullptr, DT);
-      if (ZeroExt || Known.isNonNegative()) {
-        APInt MinU = Known.getMinValue();
-        APInt MaxU = Known.getMaxValue();
-        if (MaxU.getActiveBits() <= 62) {
-          int64_t MinScaled = 0, MaxScaled = 0, Lo = 0, Mid = 0, Hi = 0;
-          if (!MulOverflow(static_cast<int64_t>(MinU.getZExtValue()), Scale,
-                           MinScaled) &&
-              !MulOverflow(static_cast<int64_t>(MaxU.getZExtValue()), Scale,
-                           MaxScaled) &&
-              !AddOverflow(CachedR.StartDelta, MinScaled, Lo) &&
-              !AddOverflow(CachedR.StartDelta, MaxScaled, Mid) &&
-              !AddOverflow(Mid, static_cast<int64_t>(CachedR.getConstSize()),
-                           Hi)) {
-            CachedR.HasOuterBounds = true;
-            CachedR.OuterLo = Lo;
-            CachedR.OuterHi = Hi;
-            return std::make_pair(Lo, Hi);
-          }
+  if (std::optional<SinglePositiveTerm> Term =
+          extractSinglePositiveTerm(CachedR)) {
+    const DominatorTree *DT = (SolverEnabled && Graph.hasLoopInfo())
+                                  ? &Graph.getDominatorTree()
+                                  : nullptr;
+    AssumptionCache *QueryAC = SolverEnabled ? AC : nullptr;
+    KnownBits Known = computeKnownBits(Term->Val, *DL, QueryAC, nullptr, DT);
+    if (Term->ZeroExtended || Known.isNonNegative()) {
+      APInt MinU = Known.getMinValue();
+      APInt MaxU = Known.getMaxValue();
+      if (MaxU.getActiveBits() <= 62) {
+        int64_t MinScaled = 0, MaxScaled = 0, Lo = 0, Mid = 0, Hi = 0;
+        if (!MulOverflow(static_cast<int64_t>(MinU.getZExtValue()), Term->Scale,
+                         MinScaled) &&
+            !MulOverflow(static_cast<int64_t>(MaxU.getZExtValue()), Term->Scale,
+                         MaxScaled) &&
+            !AddOverflow(CachedR.StartDelta, MinScaled, Lo) &&
+            !AddOverflow(CachedR.StartDelta, MaxScaled, Mid) &&
+            !AddOverflow(Mid, static_cast<int64_t>(CachedR.getConstSize()),
+                         Hi)) {
+          CachedR.HasOuterBounds = true;
+          CachedR.OuterLo = Lo;
+          CachedR.OuterHi = Hi;
+          return std::make_pair(Lo, Hi);
         }
       }
     }
@@ -1449,10 +1509,81 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
   return std::nullopt;
 }
 
+std::optional<std::pair<int64_t, int64_t>>
+SymbolicRangeOracle::getLVIOuterBounds(const Observation &Obs,
+                                       const Instruction *Ctx) {
+  const Instruction *QueryCtx =
+      Obs.getParent() ? &Obs.getParent()->getAnchor() : Ctx;
+  if (!LVI || !QueryCtx || !DL)
+    return std::nullopt;
+  auto CachedIt = LVIBoundsCache.find({&Obs, QueryCtx});
+  if (CachedIt != LVIBoundsCache.end()) {
+    if (CachedIt->second.first > CachedIt->second.second)
+      return std::nullopt;
+    return CachedIt->second;
+  }
+  if (!Budget.canQueryLVI())
+    return std::nullopt;
+
+  const SymbolicRange &R = getRange(Obs);
+  if (!R.HasKnownSize || !R.Base || !R.Base->getType()->isPointerTy())
+    return std::nullopt;
+  const unsigned IndexBits = DL->getIndexTypeSizeInBits(R.Base->getType());
+  if (IndexBits > 64)
+    return std::nullopt;
+  std::optional<SinglePositiveTerm> Term = extractSinglePositiveTerm(R);
+  if (!Term || !canQueryLVIAt(Graph, *Term->Val, *QueryCtx))
+    return std::nullopt;
+
+  ++Budget.LVIQueriesUsed;
+  LVIBoundsCache[{&Obs, QueryCtx}] = {1, 0};
+
+  ConstantRange CR = LVI->getConstantRange(const_cast<Value *>(Term->Val),
+                                           const_cast<Instruction *>(QueryCtx),
+                                           /*UndefAllowed=*/false);
+  if (CR.isEmptySet() || CR.isFullSet())
+    return std::nullopt;
+
+  int64_t LoIdx = 0, HiIdx = 0;
+  if (Term->ZeroExtended) {
+    APInt MinU = CR.getUnsignedMin();
+    APInt MaxU = CR.getUnsignedMax();
+    if (MaxU.getActiveBits() > 62)
+      return std::nullopt;
+    LoIdx = static_cast<int64_t>(MinU.getZExtValue());
+    HiIdx = static_cast<int64_t>(MaxU.getZExtValue());
+  } else {
+    std::optional<int64_t> MinS = CR.getSignedMin().trySExtValue();
+    std::optional<int64_t> MaxS = CR.getSignedMax().trySExtValue();
+    if (!MinS || !MaxS || *MinS > *MaxS)
+      return std::nullopt;
+    LoIdx = *MinS;
+    HiIdx = *MaxS;
+  }
+
+  int64_t MinScaled = 0, MaxScaled = 0, Lo = 0, Mid = 0, Hi = 0;
+  if (MulOverflow(LoIdx, Term->Scale, MinScaled) ||
+      MulOverflow(HiIdx, Term->Scale, MaxScaled) ||
+      AddOverflow(R.StartDelta, MinScaled, Lo) ||
+      AddOverflow(R.StartDelta, MaxScaled, Mid) ||
+      AddOverflow(Mid, static_cast<int64_t>(R.getConstSize()), Hi))
+    return std::nullopt;
+
+  if (IndexBits < 64) {
+    const int64_t MinPtrOff = -(int64_t(1) << (IndexBits - 1));
+    const int64_t MaxPtrOff = (int64_t(1) << (IndexBits - 1)) - 1;
+    if (Lo < MinPtrOff || Hi > MaxPtrOff + 1)
+      return std::nullopt;
+  }
+
+  LVIBoundsCache[{&Obs, QueryCtx}] = {Lo, Hi};
+  return std::make_pair(Lo, Hi);
+}
+
 namespace {
 DualConstraintContext &getOrBuildDomConstraints(
     MAIRGraph &Graph, const DataLayout &DL, AssumptionCache *AC,
-    const BasicBlock &CtxBB,
+    LazyValueInfo *LVI, const BasicBlock &CtxBB,
     DenseMap<const BasicBlock *, std::unique_ptr<DualConstraintContext>> &Map) {
   auto &Slot = Map[&CtxBB];
   if (Slot)
@@ -1460,7 +1591,11 @@ DualConstraintContext &getOrBuildDomConstraints(
 
   const DominatorTree *DT =
       Graph.hasLoopInfo() ? &Graph.getDominatorTree() : nullptr;
-  Slot = std::make_unique<DualConstraintContext>(DL, AC, DT);
+  auto EntryIt = CtxBB.getFirstNonPHIOrDbgOrAlloca();
+  const Instruction *EntryCtx =
+      EntryIt != CtxBB.end() ? &*EntryIt : CtxBB.getTerminator();
+  Slot = std::make_unique<DualConstraintContext>(DL, AC, DT, &Graph, LVI,
+                                                 EntryCtx);
   if (!DT)
     return *Slot;
 
@@ -1504,6 +1639,10 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
                                                 const Instruction *Ctx) {
   if (Begin > End || End > static_cast<uint64_t>(INT64_MAX))
     return false;
+  const SymbolicRange &PreR = getRange(Obs);
+  if (PreR.HasConstSize && PreR.getConstSize() > End - Begin)
+    return false;
+
   const Loop *ContextLoop =
       (SolverEnabled && Ctx && Graph.hasLoopInfo())
           ? Graph.getLoopInfo().getLoopFor(Ctx->getParent())
@@ -1511,6 +1650,11 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
   if (auto Outer = getFastOuterBounds(Obs, ContextLoop)) {
     if (Outer->first >= static_cast<int64_t>(Begin) &&
         Outer->second <= static_cast<int64_t>(End))
+      return true;
+  }
+  if (auto LVIOuter = getLVIOuterBounds(Obs, Ctx)) {
+    if (LVIOuter->first >= static_cast<int64_t>(Begin) &&
+        LVIOuter->second <= static_cast<int64_t>(End))
       return true;
   }
 
@@ -1544,7 +1688,7 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
   ++Budget.PredicateQueriesUsed;
   unsigned IndexBits = DL->getIndexTypeSizeInBits(Access->getBase()->getType());
   DualConstraintContext &DCC = getOrBuildDomConstraints(
-      Graph, *DL, AC, *Ctx->getParent(), DomCache->Blocks);
+      Graph, *DL, AC, LVI, *Ctx->getParent(), DomCache->Blocks);
   for (bool IsSigned : {false, true}) {
     auto LStart = DCC.liftAccessStart(Obs, *Access, IsSigned);
     auto LSize = DCC.liftAccessSize(*Access, IndexBits, IsSigned);
@@ -1713,8 +1857,8 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
     if (AccA && AccB) {
       ++Budget.PredicateQueriesUsed;
       unsigned IndexBits = DL->getIndexTypeSizeInBits(A.getBase()->getType());
-      DualConstraintContext &DCC =
-          getOrBuildDomConstraints(Graph, *DL, AC, *CtxBB, DomCache->Blocks);
+      DualConstraintContext &DCC = getOrBuildDomConstraints(
+          Graph, *DL, AC, LVI, *CtxBB, DomCache->Blocks);
       for (bool IsSigned : {false, true}) {
         auto LA = DCC.liftAccessStart(A, *AccA, IsSigned);
         auto LB = DCC.liftAccessStart(B, *AccB, IsSigned);
@@ -1853,6 +1997,15 @@ std::optional<AbstractAccess> SymbolicRangeOracle::tryMergeContiguous(
       AssumptionCache *QueryAC = SolverEnabled ? AC : nullptr;
       KnownBits Known = computeKnownBits(&Sym, *DL, QueryAC, nullptr, DT);
       VarRange = ConstantRange::fromKnownBits(Known, /*IsSigned=*/false);
+      if (LVI && Ctx && Budget.canQueryLVI() &&
+          canQueryLVIAt(Graph, Sym, *Ctx)) {
+        ++Budget.LVIQueriesUsed;
+        ConstantRange LVIRange = LVI->getConstantRange(
+            const_cast<Value *>(&Sym), const_cast<Instruction *>(Ctx),
+            /*UndefAllowed=*/false);
+        if (!LVIRange.isEmptySet() && !LVIRange.isFullSet())
+          VarRange = VarRange.intersectWith(LVIRange, ConstantRange::Unsigned);
+      }
     } else {
       return std::nullopt;
     }

@@ -27,30 +27,13 @@ namespace mair {
 
 namespace {
 
-/// LazyValueInfo of the function, built on first use: SCEV alone proves or
-/// rejects most observations.
-class LazyLVI {
-  Function &F;
-  AssumptionCache &AC;
-  std::optional<LazyValueInfo> LVI;
-
-public:
-  LazyLVI(Function &F, AssumptionCache &AC) : F(F), AC(AC) {}
-
-  LazyValueInfo &get() {
-    if (!LVI)
-      LVI.emplace(&AC, &F.getDataLayout());
-    return *LVI;
-  }
-};
-
 /// Proves bounds of integer SCEVs where a program point runs. SCEV comes
 /// first: its ranges, those under the guards of the loop around the point,
-/// and the conditions that dominate the point. LVI comes second, for the
-/// values the SCEV is made of.
+/// and the conditions that dominate the point. Shared FAM-cached LVI comes
+/// second, for the values the SCEV is made of.
 class BoundsProver {
   ScalarEvolution &SE;
-  LazyLVI &LVI;
+  LazyValueInfo &LVI;
   Instruction &Context;
   const Loop *ContextLoop;
   bool UsedLVI = false;
@@ -63,7 +46,7 @@ class BoundsProver {
       return ConstantRange::getFull(SE.getTypeSizeInBits(U.getType()));
     // Undef must not count as a value of LVI's choice: the program runs with
     // whatever value it has.
-    return LVI.get().getConstantRange(V, &Context, /*UndefAllowed=*/false);
+    return LVI.getConstantRange(V, &Context, /*UndefAllowed=*/false);
   }
 
   /// A range of \p S built from the ranges of its operands down to the values
@@ -144,7 +127,7 @@ class BoundsProver {
   }
 
 public:
-  BoundsProver(ScalarEvolution &SE, LazyLVI &LVI, Instruction &Context,
+  BoundsProver(ScalarEvolution &SE, LazyValueInfo &LVI, Instruction &Context,
                const Loop *ContextLoop)
       : SE(SE), LVI(LVI), Context(Context), ContextLoop(ContextLoop) {}
 
@@ -307,7 +290,7 @@ ObjectBoundsEliminationPass::run(MAIRGraph &G, MAIRGraphAnalysisManager &AM) {
     return MAIRStat::compute(G).getNumObservations();
   });
   ScalarEvolution &SE = Loops.getSE();
-  LazyLVI LVI(*G.getMutableFunction(), Loops.getAssumptionCache());
+  LazyValueInfo &LVI = Loops.getLVI();
 
   unsigned NumEliminated = 0;
   for (ProgramPoint &PP : G) {

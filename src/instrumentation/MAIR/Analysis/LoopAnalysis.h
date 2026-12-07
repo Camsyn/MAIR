@@ -4,6 +4,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/Dominators.h"
@@ -104,6 +105,8 @@ public:
   llvm::ScalarEvolution &getSE() const;
   /// The assumption cache of the function, from the same FAM as getSE.
   llvm::AssumptionCache &getAssumptionCache() const;
+  /// Shared FAM-cached LazyValueInfo for path-sensitive constant ranges.
+  llvm::LazyValueInfo &getLVI() const;
 
 private:
   /// The block of \p PP if an observation there may leave \p L, the loop of
@@ -153,6 +156,14 @@ inline llvm::AssumptionCache *getOptionalAC(MAIRGraph &G,
     return nullptr;
   MAIRLoopInfo &Loops = AM.getResult<LoopAnalysis>(G);
   return Loops.isAvailable() ? &Loops.getAssumptionCache() : nullptr;
+}
+
+inline llvm::LazyValueInfo *getOptionalLVI(MAIRGraph &G,
+                                           MAIRGraphAnalysisManager &AM) {
+  if (!AM.isPassRegistered<LoopAnalysis>())
+    return nullptr;
+  MAIRLoopInfo &Loops = AM.getResult<LoopAnalysis>(G);
+  return Loops.isAvailable() ? &Loops.getLVI() : nullptr;
 }
 
 } // namespace mair

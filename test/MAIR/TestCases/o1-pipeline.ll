@@ -7,9 +7,9 @@
 
 ; CONFLICT: -Og/-O1 cannot be combined with -passes
 
-; default<O1> has no common observation motion: at -O2 SimplifyCFG has
-; already hoisted or sunk the identical accesses of both branches, and the
-; pass never fired in the e2e projects. LocationMerge merges the right side.
+; default<O1> runs LocationMerge before CommonObservationMotion: on the right
+; branch, `read %p, 4` and `read %p+4, 4` merge into `read %p, 8` first, so COM
+; does not split that coalesced 8-byte check back into two 4-byte checks.
 define void @o1_common_before_location_merge(ptr %p, ptr %q, i1 %cond) {
 ; CHECK-LABEL: mair graph of fn @o1_common_before_location_merge {
 ; CHECK:       pp4: preds=

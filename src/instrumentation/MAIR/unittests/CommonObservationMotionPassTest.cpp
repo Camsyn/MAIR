@@ -404,7 +404,7 @@ exit:
   }
 }
 
-TEST(MAIRGraphPass, CommonObservationMotionDoesNotSearchNeighborDescendants) {
+TEST(MAIRGraphPass, CommonObservationMotionHoistsIntraBlockMemoryInsts) {
   llvm::LLVMContext Ctx;
   auto M = parseModule(R"IR(
 define void @f(i1 %cond) {
@@ -428,22 +428,15 @@ right:
   const MemoryObject *Object = Graph.getMemoryObject(Alloca);
   ASSERT_NE(Object, nullptr);
   EXPECT_EQ(llvm::range_size(Object->users()), 2u);
-  ProgramPoint &TargetBefore = Graph.getBBExitRepresentative(F.getEntryBlock());
-  ProgramPoint &LeftBoundary =
-      Graph.getBBEntryRepresentative(*std::next(F.begin()));
-  const ProgramPoint *LeftAccess = findMemoryProgramPoint(Graph, "left");
-  ASSERT_NE(LeftAccess, nullptr);
-  EXPECT_TRUE(LeftBoundary.hasParent(TargetBefore, PPEdgeKind::Dom));
-  EXPECT_FALSE(LeftAccess->hasParent(TargetBefore, PPEdgeKind::Dom));
 
   MAIRGraphAnalysisManager AM;
   CommonObservationMotionPass Pass;
-  EXPECT_TRUE(Pass.run(Graph, AM).areAllPreserved());
+  EXPECT_FALSE(Pass.run(Graph, AM).areAllPreserved());
   ASSERT_TRUE(Graph.verify());
   const ProgramPoint *Target = findBlockExit(Graph, "entry");
   ASSERT_NE(Target, nullptr);
-  EXPECT_TRUE(Target->empty());
-  EXPECT_EQ(llvm::range_size(Object->users()), 2u);
+  EXPECT_EQ(Target->size(), 1u);
+  EXPECT_EQ(llvm::range_size(Object->users()), 1u);
 }
 
 TEST(MAIRGraphPass,
@@ -708,13 +701,16 @@ merge:
   EXPECT_TRUE(Pass.run(Graph, AM).areAllPreserved());
 }
 
-TEST(MAIRGraphPass,
-     CommonObservationMotionDoesNotSearchPredecessorDescendants) {
+TEST(MAIRGraphPass, CommonObservationMotionSinksIntraBlockMemoryInsts) {
   llvm::LLVMContext Ctx;
   auto M = parseModule(R"IR(
 define void @f(ptr %p, i1 %cond) {
 entry:
-  br i1 %cond, label %left, label %right
+  br i1 %cond, label %left.path, label %right.path
+left.path:
+  br label %left
+right.path:
+  br label %right
 left:
   %a = load i32, ptr %p, align 4
   br label %merge
@@ -736,9 +732,9 @@ merge:
 
   MAIRGraphAnalysisManager AM;
   CommonObservationMotionPass Pass;
-  EXPECT_TRUE(Pass.run(Graph, AM).areAllPreserved());
-  EXPECT_TRUE(Graph.getBBEntryRepresentative(*std::next(F.begin(), 3)).empty());
-  EXPECT_EQ(llvm::range_size(Object->users()), 2u);
+  EXPECT_FALSE(Pass.run(Graph, AM).areAllPreserved());
+  EXPECT_EQ(Graph.getBBEntryRepresentative(getBlock(F, "merge")).size(), 1u);
+  EXPECT_EQ(llvm::range_size(Object->users()), 1u);
   EXPECT_TRUE(Graph.verify());
 }
 
@@ -835,6 +831,175 @@ merge:
   CommonObservationMotionPass Pass;
   EXPECT_FALSE(Pass.run(Graph, AM).areAllPreserved());
   EXPECT_EQ(Graph.getBBEntryRepresentative(getBlock(F, "merge")).size(), 1u);
+  EXPECT_TRUE(Graph.verify());
+}
+
+TEST(CommonObservationMotionPass,
+     BlocksHoistAcrossBackwardBarrierAndBlocksSinkAcrossForwardOrMayExit) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+declare void @one_way_barrier()
+declare void @may_exit() nosync nofree
+
+define void @hoist_blocked_by_backward_barrier(ptr %p, i1 %cond) {
+entry:
+  br i1 %cond, label %left, label %right
+left:
+  ; Simulates lifetime.start or TSan acquire: open forward, closed backward!
+  call void @one_way_barrier()
+  %a = load i32, ptr %p, align 4
+  ret void
+right:
+  %b = load i32, ptr %p, align 4
+  ret void
+}
+
+define void @sink_blocked_by_forward_barrier(ptr %p, i1 %cond) {
+entry:
+  br i1 %cond, label %left.path, label %right.path
+left.path:
+  br label %left
+right.path:
+  br label %right
+left:
+  %a = load i32, ptr %p, align 4
+  ; Simulates lifetime.end or TSan release: closed forward, open backward!
+  call void @one_way_barrier()
+  br label %merge
+right:
+  %b = load i32, ptr %p, align 4
+  br label %merge
+merge:
+  ret void
+}
+
+define void @sink_blocked_by_non_willreturn_call(ptr %p, i1 %cond) {
+entry:
+  br i1 %cond, label %left.path, label %right.path
+left.path:
+  br label %left
+right.path:
+  br label %right
+left:
+  %a = load i32, ptr %p, align 4
+  call void @may_exit()
+  br label %merge
+right:
+  %b = load i32, ptr %p, align 4
+  br label %merge
+merge:
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+
+  {
+    llvm::Function &F = *M->getFunction("hoist_blocked_by_backward_barrier");
+    MAIRGraph Graph = buildGraph<BackwardCallBarrierTrait>(F);
+    MAIRGraphAnalysisManager AM;
+    EXPECT_TRUE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "entry"), 0u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  {
+    llvm::Function &F = *M->getFunction("sink_blocked_by_forward_barrier");
+    MAIRGraph Graph = buildGraph<ForwardCallBarrierTrait>(F);
+    MAIRGraphAnalysisManager AM;
+    EXPECT_TRUE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "merge"), 0u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  {
+    llvm::Function &F = *M->getFunction("sink_blocked_by_non_willreturn_call");
+    MAIRGraph Graph = buildGraph(F);
+    MAIRGraphAnalysisManager AM;
+    EXPECT_TRUE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "merge"), 0u);
+    EXPECT_TRUE(Graph.verify());
+  }
+}
+
+TEST(CommonObservationMotionPass,
+     AvoidsDegradingNaturalAlignmentOnNonLoopDiamond) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @f(ptr %p, i1 %cond) {
+entry:
+  br i1 %cond, label %hot, label %cold
+hot:
+  %a = load i64, ptr %p, align 8
+  ret void
+cold:
+  %b = load i64, ptr %p, align 1
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("f");
+  MAIRGraph Graph = buildGraph(F, MAIROptimizationConfig::forThreadSanitizer());
+  MAIRGraphAnalysisManager AM;
+  EXPECT_TRUE(CommonObservationMotionPass().run(Graph, AM).areAllPreserved());
+  EXPECT_EQ(observationCount(Graph, "entry"), 0u);
+  EXPECT_TRUE(Graph.verify());
+}
+
+TEST(CommonObservationMotionPass,
+     O1PipelineHoistsLoopDiamondAccessAndSummarizesRangeViaLPOC) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define i32 @loop_diamond(ptr %a, i64 %n, i1 %mode) {
+entry:
+  %pos = icmp ugt i64 %n, 0
+  br i1 %pos, label %header, label %exit
+header:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %sum = phi i32 [ 0, %entry ], [ %sum.next, %latch ]
+  %addr = getelementptr inbounds i32, ptr %a, i64 %i
+  br i1 %mode, label %then, label %else
+then:
+  %v1 = load i32, ptr %addr, align 4
+  br label %latch
+else:
+  %v2 = load i32, ptr %addr, align 4
+  %v2.neg = sub i32 0, %v2
+  br label %latch
+latch:
+  %v = phi i32 [ %v1, %then ], [ %v2.neg, %else ]
+  %sum.next = add i32 %sum, %v
+  %next = add nuw i64 %i, 1
+  %more = icmp ult i64 %next, %n
+  br i1 %more, label %header, label %exit
+exit:
+  %res = phi i32 [ 0, %entry ], [ %sum.next, %latch ]
+  ret i32 %res
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("loop_diamond");
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  normalizeMAIRLoops(F, FAM);
+  MAIRGraph Graph = createGraphWithFunctionAnalyses(
+      F, FAM, MAIROptimizationConfig::forAddressSanitizer());
+  MAIRGraphAnalysisManager AM;
+  registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+  MAIRGraphPassManager PM;
+  buildMAIRGraphO1Pipeline(PM);
+  PM.run(Graph, AM);
+
+  // COM hoists `a[i]` out of `then`/`else` into `header` (or sinks to `latch`),
+  // enabling LPOC to summarize all N iterations into ONE range observation
+  // outside the loop!
+  EXPECT_EQ(totalObservations(Graph), 1u);
+  EXPECT_EQ(observationCount(Graph, "then"), 0u);
+  EXPECT_EQ(observationCount(Graph, "else"), 0u);
   EXPECT_TRUE(Graph.verify());
 }
 

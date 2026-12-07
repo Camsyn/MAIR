@@ -1,4 +1,5 @@
 ; RUN: mair-opt -passes='default<O1>' %s | FileCheck %s
+; RUN: mair-opt -passes=roe %s | FileCheck %s --check-prefix=ROE
 
 ; An irreducible cycle is not a reason to reject the function. It gets no
 ; loop scope, so invariant motion and periodic combination do not apply to
@@ -76,12 +77,18 @@ exit:
 define void @variant_address(ptr %p, i1 %c, i1 %c1, i1 %c2) {
 ; The cycle {A, B, C, D} is entered at A and at D. %q advances once per trip,
 ; and B post-dominates C only by going around the cycle, so the write in B
-; does not cover the one in C.
+; does not cover the one in C under ROE. In default<O1>, COM still hoists the
+; branch-common write of B and C to A within the same trip.
 ; CHECK-LABEL: mair graph of fn @variant_address {
 ; CHECK-NOT:   loop-preheader
-; CHECK:       o: write ptr %q, 4
-; CHECK:       o: write ptr %q, 4
+; CHECK:       pp3: preds=
+; CHECK-NEXT:    o: write ptr %q, 4
+; CHECK-NOT:     o:
 ; CHECK:       }
+; ROE-LABEL: mair graph of fn @variant_address {
+; ROE:         o: write ptr %q, 4
+; ROE:         o: write ptr %q, 4
+; ROE:         }
 entry:
   br i1 %c, label %A, label %D
 

@@ -122,16 +122,15 @@ static void buildOptimizedPipeline(MAIRGraphPassManager &PM,
                                    bool PartialCoverage) {
   // Normalize topology, then eliminate redundant observations before motion
   // (so that sinking keeps one source guard). Location merging runs before
-  // loop motion and periodic combination: accesses merged in a loop body,
-  // such as p[2i] and p[2i+1], become one access whose step equals its size,
-  // which periodic combination summarizes as one contiguous range instead of
-  // two strided periodic regions. The three run on each loop before its
+  // common observation motion, loop motion and periodic combination: accesses
+  // merged in a branch or loop body, such as p[0..4) + p[4..8) or p[2i] +
+  // p[2i+1], stay coalesced rather than having one half hoisted away, and
+  // common observation motion then hoists or sinks branch-common accesses out
+  // of loop-body diamonds so loop motion and periodic combination can lift or
+  // summarize them across iterations. The group runs on each loop before its
   // parent, so the parent merges, hoists and combines again what its inner
-  // loops have just summarized, such as the rows of a matrix. A second
-  // invariant motion and location merge after the group handled those
-  // summaries before the grouping; they changed nothing on any e2e project
-  // afterwards and are gone. The second elimination removes accesses the
-  // merged regions cover. Object
+  // loops have just summarized, such as the rows of a matrix. The second
+  // elimination removes accesses the merged regions cover. Object
   // bounds elimination, when the sanitizer trusts some objects, runs last: an
   // observation it deletes can no longer cover another one for the redundancy
   // elimination before it. The final simplification removes program points
@@ -141,6 +140,7 @@ static void buildOptimizedPipeline(MAIRGraphPassManager &PM,
   addHierarchyPass(PM, SimplifyGraphPass(/*Ordinal=*/1));
   addHierarchyPass(PM, RedundantObservationEliminationPass(/*Ordinal=*/1));
   addHierarchyPass(PM, LocationMergePass(/*Ordinal=*/1),
+                   CommonObservationMotionPass(),
                    LoopInvariantObservationMotionPass(
                        /*MergeEquivalentObservations=*/true, /*Ordinal=*/1),
                    LoopPeriodicObservationCombinePass());

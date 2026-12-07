@@ -6,11 +6,15 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
 
@@ -66,7 +70,48 @@ bool isSink(MotionDirection Direction) {
 }
 
 using NeighborBlocks = SmallSetVector<const BasicBlock *, 4>;
-using NeighborProgramPoints = SmallVector<ProgramPoint *, 4>;
+
+struct ScopedPoint {
+  ProgramPoint *PP = nullptr;
+  BarrierSummary ForwardBarrier;
+  BarrierSummary BackwardBarrier;
+  const llvm::Cycle *IteratedCycle = nullptr;
+
+  bool isOpenTo(const Observation &Obs) const {
+    return (!IteratedCycle || Obs.isInvariantIn(*IteratedCycle)) &&
+           Obs.canCross(ForwardBarrier) && Obs.canCross(BackwardBarrier);
+  }
+};
+
+using NeighborChain = SmallVector<ScopedPoint, 4>;
+
+BarrierSummary classifyInstructionBarrier(const MAIRBarrierPolicy &Policy,
+                                          const Instruction &I, bool Forward) {
+  if (!Policy.Classify)
+    return {};
+  BarrierEffect Effect = Policy.classify(I, Forward);
+  BarrierEffect EventEffect =
+      Forward ? Effect : Policy.classify(I, /*Forward=*/true);
+  bool HasFact = Forward
+                     ? (EventEffect.Closes > 0)
+                     : (EventEffect.Opens > 0 || EventEffect.PersistentOpen);
+  return BarrierSummary(Effect.Causes, HasFact);
+}
+
+bool isBlockingSinkCall(const Instruction &I) {
+  const auto *CB = dyn_cast<CallBase>(&I);
+  if (!CB || isa<AnyMemIntrinsic>(CB) || isSanitizerCoverageCallback(*CB))
+    return false;
+  if (const auto *II = dyn_cast<IntrinsicInst>(CB))
+    if (II->isAssumeLikeIntrinsic() || isa<DbgInfoIntrinsic>(II))
+      return false;
+  return !CB->willReturn() || !CB->doesNotThrow();
+}
+
+bool hasBlockingSinkCall(BasicBlock::const_iterator Begin,
+                         BasicBlock::const_iterator End) {
+  return any_of(make_range(Begin, End), isBlockingSinkCall);
+}
 
 bool collectNeighborBlocks(const BasicBlock &BB, MotionDirection Direction,
                            NeighborBlocks &Neighbors) {
@@ -77,32 +122,169 @@ bool collectNeighborBlocks(const BasicBlock &BB, MotionDirection Direction,
   return Neighbors.size() >= 2 && !Neighbors.contains(&BB);
 }
 
-bool findCommonObservations(ArrayRef<ProgramPoint *> NeighborPPs,
-                            ProgramPoint &Target,
-                            ArrayRef<const ProgramPointEdge *> RestrictedEdges,
-                            SmallVectorImpl<Observation *> &Matches) {
-  assert(!NeighborPPs.empty() &&
-         "common motion requires neighbor program points");
-  for (Observation &Candidate : *NeighborPPs.front()) {
-    if (!Candidate.isMovable() || !Candidate.isMergeable() ||
-        !Candidate.isContiguous())
-      continue;
-    // The copies are equivalent, so one of them answers for all.
-    if (any_of(RestrictedEdges, [&](const ProgramPointEdge *Edge) {
-          return !Edge->isOpenTo(Candidate);
-        }))
-      continue;
+bool degradesNaturalAlignmentUnprofitably(const MAIRGraph &G,
+                                          const ProgramPoint &Target,
+                                          ArrayRef<Observation *> Matches) {
+  if (G.getLoop() != nullptr)
+    return false;
+  const AbstractAccess *Bounds = Matches.front()->getContiguousRegion();
+  if (!Bounds || !Bounds->getSize().isConstant())
+    return false;
+  const uint64_t Bytes = Bounds->getSize().getConstant();
+  if (Bytes <= 1)
+    return false;
+  const Align NatAlign(std::min<uint64_t>(llvm::PowerOf2Ceil(Bytes), 8));
+  Align MinAlign = Bounds->getAlign();
+  Align MaxAlign = MinAlign;
+  for (const Observation *Obs : drop_begin(Matches)) {
+    Align A = Obs->getContiguousRegion()->getAlign();
+    MinAlign = std::min(MinAlign, A);
+    MaxAlign = std::max(MaxAlign, A);
+  }
+  if (MaxAlign < NatAlign || MinAlign >= NatAlign)
+    return false;
+  const BasicBlock *TargetBB = Target.getBasicBlock();
+  for (const Observation &User : Matches.front()->getMemoryObject().users())
+    if (User.getParent()->getBasicBlock() == TargetBB)
+      return false;
+  return true;
+}
 
-    Matches.assign({&Candidate});
-    for (ProgramPoint *Neighbor : drop_begin(NeighborPPs)) {
-      Observation *Match = findCommonObservation(*Neighbor, Candidate);
-      if (!Match)
-        break;
-      Matches.push_back(Match);
+bool collectNeighborCandidates(MAIRGraph &G, const BasicBlock &SplitOrJoinBB,
+                               const BasicBlock &NeighborBB,
+                               ProgramPoint &Target, MotionDirection Direction,
+                               NeighborChain &Candidates) {
+  const bool Sink = isSink(Direction);
+  if (Sink ? (NeighborBB.getUniqueSuccessor() != &SplitOrJoinBB)
+           : (NeighborBB.getUniquePredecessor() != &SplitOrJoinBB))
+    return false;
+
+  ProgramPoint &Boundary = Sink ? G.getBBExitRepresentative(NeighborBB)
+                                : G.getBBEntryRepresentative(NeighborBB);
+  if (&Boundary == &Target || !Boundary.hasAlwaysGuard() ||
+      Boundary.isEdgeSite())
+    return false;
+
+  const PPEdgeKind Kind = Sink ? PPEdgeKind::PostDom : PPEdgeKind::Dom;
+  const ProgramPointEdge *CrossEdge = Boundary.findParent(Target, Kind);
+  if (!CrossEdge)
+    return false;
+
+  const MAIRBarrierPolicy &Policy =
+      G.getOptimizationConfig().getBarrierPolicy();
+  BarrierSummary InitForward;
+  BarrierSummary InitBackward;
+  if (Sink) {
+    if (hasBlockingSinkCall(Boundary.getAnchor().getIterator(),
+                            NeighborBB.end()))
+      return false;
+    InitForward = classifyInstructionBarrier(
+        Policy, *NeighborBB.getTerminator(), /*Forward=*/true);
+    InitBackward = CrossEdge->getBarrier();
+  } else {
+    InitForward = CrossEdge->getBarrier();
+    InitBackward = classifyInstructionBarrier(
+        Policy, *SplitOrJoinBB.getTerminator(), /*Forward=*/false);
+  }
+
+  NeighborChain Worklist;
+  SmallPtrSet<const ProgramPoint *, 8> Visited{&Boundary};
+  Worklist.push_back(
+      {&Boundary, InitForward, InitBackward, CrossEdge->getIteratedCycle()});
+  for (unsigned Idx = 0; Idx < Worklist.size(); ++Idx) {
+    const ScopedPoint Cur = Worklist[Idx];
+    if (!Cur.PP->empty())
+      Candidates.push_back(Cur);
+
+    if (!Sink) {
+      for (const ProgramPointEdge &FwdEdge : Cur.PP->children()) {
+        if (!FwdEdge.isDom())
+          continue;
+        ProgramPoint &Next = FwdEdge.getNode();
+        if (&Next == &Target || Next.getBasicBlock() != &NeighborBB ||
+            Next.isEdgeSite() || !Next.hasAlwaysGuard())
+          continue;
+        if (Next.isBasicBlockExitSite() && !Next.isLoopProgramPoint() &&
+            NeighborBB.getUniqueSuccessor() != nullptr)
+          continue;
+        const ProgramPointEdge *BwdEdge =
+            Next.findChild(*Cur.PP, PPEdgeKind::PostDom);
+        if (!BwdEdge || !Visited.insert(&Next).second)
+          continue;
+        Worklist.push_back(
+            {&Next,
+             BarrierSummary::combine(Cur.ForwardBarrier, FwdEdge.getBarrier()),
+             BarrierSummary::combine(Cur.BackwardBarrier,
+                                     BwdEdge->getBarrier()),
+             Cur.IteratedCycle});
+      }
+      continue;
     }
-    if (Matches.size() == NeighborPPs.size() &&
-        isRegionAvailableAt(*Candidate.getContiguousRegion(), Target))
-      return true;
+
+    for (const ProgramPointEdge &FwdEdge : Cur.PP->parents()) {
+      if (!FwdEdge.isDom())
+        continue;
+      ProgramPoint &Prev = FwdEdge.getNode();
+      if (&Prev == &Target || Prev.getBasicBlock() != &NeighborBB ||
+          Prev.isEdgeSite() || !Prev.hasAlwaysGuard())
+        continue;
+      if (Prev.isBasicBlockEntrySite() && !Prev.isLoopProgramPoint() &&
+          NeighborBB.getUniquePredecessor() != nullptr)
+        continue;
+      const ProgramPointEdge *BwdEdge =
+          Cur.PP->findChild(Prev, PPEdgeKind::PostDom);
+      if (!BwdEdge)
+        continue;
+      auto End = Cur.PP->getAnchor().getIterator();
+      auto Begin =
+          (Prev.getSite() == Cur.PP->getSite())
+              ? End
+              : (Prev.isBasicBlockEntrySite() ? NeighborBB.begin()
+                                              : Prev.getAnchor().getIterator());
+      if (hasBlockingSinkCall(Begin, End) || !Visited.insert(&Prev).second)
+        continue;
+      Worklist.push_back(
+          {&Prev,
+           BarrierSummary::combine(Cur.ForwardBarrier, FwdEdge.getBarrier()),
+           BarrierSummary::combine(Cur.BackwardBarrier, BwdEdge->getBarrier()),
+           Cur.IteratedCycle});
+    }
+  }
+  return !Candidates.empty();
+}
+
+bool findCommonObservations(const MAIRGraph &G,
+                            ArrayRef<NeighborChain> NeighborChains,
+                            ProgramPoint &Target,
+                            SmallVectorImpl<Observation *> &Matches) {
+  assert(!NeighborChains.empty() &&
+         "common motion requires neighbor program points");
+  for (const ScopedPoint &FirstSP : NeighborChains.front()) {
+    for (Observation &Candidate : *FirstSP.PP) {
+      if (!Candidate.isMovable() || !Candidate.isMergeable() ||
+          !Candidate.isContiguous() || !FirstSP.isOpenTo(Candidate))
+        continue;
+      if (!isRegionAvailableAt(*Candidate.getContiguousRegion(), Target))
+        continue;
+
+      Matches.assign({&Candidate});
+      for (const NeighborChain &Chain : drop_begin(NeighborChains)) {
+        Observation *Found = nullptr;
+        for (const ScopedPoint &OtherSP : Chain) {
+          Observation *Match = findCommonObservation(*OtherSP.PP, Candidate);
+          if (Match && OtherSP.isOpenTo(*Match)) {
+            Found = Match;
+            break;
+          }
+        }
+        if (!Found)
+          break;
+        Matches.push_back(Found);
+      }
+      if (Matches.size() == NeighborChains.size() &&
+          !degradesNaturalAlignmentUnprofitably(G, Target, Matches))
+        return true;
+    }
   }
   return false;
 }
@@ -154,35 +336,25 @@ bool moveOneCommonObservation(MAIRGraph &G, const BasicBlock &BB,
       }))
     return false;
 
-  // 2. Verify the target and every neighbor boundary share open typed edges.
+  // 2. Collect reachable intra-block program points for every neighbor along
+  // bidirectionally open Dom/PostDom chains.
   ProgramPoint &Target = isSink(Direction) ? G.getBBEntryRepresentative(BB)
                                            : G.getBBExitRepresentative(BB);
   if (!Target.hasAlwaysGuard())
     return false;
 
-  PPEdgeKind Kind = isSink(Direction) ? PPEdgeKind::PostDom : PPEdgeKind::Dom;
-  // Sinking around a backedge would evaluate the address with the values of
-  // the next iteration, so an edge that iterates a cycle takes only
-  // observations that are invariant in it.
-  NeighborProgramPoints NeighborPPs;
-  SmallVector<const ProgramPointEdge *, 4> RestrictedEdges;
+  SmallVector<NeighborChain, 4> NeighborChains;
+  NeighborChains.reserve(NeighborBBs.size());
   for (const BasicBlock *NeighborBB : NeighborBBs) {
-    ProgramPoint &Neighbor = isSink(Direction)
-                                 ? G.getBBExitRepresentative(*NeighborBB)
-                                 : G.getBBEntryRepresentative(*NeighborBB);
-    if (&Neighbor == &Target || !Neighbor.hasAlwaysGuard() || Neighbor.empty())
+    NeighborChain &Chain = NeighborChains.emplace_back();
+    if (!collectNeighborCandidates(G, BB, *NeighborBB, Target, Direction,
+                                   Chain))
       return false;
-    const ProgramPointEdge *Edge = Neighbor.findParent(Target, Kind);
-    if (!Edge)
-      return false;
-    if (Edge->getIteratedCycle() || !Edge->getBarrier().isNone())
-      RestrictedEdges.push_back(Edge);
-    NeighborPPs.push_back(&Neighbor);
   }
 
   // 3. Find a movable contiguous observation common to all neighbors.
   SmallVector<Observation *, 4> Matches;
-  if (!findCommonObservations(NeighborPPs, Target, RestrictedEdges, Matches))
+  if (!findCommonObservations(G, NeighborChains, Target, Matches))
     return false;
 
   // 4. Merge and move the matched observations to Target. The fixed-point loop

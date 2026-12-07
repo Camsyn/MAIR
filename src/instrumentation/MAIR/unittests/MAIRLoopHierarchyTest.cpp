@@ -664,13 +664,28 @@ exit:
     ASSERT_NE(Leaving, nullptr);
     EXPECT_EQ(Leaving->getIteratedCycle(), Iterated);
 
+    MAIRGraph ROEGraph =
+        buildGraph(F, MAIROptimizationConfig::forThreadSanitizer());
+    MAIRGraphAnalysisManager ROEAM;
+    runPassOnGraphTree(RedundantObservationEliminationPass(), ROEGraph, ROEAM);
+    EXPECT_EQ(observationCount(ROEGraph, "B"), 1u);
+    EXPECT_EQ(observationCount(ROEGraph, "C"), 1u);
+
     MAIRGraphAnalysisManager AM;
     registerMAIRGraphAnalyses(AM, nullptr);
     MAIRGraphPassManager PM;
     buildMAIRGraphO1Pipeline(PM);
     PM.run(Graph, AM);
-    EXPECT_EQ(observationCount(Graph, "B"), 1u);
-    EXPECT_EQ(observationCount(Graph, "C"), 1u);
+    // COM hoists the branch-common store in B and C to A within the same trip,
+    // without crossing the cycle backedge.
+    EXPECT_EQ(observationCount(Graph, "A"), 1u);
+    EXPECT_EQ(observationCount(Graph, "B"), 0u);
+    EXPECT_EQ(observationCount(Graph, "C"), 0u);
+    EXPECT_EQ(Graph.getBBExitRepresentative(getBlock(F, "A"))
+                  .begin()
+                  ->getInstructions()
+                  .size(),
+              2u);
     EXPECT_TRUE(Graph.verify());
   }
   {

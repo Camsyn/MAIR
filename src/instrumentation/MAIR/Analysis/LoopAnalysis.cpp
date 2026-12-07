@@ -165,37 +165,26 @@ static const SCEV *backedgeCountFromExitValue(ScalarEvolution &SE, PHINode &IV,
                         SE.getConstant(AbsoluteStep.zextOrTrunc(Width)));
 }
 
-const SCEV *MAIRLoopInfo::getExitValueExecutionCountSCEV(
-    const ProgramPoint &PP, const Loop &L, const ProgramPointSite &Site,
-    bool *CountsBackedges) const {
+const SCEV *MAIRLoopInfo::readExitValueExecutionCountSCEV(
+    const Loop &L, const BasicBlock &ExitBB, const ProgramPointSite &Site,
+    bool RunsInLastIteration, bool *CountsBackedges) const {
   if (CountsBackedges)
     *CountsBackedges = false;
-  if (!executesOncePerRelevantIteration(PP, L))
-    return nullptr;
-  BasicBlock *Exiting = L.getExitingBlock();
-  BasicBlock *Exit = L.getUniqueExitBlock();
-  if (!Exiting || !Exit || LI->getLoopFor(Exiting) != &L)
-    return nullptr;
 
-  // The induction variables hold the values of the last iteration, the one
-  // that took the exit. The source ran in it if it comes before the exit test
-  // and did not if it comes after.
-  const BasicBlock *Source = PP.getBasicBlock();
-  bool RunsInLastIteration = DT->dominates(Source, Exiting);
-  if (!RunsInLastIteration && !DT->dominates(Exiting, Source))
-    return nullptr;
-
-  // Read the variable through its LCSSA phi if there is one.
+  // Read the induction variable through a uniform LCSSA phi if present, or
+  // directly from the dominating header.
   auto ValueAtExit = [&](PHINode &IV) -> Value * {
-    for (PHINode &Phi : Exit->phis())
-      if (Phi.getNumIncomingValues() == 1 && Phi.getIncomingValue(0) == &IV &&
+    for (const PHINode &Phi : ExitBB.phis())
+      if (Phi.getNumIncomingValues() >= 1 &&
+          all_of(Phi.incoming_values(),
+                 [&](const Value *V) { return V == &IV; }) &&
           isValueAvailableAt(Phi, Site))
-        return &Phi;
+        return const_cast<PHINode *>(&Phi);
     return isValueAvailableAt(IV, Site) ? &IV : nullptr;
   };
 
-  // Reuse a counter the loop has. An integer variable gives a simpler count
-  // than a pointer one.
+  // Reuse an unwrapped counter the loop already has, preferring integers over
+  // pointers for a simpler exit expression.
   ScalarEvolution &SE = getSE();
   const SCEV *PointerCount = nullptr;
   for (PHINode &IV : L.getHeader()->phis()) {
@@ -214,17 +203,35 @@ const SCEV *MAIRLoopInfo::getExitValueExecutionCountSCEV(
   if (PointerCount)
     return executionsFromBackedgeCount(SE, PointerCount, RunsInLastIteration);
 
-  // None counts reliably: count the backedges in a counter of our own. Its
-  // value in the last iteration is that of the canonical induction variable
-  // {0,+,1} of L, which the SCEV converter turns into a BackedgeCount at the
-  // exit of L; materialization inserts the counter (BackedgeCounters,
-  // MAIRMaterialization.cpp). Nothing is inserted now.
+  // None counts reliably: fall back to a materialized backedge counter {0,+,1}
+  // in L's header (BackedgeCounters, MAIRMaterialization.cpp).
   if (CountsBackedges)
     *CountsBackedges = true;
   Type *CountTy = Type::getIntNTy(SE.getContext(), UnwrappedCountBits);
   const SCEV *Backedges = SE.getAddRecExpr(
       SE.getZero(CountTy), SE.getOne(CountTy), &L, SCEV::FlagAnyWrap);
   return executionsFromBackedgeCount(SE, Backedges, RunsInLastIteration);
+}
+
+const SCEV *MAIRLoopInfo::getExitValueExecutionCountSCEV(
+    const ProgramPoint &PP, const Loop &L, const ProgramPointSite &Site,
+    bool *CountsBackedges) const {
+  if (CountsBackedges)
+    *CountsBackedges = false;
+  if (!executesOncePerRelevantIteration(PP, L))
+    return nullptr;
+  BasicBlock *Exiting = L.getExitingBlock();
+  BasicBlock *Exit = L.getUniqueExitBlock();
+  if (!Exiting || !Exit || LI->getLoopFor(Exiting) != &L)
+    return nullptr;
+
+  const BasicBlock *Source = PP.getBasicBlock();
+  bool RunsInLastIteration = DT->dominates(Source, Exiting);
+  if (!RunsInLastIteration && !DT->dominates(Exiting, Source))
+    return nullptr;
+
+  return readExitValueExecutionCountSCEV(L, *Exit, Site, RunsInLastIteration,
+                                         CountsBackedges);
 }
 
 const SCEV *MAIRLoopInfo::getExecutionCountAtExitSCEV(
@@ -279,41 +286,10 @@ const SCEV *MAIRLoopInfo::getExecutionCountAtExitSCEV(
   }
 
   // 3. Otherwise read BTC at ExitBB from an unwrapped header induction variable
-  // (through a uniform LCSSA phi if present, or directly from the dominating
-  // header), falling back to a materialized backedge counter in L's header.
+  // or a materialized backedge counter in L's header.
   UsesExitTrip = true;
-  auto ValueAtExit = [&](PHINode &IV) -> Value * {
-    for (const PHINode &Phi : ExitBB.phis())
-      if (Phi.getNumIncomingValues() >= 1 &&
-          all_of(Phi.incoming_values(),
-                 [&](const Value *V) { return V == &IV; }) &&
-          isValueAvailableAt(Phi, Site))
-        return const_cast<PHINode *>(&Phi);
-    return isValueAvailableAt(IV, Site) ? &IV : nullptr;
-  };
-
-  const SCEV *PointerCount = nullptr;
-  for (PHINode &IV : L.getHeader()->phis()) {
-    if (!SE.isSCEVable(IV.getType()) ||
-        (PointerCount && IV.getType()->isPointerTy()))
-      continue;
-    Value *Last = ValueAtExit(IV);
-    const SCEV *Count =
-        Last ? backedgeCountFromExitValue(SE, IV, L, *Last) : nullptr;
-    if (!Count)
-      continue;
-    if (IV.getType()->isIntegerTy())
-      return executionsFromBackedgeCount(SE, Count, RunsInLastIteration);
-    PointerCount = Count;
-  }
-  if (PointerCount)
-    return executionsFromBackedgeCount(SE, PointerCount, RunsInLastIteration);
-
-  UsesExitCounter = true;
-  Type *CountTy = Type::getIntNTy(SE.getContext(), UnwrappedCountBits);
-  const SCEV *Backedges = SE.getAddRecExpr(
-      SE.getZero(CountTy), SE.getOne(CountTy), &L, SCEV::FlagAnyWrap);
-  return executionsFromBackedgeCount(SE, Backedges, RunsInLastIteration);
+  return readExitValueExecutionCountSCEV(L, ExitBB, Site, RunsInLastIteration,
+                                         &UsesExitCounter);
 }
 
 bool MAIRLoopInfo::isLoopInvariant(const Value *V, const Loop &L) const {
@@ -542,16 +518,8 @@ MAIRLoopInfo::findExitPoint(const Loop &L, const ProgramPointSite &Site,
   ProgramPoint *Boundary = getUniqueExitEntry(L);
   if (!Boundary)
     return nullptr;
-  auto Fits = [&](const ProgramPoint &PP) {
-    return PP.getSite() == Site && PP.getGuard() == Guard;
-  };
-  // The entry point of the exit block has the boundary's site and guard too.
-  if (Fits(*Boundary))
-    return Boundary;
-  for (ProgramPoint &PP : *Boundary->getParent())
-    if (Fits(PP))
-      return &PP;
-  return nullptr;
+  return findExitPointInScope(*Boundary->getParent(), Site, Guard,
+                              dyn_cast<LoopProgramPoint>(Boundary));
 }
 
 ScalarEvolution &MAIRLoopInfo::getSE() const {

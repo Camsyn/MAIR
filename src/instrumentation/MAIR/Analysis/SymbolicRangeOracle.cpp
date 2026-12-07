@@ -202,11 +202,7 @@ bool decomposeScaledIndex(
                                     Terms, ConstDelta, Depth + 1);
     }
   }
-  bool ZeroExt = false;
-  if (V.getType()->isIntegerTy() &&
-      V.getType()->getIntegerBitWidth() == IndexBits)
-    ZeroExt = false;
-  return appendScaledTerm(Terms, &V, Scale, ZeroExt);
+  return appendScaledTerm(Terms, &V, Scale, /*ZeroExtended=*/false);
 }
 
 /// Decompose a pointer relative to Base into linear terms + constant offset.
@@ -301,17 +297,9 @@ bool decomposeUnsignedSizeTerms(
     const AbstractAccess &Access, unsigned IndexBits,
     SmallVectorImpl<SymbolicRangeOracle::LinearTerm> &Terms,
     int64_t &ConstDelta) {
-  if (!Access.hasSizeExpr()) {
-    const AbstractValue &Sz = Access.getSize();
-    if (Sz.isConstant()) {
-      if (Sz.getConstant() > static_cast<uint64_t>(INT64_MAX))
-        return false;
-      ConstDelta = static_cast<int64_t>(Sz.getConstant());
-      return true;
-    }
-    if (!Sz.isSymbol() || !Sz.getSymbol()->getType()->isIntegerTy())
+  auto AppendSymbol = [&](const Value *V, int64_t Scale) {
+    if (!V || !V->getType()->isIntegerTy())
       return false;
-    const Value *V = Sz.getSymbol();
     unsigned Bits = V->getType()->getIntegerBitWidth();
     if (Bits > IndexBits)
       return false;
@@ -320,7 +308,18 @@ bool decomposeUnsignedSizeTerms(
       V = ZE->getOperand(0);
       ZeroExt = true;
     }
-    return appendScaledTerm(Terms, V, 1, ZeroExt);
+    return appendScaledTerm(Terms, V, Scale, ZeroExt);
+  };
+
+  if (!Access.hasSizeExpr()) {
+    const AbstractValue &Sz = Access.getSize();
+    if (Sz.isConstant()) {
+      if (Sz.getConstant() > static_cast<uint64_t>(INT64_MAX))
+        return false;
+      ConstDelta = static_cast<int64_t>(Sz.getConstant());
+      return true;
+    }
+    return Sz.isSymbol() && AppendSymbol(Sz.getSymbol(), 1);
   }
 
   // Decompose a MAIRScalarExpr tree only when proven free of modular wrap.
@@ -340,20 +339,8 @@ bool decomposeUnsignedSizeTerms(
     }
     case Kind::ZeroExtend:
       return Self(Self, E.operands().front(), Scale);
-    case Kind::LLVMValue: {
-      const Value *V = E.getLLVMValue();
-      if (!V || !V->getType()->isIntegerTy())
-        return false;
-      unsigned Bits = V->getType()->getIntegerBitWidth();
-      if (Bits > IndexBits)
-        return false;
-      bool ZeroExt = Bits < IndexBits;
-      if (const auto *ZE = dyn_cast<ZExtInst>(V)) {
-        V = ZE->getOperand(0);
-        ZeroExt = true;
-      }
-      return appendScaledTerm(Terms, V, Scale, ZeroExt);
-    }
+    case Kind::LLVMValue:
+      return AppendSymbol(E.getLLVMValue(), Scale);
     case Kind::Add:
       if (!exprNodeNeverUnsignedWraps(E))
         return false;
@@ -454,8 +441,7 @@ decomposeAffineSCEV(ScalarEvolution &SE, const SCEV *S, unsigned Depth = 0) {
   return {S, 0};
 }
 
-const SCEV *getSizeSCEV(const AbstractAccess &Region, Type *IndexTy,
-                        ScalarEvolution &SE) {
+const SCEV *getSizeSCEV(const AbstractAccess &Region, ScalarEvolution &SE) {
   if (Region.hasSizeExpr())
     return getSCEVOf(Region.getSizeExpr(), SE);
   if (Region.getSize().isConstant())
@@ -464,8 +450,27 @@ const SCEV *getSizeSCEV(const AbstractAccess &Region, Type *IndexTy,
   if (Region.getSize().isSymbol() &&
       Region.getSize().getSymbol()->getType()->isIntegerTy())
     return SE.getSCEV(const_cast<Value *>(Region.getSize().getSymbol()));
-  (void)IndexTy;
   return nullptr;
+}
+
+struct WidenedOffsetAndSize {
+  Type *WideTy = nullptr;
+  const SCEV *Offset = nullptr;
+  const SCEV *Size = nullptr;
+};
+
+WidenedOffsetAndSize widenOffsetAndSizeSCEV(ScalarEvolution &SE,
+                                            const Value &Base,
+                                            const SCEV &OffsetSCEV,
+                                            const SCEV &SizeSCEV) {
+  const unsigned IndexBits =
+      SE.getTypeSizeInBits(SE.getEffectiveSCEVType(Base.getType()));
+  const unsigned OffBits = SE.getTypeSizeInBits(OffsetSCEV.getType());
+  const unsigned SizeBits = SE.getTypeSizeInBits(SizeSCEV.getType());
+  const unsigned WideBits = std::max({IndexBits, OffBits, SizeBits}) + 2;
+  Type *WideTy = IntegerType::get(SE.getContext(), WideBits);
+  return {WideTy, SE.getNoopOrSignExtend(&OffsetSCEV, WideTy),
+          SE.getNoopOrZeroExtend(&SizeSCEV, WideTy)};
 }
 
 /// Try proving S >=s 0 via SCEV range, loop guards, and dominating predicates
@@ -616,50 +621,32 @@ struct DualConstraintContext {
     unsigned Id = It->second;
     ConstraintSystem &CS = IsSigned ? SignedCS : UnsignedCS;
 
+    auto AddVarBound = [&](int64_t Coeff, int64_t Bound) {
+      SmallVector<int64_t, 8> Row(Id + 1, 0);
+      Row[0] = Bound;
+      Row[Id] = Coeff;
+      CS.addVariableRowFill(Row);
+    };
+
     // Seed natural bitwidth and KnownBits bounds for the newly introduced leaf.
     KnownBits Known = computeKnownBits(&V, DL, AC, nullptr, DT);
     if (!IsSigned) {
-      // -v <= 0 (v >= 0).
-      SmallVector<int64_t, 8> GeZero(Id + 1, 0);
-      GeZero[Id] = -1;
-      CS.addVariableRowFill(GeZero);
-
+      AddVarBound(-1, 0);
       APInt MaxU = Known.getMaxValue();
-      if (MaxU.getActiveBits() <= 62) {
-        SmallVector<int64_t, 8> LeMax(Id + 1, 0);
-        LeMax[0] = static_cast<int64_t>(MaxU.getZExtValue());
-        LeMax[Id] = 1;
-        CS.addVariableRowFill(LeMax);
-      }
+      if (MaxU.getActiveBits() <= 62)
+        AddVarBound(1, static_cast<int64_t>(MaxU.getZExtValue()));
       APInt MinU = Known.getMinValue();
-      if (!MinU.isZero() && MinU.getActiveBits() <= 62) {
-        SmallVector<int64_t, 8> GeMin(Id + 1, 0);
-        GeMin[0] = -static_cast<int64_t>(MinU.getZExtValue());
-        GeMin[Id] = -1;
-        CS.addVariableRowFill(GeMin);
-      }
+      if (!MinU.isZero() && MinU.getActiveBits() <= 62)
+        AddVarBound(-1, -static_cast<int64_t>(MinU.getZExtValue()));
     } else {
-      if (Known.isNonNegative()) {
-        SmallVector<int64_t, 8> GeZero(Id + 1, 0);
-        GeZero[Id] = -1;
-        CS.addVariableRowFill(GeZero);
-      }
-      APInt MaxS = Known.getSignedMaxValue();
-      if (std::optional<int64_t> Hi = MaxS.trySExtValue();
-          Hi && *Hi < INT64_MAX) {
-        SmallVector<int64_t, 8> LeHi(Id + 1, 0);
-        LeHi[0] = *Hi;
-        LeHi[Id] = 1;
-        CS.addVariableRowFill(LeHi);
-      }
-      APInt MinS = Known.getSignedMinValue();
-      if (std::optional<int64_t> Lo = MinS.trySExtValue();
-          Lo && *Lo > INT64_MIN + 1) {
-        SmallVector<int64_t, 8> GeLo(Id + 1, 0);
-        GeLo[0] = -*Lo;
-        GeLo[Id] = -1;
-        CS.addVariableRowFill(GeLo);
-      }
+      if (Known.isNonNegative())
+        AddVarBound(-1, 0);
+      if (std::optional<int64_t> Hi = Known.getSignedMaxValue().trySExtValue();
+          Hi && *Hi < INT64_MAX)
+        AddVarBound(1, *Hi);
+      if (std::optional<int64_t> Lo = Known.getSignedMinValue().trySExtValue();
+          Lo && *Lo > INT64_MIN + 1)
+        AddVarBound(-1, -*Lo);
     }
     return Id;
   }
@@ -691,6 +678,14 @@ struct DualConstraintContext {
       return LinearMapExpr{*S, {}};
     }
     if (Depth < 6) {
+      auto ScaleSub = [&](const Value &Sub,
+                          int64_t Factor) -> std::optional<LinearMapExpr> {
+        auto LX = decomposeValue(Sub, IsSigned, Depth + 1);
+        LinearMapExpr Out;
+        if (!LX || !Out.addScaled(*LX, Factor))
+          return std::nullopt;
+        return Out;
+      };
       if (!IsSigned) {
         if (const auto *ZE = dyn_cast<ZExtInst>(&V))
           return decomposeValue(*ZE->getOperand(0), /*IsSigned=*/false,
@@ -752,30 +747,19 @@ struct DualConstraintContext {
             }
           }
           if (BO->getOpcode() == Instruction::Mul && BO->hasNoUnsignedWrap()) {
-            if (const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1))) {
-              if (CI->getValue().getActiveBits() <= 62) {
-                if (auto LX =
-                        decomposeValue(*BO->getOperand(0), false, Depth + 1)) {
-                  LinearMapExpr Out;
-                  if (Out.addScaled(*LX,
-                                    static_cast<int64_t>(CI->getZExtValue())))
-                    return Out;
-                }
-              }
-            }
+            const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1));
+            if (CI && CI->getValue().getActiveBits() <= 62)
+              if (auto Scaled =
+                      ScaleSub(*BO->getOperand(0),
+                               static_cast<int64_t>(CI->getZExtValue())))
+                return Scaled;
           }
           if (BO->getOpcode() == Instruction::Shl && BO->hasNoUnsignedWrap()) {
-            if (const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1))) {
-              uint64_t Sh = CI->getLimitedValue(63);
-              if (Sh < 62) {
-                if (auto LX =
-                        decomposeValue(*BO->getOperand(0), false, Depth + 1)) {
-                  LinearMapExpr Out;
-                  if (Out.addScaled(*LX, int64_t(1) << Sh))
-                    return Out;
-                }
-              }
-            }
+            const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1));
+            if (CI && CI->getLimitedValue(63) < 62)
+              if (auto Scaled = ScaleSub(*BO->getOperand(0),
+                                         int64_t(1) << CI->getLimitedValue(63)))
+                return Scaled;
           }
         }
         if (const auto *PBO = dyn_cast<PossiblyDisjointInst>(&V)) {
@@ -805,29 +789,19 @@ struct DualConstraintContext {
                 return LA;
             }
             if (BO->getOpcode() == Instruction::Mul) {
-              if (const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+              if (const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1)))
                 if (std::optional<int64_t> K = CI->getValue().trySExtValue();
-                    K && *K != INT64_MIN) {
-                  if (auto LX =
-                          decomposeValue(*BO->getOperand(0), true, Depth + 1)) {
-                    LinearMapExpr Out;
-                    if (Out.addScaled(*LX, *K))
-                      return Out;
-                  }
-                }
-              }
+                    K && *K != INT64_MIN)
+                  if (auto Scaled = ScaleSub(*BO->getOperand(0), *K))
+                    return Scaled;
             }
             if (BO->getOpcode() == Instruction::Shl) {
               if (const auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1))) {
                 uint64_t Sh = CI->getLimitedValue(63);
-                if (Sh < V.getType()->getIntegerBitWidth() - 1 && Sh < 62) {
-                  if (auto LX =
-                          decomposeValue(*BO->getOperand(0), true, Depth + 1)) {
-                    LinearMapExpr Out;
-                    if (Out.addScaled(*LX, int64_t(1) << Sh))
-                      return Out;
-                  }
-                }
+                if (Sh < V.getType()->getIntegerBitWidth() - 1 && Sh < 62)
+                  if (auto Scaled =
+                          ScaleSub(*BO->getOperand(0), int64_t(1) << Sh))
+                    return Scaled;
               }
             }
           }
@@ -1115,13 +1089,8 @@ struct DualConstraintContext {
         if (!V || !V->getType()->isIntegerTy() ||
             V->getType()->getIntegerBitWidth() > 64)
           return std::nullopt;
-        if (IsSigned) {
-          if (V->getType()->getIntegerBitWidth() == 64 &&
-              !isProvenNonNegativeSigned(*V))
-            return std::nullopt;
-          if (!isProvenNonNegativeSigned(*V))
-            return std::nullopt;
-        }
+        if (IsSigned && !isProvenNonNegativeSigned(*V))
+          return std::nullopt;
         return decomposeValue(*V, IsSigned);
       }
       case Kind::Add: {
@@ -1346,8 +1315,7 @@ void SymbolicRangeOracle::populateTier2(const Observation &Obs,
     if (!isa<SCEVCouldNotCompute>(Off))
       R.OffsetSCEV = Off;
   }
-  Type *IdxTy = SE->getEffectiveSCEVType(R.Base->getType());
-  R.SizeSCEV = getSizeSCEV(*Access, IdxTy, *SE);
+  R.SizeSCEV = getSizeSCEV(*Access, *SE);
 
   // Upgrade constant-sized loop/polynomial ranges to canonical SCEV anchors so
   // AddRec fields like arr[i].f0 and arr[i].f1 share one anchor ID.
@@ -1385,8 +1353,7 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
     if (R.StartAnchor.getKind() == SymbolicAnchor::Kind::IRValue) {
       SingleVal = static_cast<const Value *>(R.StartAnchor.getPayload());
     } else if (R.StartAnchor.getKind() == SymbolicAnchor::Kind::Interned) {
-      uintptr_t Id =
-          reinterpret_cast<uintptr_t>(R.StartAnchor.getPayload()) >> 3;
+      const uintptr_t Id = R.StartAnchor.getInternedId();
       if (Id >= 1 && Id <= InternedLinearAnchors.size() &&
           InternedLinearAnchors[Id - 1].size() == 1) {
         const LinearTerm &T = InternedLinearAnchors[Id - 1][0];
@@ -1425,18 +1392,9 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
   if (!SE || !MutR.OffsetSCEV || !MutR.SizeSCEV)
     return std::nullopt;
 
-  unsigned IndexBits =
-      SE->getTypeSizeInBits(SE->getEffectiveSCEVType(MutR.Base->getType()));
-  unsigned WideBits =
-      std::max<unsigned>({IndexBits,
-                          static_cast<unsigned>(SE->getTypeSizeInBits(
-                              MutR.OffsetSCEV->getType())),
-                          static_cast<unsigned>(SE->getTypeSizeInBits(
-                              MutR.SizeSCEV->getType()))}) +
-      2;
-  Type *WideTy = IntegerType::get(SE->getContext(), WideBits);
-  const SCEV *OffW = SE->getNoopOrSignExtend(MutR.OffsetSCEV, WideTy);
-  const SCEV *SizeW = SE->getNoopOrZeroExtend(MutR.SizeSCEV, WideTy);
+  auto [WideTy, OffW, SizeW] =
+      widenOffsetAndSizeSCEV(*SE, *MutR.Base, *MutR.OffsetSCEV, *MutR.SizeSCEV);
+  (void)WideTy;
   if (ContextLoop) {
     OffW = SE->applyLoopGuards(OffW, ContextLoop);
     SizeW = SE->applyLoopGuards(SizeW, ContextLoop);
@@ -1526,18 +1484,8 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
   populateTier2(Obs, R);
   if (SE && R.OffsetSCEV && R.SizeSCEV) {
     ++Budget.PredicateQueriesUsed;
-    unsigned IndexBits =
-        SE->getTypeSizeInBits(SE->getEffectiveSCEVType(R.Base->getType()));
-    unsigned WideBits =
-        std::max<unsigned>({IndexBits,
-                            static_cast<unsigned>(
-                                SE->getTypeSizeInBits(R.OffsetSCEV->getType())),
-                            static_cast<unsigned>(SE->getTypeSizeInBits(
-                                R.SizeSCEV->getType()))}) +
-        2;
-    Type *WideTy = IntegerType::get(SE->getContext(), WideBits);
-    const SCEV *OffW = SE->getNoopOrSignExtend(R.OffsetSCEV, WideTy);
-    const SCEV *SizeW = SE->getNoopOrZeroExtend(R.SizeSCEV, WideTy);
+    auto [WideTy, OffW, SizeW] =
+        widenOffsetAndSizeSCEV(*SE, *R.Base, *R.OffsetSCEV, *R.SizeSCEV);
     const SCEV *BeginS = SE->getConstant(WideTy, Begin);
     const SCEV *EndS = SE->getConstant(WideTy, End);
     if (proveSCEVNonNegative(*SE, SE->getMinusSCEV(OffW, BeginS), Ctx,

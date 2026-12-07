@@ -187,7 +187,6 @@ bool mergeMixedContiguousRun(ProgramPoint &PP, ObservationIterator Begin,
     int64_t Start;
     int64_t End;
     unsigned Order;
-    bool Erased = false;
   };
   SmallDenseMap<SymbolicAnchor, uint32_t, 8> AnchorGroups;
   SmallVector<AnchoredEntry, 16> Anchored;
@@ -238,7 +237,6 @@ bool mergeMixedContiguousRun(ProgramPoint &PP, ObservationIterator Begin,
         Oracle->invalidate(*Anchored[CurIdx].It);
         Oracle->invalidate(*Anchored[NextIdx].It);
         eraseMergedObservation(PP, Anchored[NextIdx].It);
-        Anchored[NextIdx].Erased = true;
         Changed = true;
       }
       I = J;
@@ -381,18 +379,11 @@ PreservedAnalyses LocationMergePass::run(MAIRGraph &G,
   MAIRStatScope Scope("locationmerge", Ordinal, G, NumInputObservations, [&] {
     return MAIRStat::compute(G).getNumObservations();
   });
-  bool NeedsOracle = false;
-  for (const ProgramPoint &PP : G) {
-    if (PP.size() <= 1)
-      continue;
-    for (const Observation &Obs : PP)
-      if (Obs.isMergeable() && !Obs.hasConcreteRange()) {
-        NeedsOracle = true;
-        break;
-      }
-    if (NeedsOracle)
-      break;
-  }
+  const bool NeedsOracle = any_of(G, [](const ProgramPoint &PP) {
+    return PP.size() > 1 && any_of(PP, [](const Observation &Obs) {
+             return Obs.isMergeable() && !Obs.hasConcreteRange();
+           });
+  });
   ScalarEvolution *SE = NeedsOracle ? getOptionalSE(G, AM) : nullptr;
   AssumptionCache *AC = NeedsOracle ? getOptionalAC(G, AM) : nullptr;
   std::optional<SymbolicRangeOracle> Oracle;

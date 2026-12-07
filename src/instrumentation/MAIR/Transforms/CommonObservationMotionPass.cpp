@@ -108,9 +108,15 @@ bool isBlockingSinkCall(const Instruction &I) {
   return !CB->willReturn() || !CB->doesNotThrow();
 }
 
-bool hasBlockingSinkCall(BasicBlock::const_iterator Begin,
-                         BasicBlock::const_iterator End) {
-  return any_of(make_range(Begin, End), isBlockingSinkCall);
+iterator_range<BasicBlock::const_iterator>
+intraBlockInstructionsBetween(const BasicBlock &BB, const ProgramPoint &Prev,
+                              const ProgramPoint &Cur) {
+  auto End = Cur.getAnchor().getIterator();
+  if (Prev.getSite() == Cur.getSite())
+    return make_range(End, End);
+  auto Begin = Prev.isBasicBlockEntrySite() ? BB.begin()
+                                            : Prev.getAnchor().getIterator();
+  return make_range(Begin, End);
 }
 
 bool collectNeighborBlocks(const BasicBlock &BB, MotionDirection Direction,
@@ -155,8 +161,10 @@ bool collectNeighborCandidates(MAIRGraph &G, const BasicBlock &SplitOrJoinBB,
                                ProgramPoint &Target, MotionDirection Direction,
                                NeighborChain &Candidates) {
   const bool Sink = isSink(Direction);
-  if (Sink ? (NeighborBB.getUniqueSuccessor() != &SplitOrJoinBB)
-           : (NeighborBB.getUniquePredecessor() != &SplitOrJoinBB))
+  const BasicBlock *UniqueNeighborPeer =
+      Sink ? NeighborBB.getUniqueSuccessor()
+           : NeighborBB.getUniquePredecessor();
+  if (UniqueNeighborPeer != &SplitOrJoinBB)
     return false;
 
   ProgramPoint &Boundary = Sink ? G.getBBExitRepresentative(NeighborBB)
@@ -175,8 +183,8 @@ bool collectNeighborCandidates(MAIRGraph &G, const BasicBlock &SplitOrJoinBB,
   BarrierSummary InitForward;
   BarrierSummary InitBackward;
   if (Sink) {
-    if (hasBlockingSinkCall(Boundary.getAnchor().getIterator(),
-                            NeighborBB.end()))
+    if (any_of(make_range(Boundary.getAnchor().getIterator(), NeighborBB.end()),
+               isBlockingSinkCall))
       return false;
     InitForward = classifyInstructionBarrier(
         Policy, *NeighborBB.getTerminator(), /*Forward=*/true);
@@ -235,13 +243,8 @@ bool collectNeighborCandidates(MAIRGraph &G, const BasicBlock &SplitOrJoinBB,
           Cur.PP->findChild(Prev, PPEdgeKind::PostDom);
       if (!BwdEdge)
         continue;
-      auto End = Cur.PP->getAnchor().getIterator();
-      auto Begin =
-          (Prev.getSite() == Cur.PP->getSite())
-              ? End
-              : (Prev.isBasicBlockEntrySite() ? NeighborBB.begin()
-                                              : Prev.getAnchor().getIterator());
-      if (hasBlockingSinkCall(Begin, End) || !Visited.insert(&Prev).second)
+      auto Between = intraBlockInstructionsBetween(NeighborBB, Prev, *Cur.PP);
+      if (any_of(Between, isBlockingSinkCall) || !Visited.insert(&Prev).second)
         continue;
       Worklist.push_back(
           {&Prev,

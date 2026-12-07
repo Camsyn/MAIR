@@ -111,6 +111,10 @@ private:
   /// \p L. The caller checks the barrier policy for its observation.
   const llvm::BasicBlock *getMotionSource(const ProgramPoint &PP,
                                           const llvm::Loop &L) const;
+  const llvm::SCEV *readExitValueExecutionCountSCEV(
+      const llvm::Loop &L, const llvm::BasicBlock &ExitBB,
+      const ProgramPointSite &Site, bool RunsInLastIteration,
+      bool *CountsBackedges) const;
   bool isLoopInvariant(const llvm::Value *V, const llvm::Loop &L) const;
   bool isLoopInvariant(const AbstractValue &Value, const llvm::Loop &L) const;
 };

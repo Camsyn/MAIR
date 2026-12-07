@@ -58,6 +58,10 @@ public:
   bool isZero() const { return getKind() == Kind::Zero; }
   bool isOpaque() const { return getKind() == Kind::Opaque; }
   const void *getPayload() const { return Repr.getPointer(); }
+  uintptr_t getInternedId() const {
+    assert(getKind() == Kind::Interned && "anchor is not interned");
+    return reinterpret_cast<uintptr_t>(Repr.getPointer()) >> 3;
+  }
   const void *getOpaqueValue() const { return Repr.getOpaqueValue(); }
 
   friend bool operator==(SymbolicAnchor LHS, SymbolicAnchor RHS) {

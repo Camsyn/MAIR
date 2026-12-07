@@ -565,16 +565,11 @@ RedundantObservationEliminationPass::run(MAIRGraph &G,
   });
   // 1. Construct the symbolic range oracle on demand only when a multi-use
   // memory object has at least one non-concrete observation.
-  bool NeedsOracle = false;
-  for (const ProgramPoint &PP : G) {
-    for (const Observation &Obs : PP)
-      if (!Obs.hasConcreteRange() && Obs.getMemoryObject().getNumUses() >= 2) {
-        NeedsOracle = true;
-        break;
-      }
-    if (NeedsOracle)
-      break;
-  }
+  const bool NeedsOracle = any_of(G, [](const ProgramPoint &PP) {
+    return any_of(PP, [](const Observation &Obs) {
+      return !Obs.hasConcreteRange() && Obs.getMemoryObject().getNumUses() >= 2;
+    });
+  });
   ScalarEvolution *SE = NeedsOracle ? getOptionalSE(G, AM) : nullptr;
   AssumptionCache *AC = NeedsOracle ? getOptionalAC(G, AM) : nullptr;
   std::optional<SymbolicRangeOracle> Oracle;

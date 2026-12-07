@@ -7,19 +7,18 @@
 - **内存布局零增长**：64-bit 下 `sizeof(AbstractAccess) == 56`、`sizeof(Observation) == 168`（4KB `BumpPtrAllocator` Slab 容纳 24 个 `Observation`，利用率 98.4%，由 `SymbolicRangeOracleTest.cpp` 的 `static_assert` 固化）。
 - **按需构造**：仅当同一作用域内某个多使用 `MemoryObject`（或同一 `ProgramPoint`）存在非混凝土（`!hasConcreteRange()`）观测时才实例化 `SymbolicRangeOracle`；纯常量偏移+常量长度的快路完全不触碰符号求解器。
 
-## 2. 四级分层求解管线
+## 2. 四级分层求解管线与默认门控
 
 在 `SymbolicRangeOracle` 内部，连续区间（及 Masked 包络）按需归一化为基址相对仿射端点 `[StartAnchor + StartDelta, EndAnchor + EndDelta)`：
 
-1. **Tier 0（内联混凝土快路）**：纯 `uint64_t` 区间比较与 $O(C)$ 线性扫描。
-2. **Tier 1（`DataLayout` 结构仿射 + `KnownBits`）**：无须构建 `ScalarEvolution`，剥离 GEP 常量链（含负常量偏移 `p[-k]` 统一归入 `SymbolicAnchor::Zero`）、`collectOffset`、`or disjoint` 与位掩码上界（如 `p[i & 63]` 被 `[p, p + 64)` 覆盖）。
-3. **Tier 2（惰性 `ScalarEvolution` 仿射剥离与宽位差值证明）**：
-   - 递归剥离 `SCEVAddExpr`、`SCEVAddRecExpr::Start`、`SCEVMulExpr` 的常量偏移，使循环内结构体字段 `arr[i].f0..f_k` 共享同一规范锚点，将 `LocationMergePass` 中的 $O(K^2)$ 两两 SCEV 查询降为 $O(K \log K)$ 确定性整数排序扫描。
-   - 在 $M = \max(\text{IndexBits}, w_1, w_2) + 2$ 位宽下证明 $\widetilde{\Delta} \ge_s 0 \land \widetilde{\Delta} + \widetilde{S}_2 - \widetilde{S}_1 \le_s 0$（数学上杜绝中间有符号溢出），并校验见证 $\widetilde{S}_1 \le_u 2^{\text{IndexBits}} - 1$ 防止物化 `CreateZExtOrTrunc` 截断为 0。
-4. **Tier 3（LLVM 23 `llvm::ConstraintSystem` 支配链双系统线性求解）**：
+1. **Tier 0（内联混凝土快路）**（默认开启）：纯 `uint64_t` 区间比较与 $O(C)$ 线性扫描。
+2. **Tier 1（`DataLayout` 结构仿射 + 单叶子 `KnownBits`）**（默认开启）：无须触发 `ScalarEvolution` 谓词查询或 `ConstraintSystem` 线性规划，剥离 GEP 常量链（含负常量偏移 `p[-k]` 统一归入 `SymbolicAnchor::Zero`）、`collectOffset`、`or disjoint` 与缓存的单叶子位掩码上界（如 `p[i & 63]` 被 `[p, p + 64)` 覆盖），并通过单因子哈希锚点表保持 $O(1)$ 驻留。
+3. **Tier 2（惰性 `ScalarEvolution` 仿射剥离与宽位差值证明）**（默认关闭，通过 `-mair-symbolic-solver` 开启）：
+   - 递归剥离 `SCEVAddExpr`、`SCEVAddRecExpr::Start`、`SCEVMulExpr` 的常量偏移，并在 $M = \max(\text{IndexBits}, w_1, w_2) + 2$ 位宽下证明 $\widetilde{\Delta} \ge_s 0 \land \widetilde{\Delta} + \widetilde{S}_2 - \widetilde{S}_1 \le_s 0$ 及见证无截断条件。
+4. **Tier 3（LLVM 23 `llvm::ConstraintSystem` 支配链双系统线性求解）**（默认关闭，通过 `-mair-symbolic-solver` 开启）：
    - 沿 `DomTree` 祖先链收集支配边上的 `icmp` 条件、`@llvm.assume` 与叶子 `KnownBits` 上界，构建 `UnsignedCS` 与 `SignedCS`（内置 500 行上限与每作用域 256 次深度谓词预算）。
-   - 解决跨 CFG 菱形汇合块支配条件（`SCEV::isKnownPredicateAt` 止步于多前驱块）及多变量线性关系（如 `len >= 4 && off <= len - 4` 下 `[p + off, +4) ⊆ [p, +len)`，以及 `n >u 0` 下 `LPOC` 动态区间覆盖 `a[0]`、`a[n - 1]` 或与末尾哨兵写 `dst[len] = 0` 紧邻合并）。
-   - 仅在 `gep nuw`、非负索引 `gep nusw/inbounds`（或有符号系统中单字节 `i8` GEP / `nusw`）及无模回绕的整数/`MAIRScalarExpr` 子树上做线性展开。
+   - 解决跨 CFG 菱形汇合块支配条件及多变量线性关系（如 `len >= 4 && off <= len - 4` 下 `[p + off, +4) ⊆ [p, +len)`，以及 `n >u 0` 下 `LPOC` 动态区间覆盖 `a[0]`、`a[n - 1]` 或与末尾哨兵写 `dst[len] = 0` 紧邻合并）。
+   - 实测 11 个大型真实 C/C++ TU 表明，全量开启 Tier 2/3 会带来约 `+12.3%~+16.7%` 的 `SanitizerPass` 编译开销，而在 34 个真实 `-O2` TU 上相对 Tier 1 增量收益不足 `0.15%`，因此默认保持关闭，按需通过 `-mllvm -mair-symbolic-solver`（或 `mair-opt -mair-symbolic-solver`）开启。
 
 ## 3. 34 个真实 C/C++ TU 实测效果（`-O2`，`default<O1>`）
 

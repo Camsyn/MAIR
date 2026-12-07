@@ -1,8 +1,10 @@
 ; Symbolic range relation queries in ROE and LocationMerge:
-; - bitmask-bounded offsets within a concrete witness;
-; - relational two-variable bounds across a CFG diamond via ConstraintSystem;
-; - negative constant GEP offsets merged with non-negative offsets.
-; RUN: mair-opt -passes='default<O1>' -emit-llvm %s | FileCheck %s
+; - Tier-1 bitmask-bounded offsets and negative constant GEP merges are active
+;   by default;
+; - Tier-2/3 relational two-variable bounds across a CFG diamond are gated by
+;   -mair-symbolic-solver (default: false).
+; RUN: mair-opt -passes='default<O1>' -emit-llvm %s | FileCheck %s --check-prefixes=CHECK,DEFAULT
+; RUN: mair-opt -mair-symbolic-solver -passes='default<O1>' -emit-llvm %s | FileCheck %s --check-prefixes=CHECK,SOLVER
 
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
 
@@ -33,9 +35,10 @@ entry:
 }
 
 ; CHECK-LABEL: define i32 @relational_diamond(
-; CHECK:       ; o: write call ptr %p, %len
-; CHECK-NOT:   ; o: read ptr
-; CHECK:       ret i32
+; CHECK:         ; o: write call ptr %p, %len
+; DEFAULT:       ; o: read ptr %p + %off, 4
+; SOLVER-NOT:    ; o: read ptr
+; CHECK:         ret i32
 define i32 @relational_diamond(ptr %p, i64 %len, i64 %off, i1 %flag) {
 entry:
   %has_space = icmp uge i64 %len, 4

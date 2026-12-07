@@ -312,7 +312,7 @@ void eliminateCrossGroupIntra(
         }
       }
     }
-    if (Covered)
+    if (Covered || !Oracle.isSolverEnabled())
       continue;
 
     // Contextual fallback (bounded to <= 8 candidate concrete witnesses).
@@ -333,11 +333,16 @@ void eliminateCrossGroupIntra(
   }
 
   // 2. Symbolic covers Concrete (for example LPOC [a, 4*n) covering a[0] at a
-  // guarded loop exit).
+  // guarded loop exit, or negative-offset constant range covering [0, k)).
   SmallPtrSet<const Observation *, 8> DeletedConcrete;
   for (Observation *Witness : SurvivingSymbolic) {
     if (DeletedSymbolic.contains(Witness) || !Witness->isContiguous())
       continue;
+    if (!Oracle.isSolverEnabled()) {
+      const SymbolicRange &RW = Oracle.getRange(*Witness);
+      if (!RW.StartAnchor.isZero() || !RW.HasConstSize)
+        continue;
+    }
     unsigned Checked = 0;
     for (const ConcreteObservation &Cand : SurvivingConcrete) {
       Observation *Target = Cand.Obs;
@@ -571,7 +576,9 @@ RedundantObservationEliminationPass::run(MAIRGraph &G,
     });
   });
   ScalarEvolution *SE = NeedsOracle ? getOptionalSE(G, AM) : nullptr;
-  AssumptionCache *AC = NeedsOracle ? getOptionalAC(G, AM) : nullptr;
+  AssumptionCache *AC = (NeedsOracle && isSymbolicSolverEnabled())
+                            ? getOptionalAC(G, AM)
+                            : nullptr;
   std::optional<SymbolicRangeOracle> Oracle;
   if (NeedsOracle)
     Oracle.emplace(G, SE, AC);

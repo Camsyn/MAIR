@@ -1287,4 +1287,109 @@ ret:
   }
 }
 
+TEST(LoopPeriodicObservationCombinePass,
+     SuppressesMultiExitPeriodicSummaryForASanUnlessEnabled) {
+  constexpr const char *StridedTwoExitIR = R"IR(
+%struct.Entry = type { i64, i64 }
+
+define i64 @find_strided(ptr %entries, i64 %n, i64 %key) {
+entry:
+  %pos = icmp sgt i64 %n, 0
+  br i1 %pos, label %preheader, label %done
+preheader:
+  br label %header
+header:
+  %i = phi i64 [ 0, %preheader ], [ %inc, %latch ]
+  %pk = getelementptr inbounds nuw %struct.Entry, ptr %entries, i64 %i, i32 0
+  %k = load i64, ptr %pk, align 8
+  %hit = icmp eq i64 %k, %key
+  br i1 %hit, label %found, label %latch
+latch:
+  %inc = add nuw nsw i64 %i, 1
+  %end = icmp eq i64 %inc, %n
+  br i1 %end, label %miss, label %header
+found:
+  br label %done
+miss:
+  br label %done
+done:
+  %r = phi i64 [ -1, %entry ], [ -1, %miss ], [ %i, %found ]
+  ret i64 %r
+}
+)IR";
+
+  // 1. ASan suppresses multi-exit PeriodicRegion summaries by default.
+  {
+    llvm::LLVMContext Ctx;
+    auto M = parseModule(StridedTwoExitIR, Ctx);
+    ASSERT_TRUE(M);
+    llvm::Function &F = *M->getFunction("find_strided");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    registerLoopAnalyses(FAM, PIC);
+    MAIRGraph Graph = createGraphWithFunctionAnalyses(
+        F, FAM, MAIROptimizationConfig::forAddressSanitizer());
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+    EXPECT_TRUE(
+        runPassOnGraphTree(LoopPeriodicObservationCombinePass(), Graph, AM)
+            .areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "header"), 1u);
+    EXPECT_EQ(observationCount(Graph, "found"), 0u);
+    EXPECT_EQ(observationCount(Graph, "miss"), 0u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  // 2. TSan summarizes multi-exit PeriodicRegion onto both exits by default.
+  {
+    llvm::LLVMContext Ctx;
+    auto M = parseModule(StridedTwoExitIR, Ctx);
+    ASSERT_TRUE(M);
+    llvm::Function &F = *M->getFunction("find_strided");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    registerLoopAnalyses(FAM, PIC);
+    MAIRGraph Graph = createGraphWithFunctionAnalyses(
+        F, FAM, MAIROptimizationConfig::forThreadSanitizer());
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+    EXPECT_FALSE(
+        runPassOnGraphTree(LoopPeriodicObservationCombinePass(), Graph, AM)
+            .areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "header"), 0u);
+    EXPECT_EQ(observationCount(Graph, "found"), 1u);
+    EXPECT_EQ(observationCount(Graph, "miss"), 1u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  // 3. Explicit override enables multi-exit PeriodicRegion under ASan too.
+  {
+    struct ScopedOverride {
+      ScopedOverride() { setMultiExitPeriodicOverride(true); }
+      ~ScopedOverride() { setMultiExitPeriodicOverride(std::nullopt); }
+    } Enable;
+    llvm::LLVMContext Ctx;
+    auto M = parseModule(StridedTwoExitIR, Ctx);
+    ASSERT_TRUE(M);
+    llvm::Function &F = *M->getFunction("find_strided");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    registerLoopAnalyses(FAM, PIC);
+    MAIRGraph Graph = createGraphWithFunctionAnalyses(
+        F, FAM, MAIROptimizationConfig::forAddressSanitizer());
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+    EXPECT_FALSE(
+        runPassOnGraphTree(LoopPeriodicObservationCombinePass(), Graph, AM)
+            .areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "header"), 0u);
+    EXPECT_EQ(observationCount(Graph, "found"), 1u);
+    EXPECT_EQ(observationCount(Graph, "miss"), 1u);
+    EXPECT_TRUE(Graph.verify());
+  }
+}
+
 } // namespace

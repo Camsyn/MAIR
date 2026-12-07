@@ -27,6 +27,14 @@ MAIRGraph buildGraphWithFAM(llvm::Function &F,
       F, FAM, MAIROptimizationConfig::forAddressSanitizer());
 }
 
+struct ScopedSymbolicSolver {
+  bool Prev;
+  explicit ScopedSymbolicSolver(bool Enable) : Prev(isSymbolicSolverEnabled()) {
+    setSymbolicSolverEnabled(Enable);
+  }
+  ~ScopedSymbolicSolver() { setSymbolicSolverEnabled(Prev); }
+};
+
 TEST(SymbolicRangeOracleTest,
      BitmaskIndexedAccessIsCoveredByConcreteRangeWhenWidthFits) {
   llvm::LLVMContext Ctx;
@@ -216,6 +224,22 @@ bail:
                        Ctx);
   ASSERT_TRUE(M);
 
+  // Default (-mair-symbolic-solver=false): Tier-3 relational solver is skipped.
+  EXPECT_FALSE(isSymbolicSolverEnabled());
+  {
+    llvm::Function &F = *M->getFunction("relational_ok");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    MAIRGraphAnalysisManager AM;
+    MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+    EXPECT_TRUE(
+        runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM)
+            .areAllPreserved());
+    EXPECT_EQ(observationCount(Graph, "join"), 1u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  ScopedSymbolicSolver EnableSolver(true);
   {
     llvm::Function &F = *M->getFunction("relational_ok");
     llvm::PassInstrumentationCallbacks PIC;
@@ -288,6 +312,21 @@ empty:
                        Ctx);
   ASSERT_TRUE(M);
   llvm::Function &F = *M->getFunction("guarded_loop");
+  // Default (-mair-symbolic-solver=false) skips loop-guard symbolic-covers-
+  // concrete proofs; enabling the solver eliminates both exit loads.
+  {
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    MAIRGraphAnalysisManager AM;
+    MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+    runPassOnGraphTree(SimplifyGraphPass(), Graph, AM);
+    runPassOnGraphTree(LoopPeriodicObservationCombinePass(), Graph, AM);
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    EXPECT_EQ(totalObservations(Graph), 3u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  ScopedSymbolicSolver EnableSolver(true);
   llvm::PassInstrumentationCallbacks PIC;
   llvm::FunctionAnalysisManager FAM;
   MAIRGraphAnalysisManager AM;
@@ -386,6 +425,22 @@ entry:
 
   {
     llvm::Function &F = *M->getFunction("append_nul");
+    {
+      llvm::PassInstrumentationCallbacks PIC;
+      llvm::FunctionAnalysisManager FAM;
+      MAIRGraphAnalysisManager AM;
+      MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+
+      MAIRGraphPassManager PM;
+      buildMAIRGraphO1Pipeline(PM);
+      PM.run(Graph, AM);
+      // Without -mair-symbolic-solver, inner LPOC + outer LIOM still hoist both
+      // observations, leaving 2 observations before solver-backed abutment.
+      EXPECT_EQ(totalObservations(Graph), 2u);
+      EXPECT_TRUE(Graph.verify());
+    }
+
+    ScopedSymbolicSolver EnableSolver(true);
     llvm::PassInstrumentationCallbacks PIC;
     llvm::FunctionAnalysisManager FAM;
     MAIRGraphAnalysisManager AM;
@@ -394,9 +449,8 @@ entry:
     MAIRGraphPassManager PM;
     buildMAIRGraphO1Pipeline(PM);
     PM.run(Graph, AM);
-    // Inner LPOC summarizes dst[0..len32), outer LIOM hoists both dst[0..len32)
-    // and dst[len32] to the outer preheader, and LocationMerge joins them into
-    // a single [dst, len32 + 1) observation!
+    // With -mair-symbolic-solver, LocationMerge joins dst[0..len32) and
+    // dst[len32] into a single [dst, len32 + 1) observation!
     EXPECT_EQ(totalObservations(Graph), 1u);
     EXPECT_TRUE(Graph.verify());
   }

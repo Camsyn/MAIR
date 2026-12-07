@@ -81,17 +81,26 @@ struct SymbolicRange {
   int64_t StartDelta = 0;
   SymbolicAnchor EndAnchor;
   int64_t EndDelta = 0;
+  int64_t OuterLo = 0;
+  int64_t OuterHi = 0;
   const llvm::SCEV *OffsetSCEV = nullptr;
   const llvm::SCEV *SizeSCEV = nullptr;
   bool HasConstSize = false;
   bool HasKnownSize = false;
   bool Tier2Populated = false;
+  bool OuterBoundsChecked = false;
+  bool HasOuterBounds = false;
 
   uint64_t getConstSize() const {
     assert(HasConstSize && "range does not have a constant byte size");
     return static_cast<uint64_t>(EndDelta) - static_cast<uint64_t>(StartDelta);
   }
 };
+
+/// Whether Tier-2 ScalarEvolution and Tier-3 ConstraintSystem symbolic range
+/// solving is enabled (-mair-symbolic-solver, default: false).
+bool isSymbolicSolverEnabled();
+void setSymbolicSolverEnabled(bool Enable);
 
 enum class RangeRelation : uint8_t {
   Unknown = 0,
@@ -142,9 +151,12 @@ private:
   llvm::ScalarEvolution *SE = nullptr;
   llvm::AssumptionCache *AC = nullptr;
   SymbolicQueryBudget Budget;
+  bool SolverEnabled = false;
 
   llvm::SmallDenseMap<const Observation *, SymbolicRange, 32> RangeCache;
   llvm::SmallVector<llvm::SmallVector<LinearTerm, 2>, 16> InternedLinearAnchors;
+  llvm::SmallDenseMap<std::pair<const llvm::Value *, uint64_t>, uintptr_t, 32>
+      SingleTermAnchorIndex;
   llvm::DenseMap<const llvm::SCEV *, uintptr_t> InternedSCEVAnchors;
   uintptr_t NextInternId = 1;
 
@@ -168,6 +180,7 @@ public:
 
   SymbolicQueryBudget &getBudget() { return Budget; }
   llvm::ScalarEvolution *getSE() const { return SE; }
+  bool isSolverEnabled() const { return SolverEnabled; }
 
   /// Invalidate cached entry when an Observation is mutated in-place or erased.
   void invalidate(const Observation &Obs) { RangeCache.erase(&Obs); }

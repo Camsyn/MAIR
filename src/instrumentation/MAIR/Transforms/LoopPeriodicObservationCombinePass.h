@@ -4,7 +4,11 @@
 
 #include "llvm/IR/PassManager.h"
 
+#include <optional>
+
 namespace mair {
+
+void setMultiExitPeriodicOverride(std::optional<bool> Override);
 
 /// TODO: Consider combining a complete traversal of an immutable permutation
 /// table when its indices cover the output range exactly and motion is legal.

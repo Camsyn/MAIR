@@ -144,14 +144,17 @@ class MAIROptimizationConfig {
   uint8_t ReadWriteLevel = 3;
   bool IgnoreAtomic = false;
   bool DistinguishVolatile = false;
+  bool AllowMultiExitPeriodic = true;
   MAIRBarrierPolicy BarrierPolicy;
 
   explicit MAIROptimizationConfig(uint8_t ReadLevel, uint8_t WriteLevel,
                                   uint8_t ReadWriteLevel, bool IgnoreAtomic,
-                                  bool DistinguishVolatile)
+                                  bool DistinguishVolatile,
+                                  bool AllowMultiExitPeriodic = true)
       : ReadLevel(ReadLevel), WriteLevel(WriteLevel),
         ReadWriteLevel(ReadWriteLevel), IgnoreAtomic(IgnoreAtomic),
-        DistinguishVolatile(DistinguishVolatile) {}
+        DistinguishVolatile(DistinguishVolatile),
+        AllowMultiExitPeriodic(AllowMultiExitPeriodic) {}
 
 public:
   MAIROptimizationConfig() = default;
@@ -162,6 +165,10 @@ public:
   forThreadSanitizer(bool DistinguishVolatile = false);
 
   bool distinguishesVolatile() const { return DistinguishVolatile; }
+  bool allowsMultiExitPeriodicSummary() const { return AllowMultiExitPeriodic; }
+  void setAllowMultiExitPeriodicSummary(bool Allow) {
+    AllowMultiExitPeriodic = Allow;
+  }
   void setBarrierPolicy(MAIRBarrierPolicy Policy) { BarrierPolicy = Policy; }
   const MAIRBarrierPolicy &getBarrierPolicy() const { return BarrierPolicy; }
   void setObjectsMayBeCaptured(bool Assume) {

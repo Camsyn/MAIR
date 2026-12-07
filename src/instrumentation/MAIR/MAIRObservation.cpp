@@ -230,12 +230,15 @@ MAIROptimizationConfig::generic(bool DistinguishVolatile) {
                                 /*IgnoreAtomic=*/false, DistinguishVolatile);
 }
 
-/// ASan checks a volatile access like any other.
+/// ASan checks a volatile access like any other, and prefers keeping cheap
+/// inline scalar checks over duplicating out-of-line periodic callbacks across
+/// multiple loop exits.
 MAIROptimizationConfig MAIROptimizationConfig::forAddressSanitizer() {
   return MAIROptimizationConfig(/*ReadLevel=*/1, /*WriteLevel=*/1,
                                 /*ReadWriteLevel=*/1,
                                 /*IgnoreAtomic=*/true,
-                                /*DistinguishVolatile=*/false);
+                                /*DistinguishVolatile=*/false,
+                                /*AllowMultiExitPeriodic=*/false);
 }
 
 /// TSan reports volatile accesses separately only under

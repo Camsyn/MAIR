@@ -8,7 +8,8 @@
 //   either `a` or `visited`!), full-scan miss at n == 8, and OOB detection when
 //   scanning past the 8-element buffer before finding `target`.
 //
-// RUN: env MAIR=1 %clang -asan -O2 -fno-vectorize -fno-unroll-loops -S -emit-llvm %s -o - | FileCheck %s --check-prefix=IR
+// RUN: env MAIR=1 %clang -asan -O2 -fno-vectorize -fno-unroll-loops -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=IR,DEFAULT
+// RUN: env MAIR=1 %clang -asan -O2 -mllvm -mair-multi-exit-periodic -fno-vectorize -fno-unroll-loops -S -emit-llvm %s -o - | FileCheck %s --check-prefixes=IR,PERIODIC
 // RUN: env MAIR=1 %clang -asan -O2 -fno-vectorize -fno-unroll-loops -g %s -o %t
 // RUN: %t ok
 // RUN: not %t oob 2>&1 | FileCheck %s --check-prefix=OOB
@@ -35,6 +36,28 @@ __attribute__((noinline)) int64_t find_index(const int32_t *__restrict a,
     if (v & 1)
       *last_odd = v;
     visited[i] = 1;
+  }
+  return -1;
+}
+
+struct StridedEntry {
+  int64_t key;
+  int64_t payload;
+};
+
+// IR-LABEL: define {{.*}} @find_strided_key(
+// DEFAULT-NOT:  call void @__asan_load_periodic(
+// DEFAULT:      call void @__asan_report_load8(
+// PERIODIC:     call void @__asan_load_periodic(
+// IR:           ret i64
+__attribute__((noinline)) int64_t
+find_strided_key(const struct StridedEntry *__restrict entries, size_t n,
+                 int64_t key, int64_t *__restrict out_payload) {
+  for (size_t i = 0; i < n; ++i) {
+    if (entries[i].key == key) {
+      *out_payload = entries[i].payload;
+      return (int64_t)i;
+    }
   }
   return -1;
 }

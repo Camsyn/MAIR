@@ -10,6 +10,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CheckedArithmetic.h"
+#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 
@@ -27,6 +28,21 @@ STATISTIC(NumPeriodicAggregates,
 namespace mair {
 
 namespace {
+
+cl::opt<bool> ClMultiExitPeriodic(
+    "mair-multi-exit-periodic", cl::Hidden, cl::init(false),
+    cl::desc("Allow periodic loop summaries across multiple exits even when "
+             "disabled by the target optimization config"));
+
+std::optional<bool> MultiExitPeriodicOverride;
+
+bool allowMultiExitPeriodic(const MAIRGraph &G) {
+  if (MultiExitPeriodicOverride)
+    return *MultiExitPeriodicOverride;
+  if (ClMultiExitPeriodic.getNumOccurrences() > 0)
+    return ClMultiExitPeriodic;
+  return G.getOptimizationConfig().allowsMultiExitPeriodicSummary();
+}
 
 std::optional<uint64_t> matchStartOffset(const SCEV *Start,
                                          const Value *ExpectedBase) {
@@ -839,6 +855,8 @@ std::optional<AggregatePlan> buildAggregatePlan(MAIRGraph &G,
       OutRegion = *Range;
       return true;
     }
+    if (Boundaries.size() > 1 && !allowMultiExitPeriodic(G))
+      return false;
 
     const SCEV *Start = Recurrence->getStart();
     const SCEV *Stride = Recurrence->getStepRecurrence(SE);
@@ -977,6 +995,8 @@ std::optional<MAIRStatField> classifyRejection(MAIRGraph &G,
     if (Narrow && !resolveNarrowIndex(*Narrow, Count, L, SE))
       return MAIRStatField::RejectWrap;
   }
+  if (Exits.size() > 1 && !allowMultiExitPeriodic(G))
+    return MAIRStatField::RejectMultiExit;
   return MAIRStatField::RejectOther;
 }
 
@@ -1004,6 +1024,10 @@ bool aggregateObservations(MAIRGraph &G, MAIRLoopInfo &Loops,
 }
 
 } // namespace
+
+void setMultiExitPeriodicOverride(std::optional<bool> Override) {
+  MultiExitPeriodicOverride = Override;
+}
 
 PreservedAnalyses
 LoopPeriodicObservationCombinePass::run(MAIRGraph &G,

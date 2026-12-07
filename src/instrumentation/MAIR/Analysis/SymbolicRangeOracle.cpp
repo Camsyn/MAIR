@@ -19,6 +19,7 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CheckedArithmetic.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -28,6 +29,11 @@ using namespace llvm::PatternMatch;
 namespace mair {
 
 namespace {
+
+cl::opt<bool> ClSymbolicSolver(
+    "mair-symbolic-solver", cl::Hidden, cl::init(false),
+    cl::desc(
+        "Enable SCEV and ConstraintSystem symbolic range solving in MAIR"));
 
 const AbstractAccess *getObservationBounds(const Observation &Obs) {
   if (const AbstractAccess *Contig = Obs.getContiguousRegion())
@@ -1165,6 +1171,10 @@ uint64_t hashRelationQuery(const Observation &A, const Observation &B,
 
 } // namespace
 
+bool isSymbolicSolverEnabled() { return ClSymbolicSolver; }
+
+void setSymbolicSolverEnabled(bool Enable) { ClSymbolicSolver = Enable; }
+
 struct SymbolicRangeOracle::DomConstraintCacheEntry {
   DenseMap<const BasicBlock *, std::unique_ptr<DualConstraintContext>> Blocks;
 };
@@ -1174,12 +1184,22 @@ SymbolicRangeOracle::SymbolicRangeOracle(MAIRGraph &G, ScalarEvolution *SE,
                                          SymbolicQueryBudget B)
     : Graph(G),
       DL(G.getFunction() ? &G.getFunction()->getDataLayout() : nullptr), SE(SE),
-      AC(AC), Budget(B), DomCache(std::make_unique<DomConstraintCacheEntry>()) {
-}
+      AC(AC), Budget(B), SolverEnabled(isSymbolicSolverEnabled()),
+      DomCache(SolverEnabled ? std::make_unique<DomConstraintCacheEntry>()
+                             : nullptr) {}
 
 SymbolicRangeOracle::~SymbolicRangeOracle() = default;
 
 uintptr_t SymbolicRangeOracle::internLinearTerms(ArrayRef<LinearTerm> Terms) {
+  if (Terms.size() == 1) {
+    uint64_t PackedScale = (static_cast<uint64_t>(Terms[0].Scale) << 1) |
+                           static_cast<uint64_t>(Terms[0].ZeroExtended);
+    auto [It, Inserted] = SingleTermAnchorIndex.try_emplace(
+        {Terms[0].Val, PackedScale}, InternedLinearAnchors.size() + 1);
+    if (Inserted)
+      InternedLinearAnchors.emplace_back(Terms.begin(), Terms.end());
+    return It->second;
+  }
   for (size_t I = 0; I < InternedLinearAnchors.size(); ++I)
     if (llvm::equal(InternedLinearAnchors[I], Terms))
       return I + 1;
@@ -1247,7 +1267,7 @@ const SymbolicRange &SymbolicRangeOracle::getRange(const Observation &Obs) {
   }
 
   if (!StartOK) {
-    if (SE && !Obs.hasConcreteRange())
+    if (SolverEnabled && SE && !Obs.hasConcreteRange())
       populateTier2(Obs, R);
     return R;
   }
@@ -1274,7 +1294,7 @@ const SymbolicRange &SymbolicRangeOracle::getRange(const Observation &Obs) {
       R.EndAnchor = R.StartAnchor;
       R.EndDelta = EndDelta;
     }
-    if (SE && !Obs.hasConcreteRange())
+    if (SolverEnabled && SE && !Obs.hasConcreteRange())
       populateTier2(Obs, R);
     return R;
   }
@@ -1289,7 +1309,7 @@ const SymbolicRange &SymbolicRangeOracle::getRange(const Observation &Obs) {
       R.EndDelta = EndDelta;
     }
   }
-  if (SE && !Obs.hasConcreteRange())
+  if (SolverEnabled && SE && !Obs.hasConcreteRange())
     populateTier2(Obs, R);
   return R;
 }
@@ -1345,15 +1365,27 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
   if (R.StartAnchor.isZero() && R.HasConstSize)
     return std::make_pair(R.StartDelta, R.EndDelta);
 
-  // 1. Tier-1 KnownBits bounds (handles `p[idx & 63]` without SCEV).
-  if (R.HasConstSize && R.getConstSize() <= static_cast<uint64_t>(INT64_MAX)) {
+  // 1. Tier-1 KnownBits bounds (handles `p[idx & 63]` without SCEV), cached
+  // per observation when contextual loop guards are not active.
+  SymbolicRange &CachedR = RangeCache.find(&Obs)->second;
+  if (!SolverEnabled && CachedR.OuterBoundsChecked) {
+    if (!CachedR.HasOuterBounds)
+      return std::nullopt;
+    return std::make_pair(CachedR.OuterLo, CachedR.OuterHi);
+  }
+  if (!SolverEnabled)
+    CachedR.OuterBoundsChecked = true;
+
+  if (CachedR.HasConstSize &&
+      CachedR.getConstSize() <= static_cast<uint64_t>(INT64_MAX)) {
     const Value *SingleVal = nullptr;
     int64_t Scale = 1;
     bool ZeroExt = false;
-    if (R.StartAnchor.getKind() == SymbolicAnchor::Kind::IRValue) {
-      SingleVal = static_cast<const Value *>(R.StartAnchor.getPayload());
-    } else if (R.StartAnchor.getKind() == SymbolicAnchor::Kind::Interned) {
-      const uintptr_t Id = R.StartAnchor.getInternedId();
+    if (CachedR.StartAnchor.getKind() == SymbolicAnchor::Kind::IRValue) {
+      SingleVal = static_cast<const Value *>(CachedR.StartAnchor.getPayload());
+    } else if (CachedR.StartAnchor.getKind() ==
+               SymbolicAnchor::Kind::Interned) {
+      const uintptr_t Id = CachedR.StartAnchor.getInternedId();
       if (Id >= 1 && Id <= InternedLinearAnchors.size() &&
           InternedLinearAnchors[Id - 1].size() == 1) {
         const LinearTerm &T = InternedLinearAnchors[Id - 1][0];
@@ -1365,9 +1397,11 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
       }
     }
     if (SingleVal && SingleVal->getType()->isIntegerTy()) {
-      const DominatorTree *DT =
-          Graph.hasLoopInfo() ? &Graph.getDominatorTree() : nullptr;
-      KnownBits Known = computeKnownBits(SingleVal, *DL, AC, nullptr, DT);
+      const DominatorTree *DT = (SolverEnabled && Graph.hasLoopInfo())
+                                    ? &Graph.getDominatorTree()
+                                    : nullptr;
+      AssumptionCache *QueryAC = SolverEnabled ? AC : nullptr;
+      KnownBits Known = computeKnownBits(SingleVal, *DL, QueryAC, nullptr, DT);
       if (ZeroExt || Known.isNonNegative()) {
         APInt MinU = Known.getMinValue();
         APInt MaxU = Known.getMaxValue();
@@ -1377,14 +1411,22 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
                            MinScaled) &&
               !MulOverflow(static_cast<int64_t>(MaxU.getZExtValue()), Scale,
                            MaxScaled) &&
-              !AddOverflow(R.StartDelta, MinScaled, Lo) &&
-              !AddOverflow(R.StartDelta, MaxScaled, Mid) &&
-              !AddOverflow(Mid, static_cast<int64_t>(R.getConstSize()), Hi))
+              !AddOverflow(CachedR.StartDelta, MinScaled, Lo) &&
+              !AddOverflow(CachedR.StartDelta, MaxScaled, Mid) &&
+              !AddOverflow(Mid, static_cast<int64_t>(CachedR.getConstSize()),
+                           Hi)) {
+            CachedR.HasOuterBounds = true;
+            CachedR.OuterLo = Lo;
+            CachedR.OuterHi = Hi;
             return std::make_pair(Lo, Hi);
+          }
         }
       }
     }
   }
+
+  if (!SolverEnabled)
+    return std::nullopt;
 
   // 2. Tier-2 SCEV ConstantRange + loop guards.
   SymbolicRange &MutR = RangeCache[&Obs];
@@ -1463,7 +1505,7 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
   if (Begin > End || End > static_cast<uint64_t>(INT64_MAX))
     return false;
   const Loop *ContextLoop =
-      (Ctx && Graph.hasLoopInfo())
+      (SolverEnabled && Ctx && Graph.hasLoopInfo())
           ? Graph.getLoopInfo().getLoopFor(Ctx->getParent())
           : nullptr;
   if (auto Outer = getFastOuterBounds(Obs, ContextLoop)) {
@@ -1472,7 +1514,7 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
       return true;
   }
 
-  if (!Ctx || !Budget.canQueryPredicate())
+  if (!SolverEnabled || !Ctx || !Budget.canQueryPredicate())
     return false;
 
   const AbstractAccess *Access = getObservationBounds(Obs);
@@ -1580,6 +1622,9 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
       isContainedInConcrete(A, static_cast<uint64_t>(RB.StartDelta),
                             static_cast<uint64_t>(RB.EndDelta), Ctx))
     return RangeRelation::BContainsA;
+
+  if (!SolverEnabled)
+    return RangeRelation::Unknown;
 
   const BasicBlock *CtxBB = Ctx ? Ctx->getParent() : nullptr;
   uint64_t MemoKey = hashRelationQuery(A, B, CtxBB);
@@ -1730,6 +1775,16 @@ bool SymbolicRangeOracle::covers(const Observation &Witness,
   if (Witness.isContiguous()) {
     if (!Target.isContiguous() && !Target.isMasked())
       return false;
+    if (!SolverEnabled) {
+      RangeRelation Rel = relate(Witness, Target, Ctx);
+      if (Rel == RangeRelation::Equal || Rel == RangeRelation::AContainsB)
+        return true;
+      if (Rel != RangeRelation::Unknown)
+        return false;
+      if (Witness.hasConcreteRange() != Target.hasConcreteRange())
+        return false;
+      return Witness.covers(Target, SE).isFull();
+    }
     if (Witness.covers(Target, SE).isFull())
       return true;
     RangeRelation Rel = relate(Witness, Target, Ctx);
@@ -1792,9 +1847,11 @@ std::optional<AbstractAccess> SymbolicRangeOracle::tryMergeContiguous(
                VarAcc.getSize().getSymbol()->getType()->isIntegerTy()) {
       const Value &Sym = *VarAcc.getSize().getSymbol();
       BaseSizeExpr = Graph.createValueExpr(Sym);
-      const DominatorTree *DT =
-          Graph.hasLoopInfo() ? &Graph.getDominatorTree() : nullptr;
-      KnownBits Known = computeKnownBits(&Sym, *DL, AC, nullptr, DT);
+      const DominatorTree *DT = (SolverEnabled && Graph.hasLoopInfo())
+                                    ? &Graph.getDominatorTree()
+                                    : nullptr;
+      AssumptionCache *QueryAC = SolverEnabled ? AC : nullptr;
+      KnownBits Known = computeKnownBits(&Sym, *DL, QueryAC, nullptr, DT);
       VarRange = ConstantRange::fromKnownBits(Known, /*IsSigned=*/false);
     } else {
       return std::nullopt;
@@ -1806,7 +1863,7 @@ std::optional<AbstractAccess> SymbolicRangeOracle::tryMergeContiguous(
     unsigned ExprBits = SizeTy->getIntegerBitWidth();
     unsigned ScratchBits = std::max({ExprBits, IndexBits, 64u}) + 2;
     APInt MaxVar = VarRange.getUnsignedMax().zext(ScratchBits);
-    if (SE) {
+    if (SolverEnabled && SE) {
       if (const SCEV *SzS = getSCEVOf(BaseSizeExpr, *SE)) {
         APInt ScevMax = SE->getUnsignedRangeMax(SzS).zext(ScratchBits);
         if (ScevMax.ult(MaxVar))

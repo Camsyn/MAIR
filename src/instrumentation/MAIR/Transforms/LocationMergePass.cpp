@@ -385,7 +385,9 @@ PreservedAnalyses LocationMergePass::run(MAIRGraph &G,
            });
   });
   ScalarEvolution *SE = NeedsOracle ? getOptionalSE(G, AM) : nullptr;
-  AssumptionCache *AC = NeedsOracle ? getOptionalAC(G, AM) : nullptr;
+  AssumptionCache *AC = (NeedsOracle && isSymbolicSolverEnabled())
+                            ? getOptionalAC(G, AM)
+                            : nullptr;
   std::optional<SymbolicRangeOracle> Oracle;
   if (NeedsOracle)
     Oracle.emplace(G, SE, AC);

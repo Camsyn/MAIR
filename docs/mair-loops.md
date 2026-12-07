@@ -238,7 +238,7 @@ e2e 的 `instrumented_mops`（MAIR 变体，oracle 全部通过；无 MAIR → �
 条件（全部满足才用；任一不满足就留在循环里，`-mair-stats` 记为 `rej-nocount` 或更前的原因）：
 
 - 来源每轮恰执行一次：always guard、锚定 site、直接属于该循环、支配唯一 latch、循环体内无不可归约环（与精确次数相同）；对象可跨过循环正反向的全部 barrier。
-- 循环具有 `1..4` 个非 EHPad 的 dedicated 出口块（`canSinkToExits`）；对每个出口块，其全部 exiting 前驱均直接属于该循环（不在子循环里），且单趟循环（`SmallConstantMaxTripCount == 1`）的多出口不复制。
+- 循环具有 `1..4` 个非 EHPad 的 dedicated 出口块（`canSinkToExits`）；对每个出口块，其全部 exiting 前驱均直接属于该循环（不在子循环里），且单趟循环（`SmallConstantMaxTripCount == 1`）的多出口不复制。当出口数 `> 1` 且目标配置关闭了多出口周期摘要（`MAIROptimizationConfig::forAddressSanitizer()` 默认关闭，因 ASan 循环内标量 shadow 检查为内联指令，复制多处外部 `@__asan_*_periodic` 调用得不偿失；TSan 与 `generic()` 默认开启）时，LPOC 仅接受连续区间（`AbstractAccess` → `@__asan_loadN`/`@__asan_storeN`）汇总，对多出口 `PeriodicRegion` 记为 `rej-multiexit`（可通过隐藏选项 `-mair-multi-exit-periodic` 显式覆盖）。
 - 对每个出口块，来源与该出口块的全部 exiting 前驱在“退出那一轮是否执行了来源”上一致（`MAIRLoopInfo::getExecutionCountAtExitSCEV`）。来源支配该 exiting 前驱（在退出判断之前），退出的那一轮也执行了它，次数为 `BTC + 1`，区域为 `[S, addr_last + size)`；exiting 前驱支配来源（在判断之后），退出的那一轮没执行它，次数为 `BTC`，区域为 `[S, addr_exit)`，0 轮时为空。若任一前驱与来源互不支配，或同一出口块的不同 exiting 前驱一前一后结论不一，则不汇总（`rej-nocount`，测试 `mair-stats-loop-rejections.ll` 的 `no_count`）。若某出口块有唯一前驱且支配 latch，`SE.getExitCount(&L, UniquePred)` 可给出精确次数时优先采用精确次数（如查找循环未命中出口的 `n`），否则在出口读取表头归纳变量或自建计数器。所有出口块均成功构建区域才原子提交。次数都比 BTC 宽一位，与精确次数的处理相同。
 
 复用的归纳变量：

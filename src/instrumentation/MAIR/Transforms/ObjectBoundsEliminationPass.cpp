@@ -10,6 +10,7 @@
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/IR/ConstantRange.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 
 #include <optional>
@@ -34,15 +35,30 @@ namespace {
 class BoundsProver {
   ScalarEvolution &SE;
   LazyValueInfo &LVI;
+  const DominatorTree *DT;
   Instruction &Context;
   const Loop *ContextLoop;
   bool UsedLVI = false;
+
+  bool canQueryLVI(const Value &V) const {
+    if (!V.getType()->isIntegerTy() || !DT ||
+        !DT->isReachableFromEntry(Context.getParent()))
+      return false;
+    const Function *F = Context.getFunction();
+    if (!F)
+      return false;
+    if (const auto *Arg = dyn_cast<Argument>(&V))
+      return Arg->getParent() == F;
+    if (const auto *I = dyn_cast<Instruction>(&V))
+      return I->getFunction() == F && DT->dominates(I, &Context);
+    return false;
+  }
 
   /// A range of the value of \p U where Context runs: LVI sees the
   /// instruction that defines it and the conditions that lead to Context.
   ConstantRange getLeafRange(const SCEVUnknown &U) {
     Value *V = U.getValue();
-    if (!V->getType()->isIntegerTy())
+    if (!canQueryLVI(*V))
       return ConstantRange::getFull(SE.getTypeSizeInBits(U.getType()));
     // Undef must not count as a value of LVI's choice: the program runs with
     // whatever value it has.
@@ -52,17 +68,18 @@ class BoundsProver {
   /// A range of \p S built from the ranges of its operands down to the values
   /// it is made of, so that LVI's facts about those values reach \p S.
   /// SCEV's own range of each node bounds the result too.
-  ConstantRange getComposedRange(const SCEV *S) {
-    ConstantRange Own = SE.getUnsignedRange(S).intersectWith(
-        SE.getSignedRange(S), ConstantRange::Signed);
+  ConstantRange getComposedRange(const SCEV *S,
+                                 ConstantRange::PreferredRangeType RangePref) {
+    ConstantRange Own =
+        SE.getUnsignedRange(S).intersectWith(SE.getSignedRange(S), RangePref);
     if (S->getType()->isPointerTy())
       return Own;
     unsigned Width = Own.getBitWidth();
     auto Fold = [&](auto Combine) {
       ArrayRef<const SCEV *> Operands = S->operands();
-      ConstantRange Result = getComposedRange(Operands.front());
+      ConstantRange Result = getComposedRange(Operands.front(), RangePref);
       for (const SCEV *Operand : Operands.drop_front())
-        Result = Combine(Result, getComposedRange(Operand));
+        Result = Combine(Result, getComposedRange(Operand, RangePref));
       return Result;
     };
     ConstantRange Composed = ConstantRange::getFull(Width);
@@ -74,15 +91,18 @@ class BoundsProver {
       break;
     case scTruncate:
       Composed =
-          getComposedRange(cast<SCEVCastExpr>(S)->getOperand()).truncate(Width);
+          getComposedRange(cast<SCEVCastExpr>(S)->getOperand(), RangePref)
+              .truncate(Width);
       break;
     case scZeroExtend:
-      Composed = getComposedRange(cast<SCEVCastExpr>(S)->getOperand())
-                     .zeroExtend(Width);
+      Composed =
+          getComposedRange(cast<SCEVCastExpr>(S)->getOperand(), RangePref)
+              .zeroExtend(Width);
       break;
     case scSignExtend:
-      Composed = getComposedRange(cast<SCEVCastExpr>(S)->getOperand())
-                     .signExtend(Width);
+      Composed =
+          getComposedRange(cast<SCEVCastExpr>(S)->getOperand(), RangePref)
+              .signExtend(Width);
       break;
     case scAddExpr:
       Composed = Fold([](const ConstantRange &L, const ConstantRange &R) {
@@ -123,13 +143,13 @@ class BoundsProver {
     default:
       break;
     }
-    return Composed.intersectWith(Own, ConstantRange::Signed);
+    return Composed.intersectWith(Own, RangePref);
   }
 
 public:
-  BoundsProver(ScalarEvolution &SE, LazyValueInfo &LVI, Instruction &Context,
-               const Loop *ContextLoop)
-      : SE(SE), LVI(LVI), Context(Context), ContextLoop(ContextLoop) {}
+  BoundsProver(ScalarEvolution &SE, LazyValueInfo &LVI, const DominatorTree *DT,
+               Instruction &Context, const Loop *ContextLoop)
+      : SE(SE), LVI(LVI), DT(DT), Context(Context), ContextLoop(ContextLoop) {}
 
   /// Whether some bound needed LVI.
   bool usedLVI() const { return UsedLVI; }
@@ -142,6 +162,8 @@ public:
     APInt H = Signed ? Hi.sextOrTrunc(Width) : Hi.zextOrTrunc(Width);
     bool LowOK = false, HighOK = false;
     auto Fits = [&](const ConstantRange &R) {
+      if (R.isEmptySet())
+        return true;
       LowOK |= Signed ? R.getSignedMin().sge(L) : R.getUnsignedMin().uge(L);
       HighOK |= Signed ? R.getSignedMax().sle(H) : R.getUnsignedMax().ule(H);
       return LowOK && HighOK;
@@ -162,7 +184,8 @@ public:
         HighOK || Holds(Signed ? ICmpInst::ICMP_SLE : ICmpInst::ICMP_ULE, H);
     if (LowOK && HighOK)
       return true;
-    if (!Fits(getComposedRange(S)))
+    if (!Fits(getComposedRange(S, Signed ? ConstantRange::Signed
+                                         : ConstantRange::Unsigned)))
       return false;
     UsedLVI = true;
     return true;
@@ -291,6 +314,7 @@ ObjectBoundsEliminationPass::run(MAIRGraph &G, MAIRGraphAnalysisManager &AM) {
   });
   ScalarEvolution &SE = Loops.getSE();
   LazyValueInfo &LVI = Loops.getLVI();
+  const DominatorTree *DT = Loops.getDominatorTree();
 
   unsigned NumEliminated = 0;
   for (ProgramPoint &PP : G) {
@@ -303,7 +327,7 @@ ObjectBoundsEliminationPass::run(MAIRGraph &G, MAIRGraphAnalysisManager &AM) {
           Config.getTrustedObjectSize(*Obs.getBase());
       if (!ObjectSize)
         continue;
-      BoundsProver Prover(SE, LVI, Context, ContextLoop);
+      BoundsProver Prover(SE, LVI, DT, Context, ContextLoop);
       if (!isWithinObject(Obs, *ObjectSize, SE, Prover))
         continue;
       MAIRStatScope::add(Prover.usedLVI() ? MAIRStatField::Lvi

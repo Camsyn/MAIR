@@ -283,4 +283,26 @@ TEST(ObjectBoundsEliminationPass, KeepsAPeriodicRegionThatMayPassTheEnd) {
   EXPECT_EQ(afterCombination("129", "2", Shape::Periodic), 1u);
 }
 
+TEST(ObjectBoundsEliminationPass,
+     UnreachableBlockWithLocalIndexDoesNotCrashLVI) {
+  Fixture Test(R"IR(
+define void @f(ptr %slot) {
+entry:
+  ret void
+
+dead_pred:
+  %idx = load i64, ptr %slot, align 8
+  br label %dead
+
+dead:
+  %p = getelementptr inbounds i8, ptr @T, i64 %idx
+  %v = load i8, ptr %p, align 1
+  ret void
+}
+)IR");
+  MAIRGraph Graph = Test.build();
+  runPassOnGraphTree(ObjectBoundsEliminationPass(), Graph, Test.AM);
+  EXPECT_TRUE(Graph.verify());
+}
+
 } // namespace

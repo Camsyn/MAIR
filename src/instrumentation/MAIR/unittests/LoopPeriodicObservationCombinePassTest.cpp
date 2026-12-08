@@ -1392,4 +1392,47 @@ done:
   }
 }
 
+TEST(LoopPeriodicObservationCombinePass,
+     RejectsSpeculatingInLoopPotentiallyZeroUDivStrideAtZeroTripExit) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define void @in_loop_udiv_stride(ptr %p, i64 %n, i64 %denom) {
+entry:
+  br label %header
+header:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %body, label %exit
+body:
+  %step = udiv i64 16, %denom
+  %off = mul i64 %i, %step
+  %pi = getelementptr i8, ptr %p, i64 %off
+  %v = load i8, ptr %pi, align 1
+  %next = add i64 %i, 1
+  br label %header
+exit:
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("in_loop_udiv_stride");
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
+  MAIRGraphAnalysisManager AM;
+  registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+  // When %n == 0 and %denom == 0, %body never executes, so materializing
+  // `udiv i64 16, %denom` unconditionally at %exit would introduce divide-by-0
+  // UB. LPOC must keep the observation inside the loop.
+  EXPECT_TRUE(
+      runPassOnGraphTree(LoopPeriodicObservationCombinePass(), Graph, AM)
+          .areAllPreserved());
+  EXPECT_EQ(observationCount(Graph, "body"), 1u);
+  EXPECT_EQ(observationCount(Graph, "exit"), 0u);
+  EXPECT_TRUE(Graph.verify());
+}
+
 } // namespace

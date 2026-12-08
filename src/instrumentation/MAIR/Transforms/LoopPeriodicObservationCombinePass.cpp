@@ -297,10 +297,32 @@ public:
       return canConvertExitValue(*AddRec);
     if (const auto *UDiv = dyn_cast<SCEVUDivExpr>(Expr)) {
       Type *ResultType = UDiv->getType();
-      return ResultType->isIntegerTy() &&
-             UDiv->getLHS()->getType() == ResultType &&
-             UDiv->getRHS()->getType() == ResultType &&
-             canConvert(UDiv->getLHS()) && canConvert(UDiv->getRHS());
+      if (!ResultType->isIntegerTy() ||
+          UDiv->getLHS()->getType() != ResultType ||
+          UDiv->getRHS()->getType() != ResultType ||
+          !canConvert(UDiv->getLHS()) || !canConvert(UDiv->getRHS()))
+        return false;
+      ScalarEvolution &SE = Loops.getSE();
+      if (SE.isKnownNonZero(UDiv->getRHS()))
+        return true;
+      const auto *UnknownRHS = dyn_cast<SCEVUnknown>(UDiv->getRHS());
+      const DominatorTree *DT = Loops.getDominatorTree();
+      if (!UnknownRHS || !DT)
+        return false;
+      const Value *Divisor = UnknownRHS->getValue();
+      const Instruction &Anchor = Site.getAnchor();
+      for (const User *Usr : Divisor->users()) {
+        const auto *BO = dyn_cast<BinaryOperator>(Usr);
+        if (!BO || BO->getOperand(1) != Divisor)
+          continue;
+        if ((BO->getOpcode() == Instruction::UDiv ||
+             BO->getOpcode() == Instruction::SDiv ||
+             BO->getOpcode() == Instruction::URem ||
+             BO->getOpcode() == Instruction::SRem) &&
+            DT->dominates(BO, &Anchor))
+          return true;
+      }
+      return false;
     }
     return false;
   }

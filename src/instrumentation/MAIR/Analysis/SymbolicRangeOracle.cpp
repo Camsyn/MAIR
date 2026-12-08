@@ -126,6 +126,9 @@ bool decomposeScaledIndex(
     int64_t &ConstDelta, unsigned Depth = 0) {
   if (Scale == 0)
     return true;
+  if (!V.getType()->isIntegerTy() ||
+      V.getType()->getIntegerBitWidth() > IndexBits)
+    return false;
   if (const auto *CI = dyn_cast<ConstantInt>(&V)) {
     std::optional<int64_t> C = CI->getValue().trySExtValue();
     int64_t Prod = 0, Sum = 0;
@@ -530,18 +533,32 @@ bool proveSCEVNonNegative(ScalarEvolution &SE, const SCEV *S,
                   Term = Mul->getOperand(1);
                 }
           }
-          APInt Quotient = (Need + Factor - 1).udiv(Factor);
-          while (const auto *ZE = dyn_cast<SCEVZeroExtendExpr>(Term))
+          bool PeeledZExt = false;
+          while (const auto *ZE = dyn_cast<SCEVZeroExtendExpr>(Term)) {
             Term = ZE->getOperand();
+            PeeledZExt = true;
+          }
+          unsigned WideBits = SE.getTypeSizeInBits(S->getType());
           unsigned TermBits = SE.getTypeSizeInBits(Term->getType());
-          if (Quotient.getActiveBits() <= TermBits) {
-            const SCEV *Bound = SE.getConstant(Quotient.zextOrTrunc(TermBits));
-            if (SE.isKnownPredicateAt(ICmpInst::ICMP_UGE, Term, Bound, Ctx))
-              return true;
-            if (!Quotient.isNegative() &&
-                !Quotient.zextOrTrunc(TermBits).isSignBitSet() &&
-                SE.isKnownPredicateAt(ICmpInst::ICMP_SGE, Term, Bound, Ctx))
-              return true;
+          if (PeeledZExt && TermBits < WideBits) {
+            unsigned CheckBits = WideBits + TermBits;
+            APInt MaxProd = Factor.zext(CheckBits) *
+                            APInt::getMaxValue(TermBits).zext(CheckBits);
+            APInt MaxSigned =
+                APInt::getSignedMaxValue(WideBits).zext(CheckBits);
+            if (MaxProd.ule(MaxSigned)) {
+              APInt Quotient =
+                  Need.udiv(Factor) + (Need.urem(Factor).isZero() ? 0 : 1);
+              if (Quotient.getActiveBits() <= TermBits) {
+                const SCEV *Bound =
+                    SE.getConstant(Quotient.zextOrTrunc(TermBits));
+                if (SE.isKnownPredicateAt(ICmpInst::ICMP_UGE, Term, Bound, Ctx))
+                  return true;
+                if (!Quotient.zextOrTrunc(TermBits).isSignBitSet() &&
+                    SE.isKnownPredicateAt(ICmpInst::ICMP_SGE, Term, Bound, Ctx))
+                  return true;
+              }
+            }
           }
         }
       }
@@ -594,6 +611,8 @@ struct DualConstraintContext {
   ConstraintSystem SignedCS;
   DenseMap<const Value *, unsigned> UnsignedVars;
   DenseMap<const Value *, unsigned> SignedVars;
+  unsigned NumCSUnsignedVars = 0;
+  unsigned NumCSSignedVars = 0;
   const DataLayout &DL;
   AssumptionCache *AC = nullptr;
   const DominatorTree *DT = nullptr;
@@ -627,22 +646,34 @@ struct DualConstraintContext {
     return Row;
   }
 
-  static bool impliesLeZero(const ConstraintSystem &CS, unsigned TotalVars,
+  static bool addTrimmedRow(ConstraintSystem &CS, unsigned &NumCSVars,
+                            SmallVector<int64_t, 8> Row) {
+    while (Row.size() > 1 && Row.back() == 0)
+      Row.pop_back();
+    if (Row.size() <= 1 || CS.size() >= 250)
+      return false;
+    if (!CS.addVariableRowFill(Row))
+      return false;
+    NumCSVars = std::max<unsigned>(NumCSVars, Row.size() - 1);
+    return true;
+  }
+
+  static bool impliesLeZero(const ConstraintSystem &CS, unsigned NumCSVars,
                             const LinearMapExpr &Expr) {
     if (Expr.Vars.empty())
       return Expr.Const <= 0;
-    if (CS.size() == 0)
+    if (CS.size() == 0 || NumCSVars == 0)
       return false;
-    auto Row = makeLeZeroRow(Expr, TotalVars);
+    auto Row = makeLeZeroRow(Expr, NumCSVars);
     return Row && CS.isConditionImplied(*Row);
   }
 
-  static void addLeZeroFact(ConstraintSystem &CS, unsigned TotalVars,
-                            const LinearMapExpr &Expr) {
+  static void addLeZeroFact(ConstraintSystem &CS, unsigned &NumCSVars,
+                            unsigned TotalVars, const LinearMapExpr &Expr) {
     if (Expr.Vars.empty() || CS.size() >= 250)
       return;
     if (auto Row = makeLeZeroRow(Expr, TotalVars))
-      CS.addVariableRowFill(*Row);
+      addTrimmedRow(CS, NumCSVars, std::move(*Row));
   }
 
   unsigned getOrCreateVar(const Value &V, bool IsSigned) {
@@ -652,12 +683,13 @@ struct DualConstraintContext {
       return It->second;
     unsigned Id = It->second;
     ConstraintSystem &CS = IsSigned ? SignedCS : UnsignedCS;
+    unsigned &NumCSVars = IsSigned ? NumCSSignedVars : NumCSUnsignedVars;
 
     auto AddVarBound = [&](int64_t Coeff, int64_t Bound) {
       SmallVector<int64_t, 8> Row(Id + 1, 0);
       Row[0] = Bound;
       Row[Id] = Coeff;
-      CS.addVariableRowFill(Row);
+      addTrimmedRow(CS, NumCSVars, std::move(Row));
     };
 
     // Seed natural bitwidth, KnownBits, and shared LVI bounds for the leaf.
@@ -709,7 +741,7 @@ struct DualConstraintContext {
       return false;
     LinearMapExpr NegV;
     NegV.Vars.push_back({It->second, -1});
-    return impliesLeZero(SignedCS, SignedVars.size(), NegV);
+    return impliesLeZero(SignedCS, NumCSSignedVars, NegV);
   }
 
   std::optional<LinearMapExpr> decomposeValue(const Value &V, bool IsSigned,
@@ -771,7 +803,7 @@ struct DualConstraintContext {
                     // Check C - LX <= 0  <==>  LX >= C.
                     LinearMapExpr Need{C, {}};
                     if (Need.addScaled(*LX, -1) &&
-                        impliesLeZero(UnsignedCS, UnsignedVars.size(), Need)) {
+                        impliesLeZero(UnsignedCS, NumCSUnsignedVars, Need)) {
                       int64_t NextC = 0;
                       if (!SubOverflow(LX->Const, C, NextC)) {
                         LX->Const = NextC;
@@ -791,7 +823,7 @@ struct DualConstraintContext {
             if (LA && LB) {
               LinearMapExpr Need = *LB;
               if (Need.addScaled(*LA, -1) &&
-                  impliesLeZero(UnsignedCS, UnsignedVars.size(), Need) &&
+                  impliesLeZero(UnsignedCS, NumCSUnsignedVars, Need) &&
                   LA->addScaled(*LB, -1))
                 return LA;
             }
@@ -886,8 +918,9 @@ struct DualConstraintContext {
           return;
       }
       auto &CS = IsSigned ? SignedCS : UnsignedCS;
+      unsigned &NumCSVars = IsSigned ? NumCSSignedVars : NumCSUnsignedVars;
       unsigned NVars = IsSigned ? SignedVars.size() : UnsignedVars.size();
-      addLeZeroFact(CS, NVars, Diff);
+      addLeZeroFact(CS, NumCSVars, NVars, Diff);
     };
 
     switch (Pred) {
@@ -1171,7 +1204,7 @@ struct DualConstraintContext {
               continue;
             LinearMapExpr Need{C, {}};
             if (Need.addScaled(*Sub, -1) &&
-                impliesLeZero(UnsignedCS, UnsignedVars.size(), Need)) {
+                impliesLeZero(UnsignedCS, NumCSUnsignedVars, Need)) {
               int64_t NextC = 0;
               if (!SubOverflow(Sub->Const, C, NextC)) {
                 Sub->Const = NextC;
@@ -1208,11 +1241,6 @@ struct DualConstraintContext {
   }
 };
 
-uint64_t hashRelationQuery(const Observation &A, const Observation &B,
-                           const BasicBlock *CtxBB) {
-  return llvm::hash_combine(&A, &B, CtxBB);
-}
-
 } // namespace
 
 bool isSymbolicSolverEnabled() { return ClSymbolicSolver; }
@@ -1241,6 +1269,12 @@ void SymbolicRangeOracle::invalidate(const Observation &Obs) {
     auto Next = std::next(It);
     if (It->first.first == &Obs)
       LVIBoundsCache.erase(It);
+    It = Next;
+  }
+  for (auto It = RelationMemo.begin(); It != RelationMemo.end();) {
+    auto Next = std::next(It);
+    if (It->first.first.first == &Obs || It->first.first.second == &Obs)
+      RelationMemo.erase(It);
     It = Next;
   }
 }
@@ -1476,6 +1510,14 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
             !AddOverflow(CachedR.StartDelta, MaxScaled, Mid) &&
             !AddOverflow(Mid, static_cast<int64_t>(CachedR.getConstSize()),
                          Hi)) {
+          const unsigned IndexBits =
+              DL->getIndexTypeSizeInBits(CachedR.Base->getType());
+          if (IndexBits < 64) {
+            const int64_t MinPtrOff = -(int64_t(1) << (IndexBits - 1));
+            const int64_t MaxPtrOff = (int64_t(1) << (IndexBits - 1)) - 1;
+            if (Lo < MinPtrOff || Hi > MaxPtrOff + 1)
+              return std::nullopt;
+          }
           CachedR.HasOuterBounds = true;
           CachedR.OuterLo = Lo;
           CachedR.OuterHi = Hi;
@@ -1626,7 +1668,7 @@ DualConstraintContext &getOrBuildDomConstraints(
       if (!AssumeVH)
         continue;
       if (const auto *Assume = dyn_cast<AssumeInst>(AssumeVH))
-        if (DT->dominates(Assume->getParent(), &CtxBB))
+        if (isValidAssumeForContext(Assume, EntryCtx, DT))
           Slot->addConditionFacts(*Assume->getArgOperand(0), /*IsTrue=*/true);
     }
   }
@@ -1704,7 +1746,7 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
                     HighCheck.Const))
       continue;
     const ConstraintSystem &CS = IsSigned ? DCC.SignedCS : DCC.UnsignedCS;
-    unsigned NVars = IsSigned ? DCC.SignedVars.size() : DCC.UnsignedVars.size();
+    unsigned NVars = IsSigned ? DCC.NumCSSignedVars : DCC.NumCSUnsignedVars;
     if (DualConstraintContext::impliesLeZero(CS, NVars, LowCheck) &&
         DualConstraintContext::impliesLeZero(CS, NVars, HighCheck))
       return true;
@@ -1771,7 +1813,7 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
     return RangeRelation::Unknown;
 
   const BasicBlock *CtxBB = Ctx ? Ctx->getParent() : nullptr;
-  uint64_t MemoKey = hashRelationQuery(A, B, CtxBB);
+  RelationMemoKey MemoKey{{&A, &B}, Ctx};
   auto MemoIt = RelationMemo.find(MemoKey);
   if (MemoIt != RelationMemo.end())
     return MemoIt->second;
@@ -1873,8 +1915,7 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
           continue;
 
         const ConstraintSystem &CS = IsSigned ? DCC.SignedCS : DCC.UnsignedCS;
-        unsigned NVars =
-            IsSigned ? DCC.SignedVars.size() : DCC.UnsignedVars.size();
+        unsigned NVars = IsSigned ? DCC.NumCSSignedVars : DCC.NumCSUnsignedVars;
         auto ImpliesLe = [&](const LinearMapExpr &L, const LinearMapExpr &R) {
           LinearMapExpr Diff = L;
           return Diff.addScaled(R, -1) &&

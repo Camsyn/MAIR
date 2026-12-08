@@ -170,7 +170,10 @@ private:
 
   struct DomConstraintCacheEntry;
   std::unique_ptr<DomConstraintCacheEntry> DomCache;
-  llvm::DenseMap<uint64_t, RangeRelation> RelationMemo;
+  using RelationMemoKey =
+      std::pair<std::pair<const Observation *, const Observation *>,
+                const llvm::Instruction *>;
+  llvm::DenseMap<RelationMemoKey, RangeRelation> RelationMemo;
 
   struct SinglePositiveTerm {
     const llvm::Value *Val = nullptr;

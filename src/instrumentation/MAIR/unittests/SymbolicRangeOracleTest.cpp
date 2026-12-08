@@ -1,4 +1,5 @@
 #include "MAIR/Analysis/SymbolicRangeOracle.h"
+#include "MAIR/Analysis/LoopAnalysis.h"
 #include "MAIR/Transforms/LocationMergePass.h"
 #include "MAIR/Transforms/LoopPeriodicObservationCombinePass.h"
 #include "MAIR/Transforms/RedundantObservationEliminationPass.h"
@@ -621,6 +622,224 @@ exit:
   // %p[%idx] is eliminated!).
   EXPECT_EQ(RunROE("range_metadata_covered"), 2u);
   EXPECT_EQ(RunROE("postdom_local_index_does_not_crash"), 3u);
+}
+
+TEST(SymbolicRangeOracleTest,
+     IntraROEPreservesAccessesBeforePinnedSymbolicMemset) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+
+define i8 @pre_symbolic_offset_memset(ptr %p, i64 %off) {
+entry:
+  %q = getelementptr inbounds i8, ptr %p, i64 %off
+  %v = load i8, ptr %q, align 1
+  call void @llvm.memset.p0.i64(ptr %q, i8 0, i64 16, i1 false)
+  ret i8 %v
+}
+
+define i8 @pre_symbolic_len_memset(ptr %p, i64 %len) {
+entry:
+  %ok = icmp uge i64 %len, 16
+  br i1 %ok, label %body, label %exit
+body:
+  %v = load i8, ptr %p, align 1
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 %len, i1 false)
+  ret i8 %v
+exit:
+  ret i8 0
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  ScopedSymbolicSolver EnableSolver(true);
+
+  for (llvm::StringRef Name :
+       {"pre_symbolic_offset_memset", "pre_symbolic_len_memset"}) {
+    llvm::Function &F = *M->getFunction(Name);
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    MAIRGraphAnalysisManager AM;
+    MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+    runPassOnGraphTree(SimplifyGraphPass(), Graph, AM);
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    EXPECT_EQ(totalObservations(Graph), 2u) << "Failed on " << Name.str();
+    EXPECT_TRUE(Graph.verify());
+  }
+}
+
+TEST(SymbolicRangeOracleTest,
+     SolverSoundnessRejectsUnconstrainedSignedAndNegativeNonZExtAndLateAssume) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+declare void @llvm.assume(i1 noundef)
+declare void @may_exit_if_bad(i64)
+
+; Bug 1: SignedCS non-empty from %x <=s 10, while %y is completely unbounded.
+define i32 @unbounded_signed_var_with_other_signed_branch(ptr %p, i64 %x, i64 %y) {
+entry:
+  %guard = icmp sle i64 %x, 10
+  br i1 %guard, label %then, label %exit
+then:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %q = getelementptr inbounds i8, ptr %p, i64 %y
+  %v = load i32, ptr %q, align 4
+  ret i32 %v
+exit:
+  ret i32 0
+}
+
+; Bug 2: %off != 0 && %off <=s 50 allows %off = -8 (OOB for [1, 101)).
+define i32 @negative_signed_offset_not_zext(ptr %p, i64 %off) {
+entry:
+  %nz = icmp ne i64 %off, 0
+  %hi = icmp sle i64 %off, 50
+  %ok = and i1 %nz, %hi
+  br i1 %ok, label %then, label %exit
+then:
+  %base1 = getelementptr inbounds i8, ptr %p, i64 1
+  call void @llvm.memset.p0.i64(ptr %base1, i8 0, i64 100, i1 false)
+  %q = getelementptr i8, ptr %p, i64 %off
+  %v = load i32, ptr %q, align 4
+  ret i32 %v
+exit:
+  ret i32 0
+}
+
+; Bug 3: @llvm.assume in the same block AFTER a call that may not return must
+; not cover an earlier memory access before the call.
+define i32 @same_block_assume_after_may_exit(ptr %p, i64 %idx) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %q = getelementptr inbounds nuw i32, ptr %p, i64 %idx
+  %v = load i32, ptr %q, align 4
+  call void @may_exit_if_bad(i64 %idx)
+  %ok = icmp ult i64 %idx, 16
+  call void @llvm.assume(i1 %ok)
+  ret i32 %v
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  ScopedSymbolicSolver EnableSolver(true);
+
+  for (llvm::StringRef Name : {"unbounded_signed_var_with_other_signed_branch",
+                               "negative_signed_offset_not_zext",
+                               "same_block_assume_after_may_exit"}) {
+    llvm::Function &F = *M->getFunction(Name);
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    MAIRGraphAnalysisManager AM;
+    MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    EXPECT_EQ(totalObservations(Graph), 2u)
+        << "Unsoundly eliminated in " << Name.str();
+    EXPECT_TRUE(Graph.verify());
+  }
+}
+
+TEST(SymbolicRangeOracleTest,
+     RejectsTruncating64BitGEPIndexOn32BitAddressSpaceAndClearsRelationMemo) {
+  {
+    llvm::LLVMContext Ctx;
+    auto M = parseModule(R"IR(
+target datalayout = "e-p:32:32-i64:64"
+declare void @llvm.memset.p0.i32(ptr, i8, i32, i1 immarg)
+
+define i8 @truncating_i64_index_on_p32(ptr %p, i64 %raw) {
+entry:
+  ; 0x80000000 is non-negative in i64, but truncates to -2147483648 in 32-bit GEP!
+  %masked = and i64 %raw, 2147483648
+  %q = getelementptr i8, ptr %p, i64 %masked
+  %v = load i8, ptr %q, align 1
+  ret i8 %v
+}
+)IR",
+                         Ctx);
+    ASSERT_TRUE(M);
+    llvm::Function &F = *M->getFunction("truncating_i64_index_on_p32");
+    MAIRGraph Graph =
+        buildGraph(F, MAIROptimizationConfig::forAddressSanitizer());
+    SymbolicRangeOracle Oracle(Graph);
+    const Observation *Obs = nullptr;
+    for (const ProgramPoint &PP : Graph)
+      if (!PP.empty()) {
+        Obs = &*PP.begin();
+        break;
+      }
+    ASSERT_NE(Obs, nullptr);
+    EXPECT_FALSE(Oracle.getFastOuterBounds(*Obs).has_value());
+  }
+
+  {
+    llvm::LLVMContext Ctx;
+    auto M = parseModule(R"IR(
+define void @memo_invalidation(ptr %p, i64 %n, i64 %m) {
+entry:
+  %lo = icmp uge i64 %n, 8
+  %hi = icmp ule i64 %n, 64
+  %m_ok = icmp eq i64 %m, 4
+  %ok1 = and i1 %lo, %hi
+  %ok = and i1 %ok1, %m_ok
+  br i1 %ok, label %body, label %exit
+body:
+  %n4 = add nuw i64 %n, 4
+  %p4 = getelementptr inbounds nuw i8, ptr %p, i64 %n
+  store i32 1, ptr %p, align 4
+  store i32 2, ptr %p4, align 4
+  ret void
+exit:
+  ret void
+}
+)IR",
+                         Ctx);
+    ASSERT_TRUE(M);
+    ScopedSymbolicSolver EnableSolver(true);
+    llvm::Function &F = *M->getFunction("memo_invalidation");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    MAIRGraphAnalysisManager AM;
+    MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+    runPassOnGraphTree(SimplifyGraphPass(), Graph, AM);
+
+    ProgramPoint *BodyPP = nullptr;
+    for (ProgramPoint &PP : Graph)
+      if (!PP.empty() && PP.getBasicBlock() &&
+          PP.getBasicBlock()->getName() == "body")
+        BodyPP = &PP;
+    ASSERT_NE(BodyPP, nullptr);
+    ASSERT_EQ(BodyPP->size(), 2u);
+    Observation &First = *BodyPP->begin();
+    Observation &Second = *std::next(BodyPP->begin());
+    const llvm::Instruction *CtxI = &BodyPP->getAnchor();
+
+    // Give First a symbolic size %m (== 4) via mergeContiguous so relate(First,
+    // Second) enters RelationMemo and caches Unknown.
+    AbstractAccess NarrowSym(F.getArg(0), AbstractValue::constant(0),
+                             AbstractValue::symbol(*F.getArg(2)),
+                             llvm::Align(4));
+    ProgramPoint &Scratch = Graph.createProgramPoint(BodyPP->getSite());
+    Observation &Dummy1 = Scratch.addObservation(
+        Observation(const_cast<llvm::Instruction *>(First.getInstruction()),
+                    MemoryRegion(NarrowSym), AccessKind::Write));
+    Graph.getOptimizationConfig().initializeObservation(Dummy1);
+    ASSERT_TRUE(First.mergeContiguous(Dummy1, NarrowSym));
+
+    SymbolicRangeOracle Oracle(Graph, getOptionalSE(Graph, AM),
+                               getOptionalAC(Graph, AM),
+                               getOptionalLVI(Graph, AM));
+    EXPECT_EQ(Oracle.relate(First, Second, CtxI), RangeRelation::Unknown);
+
+    // Mutate First in-place to symbolic [0, %n + 4) (which contains [%n,
+    // %n+4)!) and invalidate First. Stale RelationMemo would return Unknown!
+    const llvm::Value &N4 = BodyPP->getBasicBlock()->front();
+    AbstractAccess WideSym(F.getArg(0), AbstractValue::constant(0),
+                           AbstractValue::symbol(N4), llvm::Align(4));
+    ASSERT_TRUE(First.mergeContiguous(Dummy1, WideSym));
+    Oracle.invalidate(First);
+    EXPECT_EQ(Oracle.relate(First, Second, CtxI), RangeRelation::AContainsB);
+  }
 }
 
 } // namespace

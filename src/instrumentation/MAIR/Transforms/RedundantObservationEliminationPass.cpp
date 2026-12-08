@@ -213,7 +213,8 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
             if (Anchored[W].End < Anchored[T].End)
               continue;
             Observation &Wit = *Anchored[W].Obs;
-            if (Deleted.contains(&Wit) || !CoversPair(Wit, Target))
+            if (Deleted.contains(&Wit) || !Wit.isDeletable() ||
+                !CoversPair(Wit, Target))
               continue;
             Deleted.insert(&Target);
             Witnesses.insert(&Wit);
@@ -237,7 +238,8 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
       continue;
     unsigned Probes = 0;
     for (Observation &Witness : Run) {
-      if (&Witness == &Target || Deleted.contains(&Witness))
+      if (&Witness == &Target || Deleted.contains(&Witness) ||
+          !Witness.isDeletable())
         continue;
       if (++Probes > MaxProbes && Oracle)
         break;
@@ -342,7 +344,8 @@ void eliminateCrossGroupIntra(
   // guarded loop exit, or negative-offset constant range covering [0, k)).
   SmallPtrSet<const Observation *, 8> DeletedConcrete;
   for (Observation *Witness : SurvivingSymbolic) {
-    if (DeletedSymbolic.contains(Witness) || !Witness->isContiguous())
+    if (DeletedSymbolic.contains(Witness) || !Witness->isDeletable() ||
+        !Witness->isContiguous())
       continue;
     if (!Oracle.isSolverEnabled()) {
       const SymbolicRange &RW = Oracle.getRange(*Witness);

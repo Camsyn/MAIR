@@ -234,7 +234,8 @@ bool mergeMixedContiguousRun(ProgramPoint &PP, ObservationIterator Begin,
         }
         Anchored[CurIdx].End =
             std::max(Anchored[CurIdx].End, Anchored[NextIdx].End);
-        Oracle->invalidate(*Anchored[CurIdx].It);
+        Oracle->updateMergedConstEnd(*Anchored[CurIdx].It,
+                                     Anchored[CurIdx].End);
         Oracle->invalidate(*Anchored[NextIdx].It);
         eraseMergedObservation(PP, Anchored[NextIdx].It);
         Changed = true;

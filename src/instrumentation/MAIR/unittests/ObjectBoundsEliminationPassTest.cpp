@@ -305,4 +305,48 @@ dead:
   EXPECT_TRUE(Graph.verify());
 }
 
+TEST(ObjectBoundsEliminationPass,
+     EliminatesEdgeSiteObservationUsingEdgeConditionViaLVI) {
+  Fixture Test(R"IR(
+define i8 @f(i64 noundef %idx, i1 %other) {
+entry:
+  br i1 %other, label %join, label %check
+check:
+  %ok = icmp ult i64 %idx, 200
+  br i1 %ok, label %join, label %oob
+oob:
+  ret i8 0
+join:
+  ret i8 1
+}
+)IR");
+  MAIRGraph Graph = Test.build();
+  llvm::Function &F = *Test.M->getFunction("f");
+  const llvm::BasicBlock *CheckBB = nullptr, *JoinBB = nullptr;
+  for (const llvm::BasicBlock &BB : F) {
+    if (BB.getName() == "check")
+      CheckBB = &BB;
+    else if (BB.getName() == "join")
+      JoinBB = &BB;
+  }
+  ASSERT_NE(CheckBB, nullptr);
+  ASSERT_NE(JoinBB, nullptr);
+
+  ProgramPoint &EdgePP =
+      Graph.createProgramPoint(ProgramPointSite::edge(*CheckBB, *JoinBB));
+  AbstractAccess Acc(Test.M->getNamedGlobal("T"),
+                     AbstractValue::symbol(*F.getArg(0)),
+                     AbstractValue::constant(1), llvm::Align(1));
+  Observation &Obs = EdgePP.addObservation(
+      Observation(const_cast<llvm::Instruction *>(CheckBB->getTerminator()),
+                  MemoryRegion(Acc), AccessKind::Read));
+  Graph.getOptimizationConfig().initializeObservation(Obs);
+  ASSERT_EQ(totalObservations(Graph), 1u);
+
+  EXPECT_FALSE(runPassOnGraphTree(ObjectBoundsEliminationPass(), Graph, Test.AM)
+                   .areAllPreserved());
+  EXPECT_EQ(totalObservations(Graph), 0u);
+  EXPECT_TRUE(Graph.verify());
+}
+
 } // namespace

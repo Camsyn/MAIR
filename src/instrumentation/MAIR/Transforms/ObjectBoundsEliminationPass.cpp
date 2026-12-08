@@ -3,12 +3,14 @@
 #include "MAIR/Analysis/MAIRStatAnalysis.h"
 #include "MAIR/MAIRStatLog.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
@@ -28,6 +30,9 @@ namespace mair {
 
 namespace {
 
+using LoopGuardsMap =
+    SmallDenseMap<const Loop *, ScalarEvolution::LoopGuards, 4>;
+
 /// Proves bounds of integer SCEVs where a program point runs. SCEV comes
 /// first: its ranges, those under the guards of the loop around the point,
 /// and the conditions that dominate the point. Shared FAM-cached LVI comes
@@ -35,10 +40,27 @@ namespace {
 class BoundsProver {
   ScalarEvolution &SE;
   LazyValueInfo &LVI;
+  AssumptionCache *AC;
   const DominatorTree *DT;
+  const ProgramPointSite &Site;
   Instruction &Context;
   const Loop *ContextLoop;
+  LoopGuardsMap &GuardsCache;
+  SmallDenseMap<const SCEV *, ConstantRange, 16> ComposedSignedCache;
+  SmallDenseMap<const SCEV *, ConstantRange, 16> ComposedUnsignedCache;
   bool UsedLVI = false;
+
+  const SCEV *applyCachedLoopGuards(const SCEV *S) {
+    if (!ContextLoop)
+      return S;
+    auto It = GuardsCache.find(ContextLoop);
+    if (It == GuardsCache.end())
+      It = GuardsCache
+               .try_emplace(ContextLoop, ScalarEvolution::LoopGuards::collect(
+                                             ContextLoop, SE))
+               .first;
+    return SE.applyLoopGuards(S, It->second);
+  }
 
   bool canQueryLVI(const Value &V) const {
     if (!V.getType()->isIntegerTy() || !DT ||
@@ -60,6 +82,11 @@ class BoundsProver {
     Value *V = U.getValue();
     if (!canQueryLVI(*V))
       return ConstantRange::getFull(SE.getTypeSizeInBits(U.getType()));
+    if (Site.isEdge() && isGuaranteedNotToBeUndef(V, AC, &Context, DT)) {
+      return LVI.getConstantRangeOnEdge(
+          V, const_cast<BasicBlock *>(Site.getEdgeFrom()),
+          const_cast<BasicBlock *>(Site.getEdgeTo()), &Context);
+    }
     // Undef must not count as a value of LVI's choice: the program runs with
     // whatever value it has.
     return LVI.getConstantRange(V, &Context, /*UndefAllowed=*/false);
@@ -67,13 +94,18 @@ class BoundsProver {
 
   /// A range of \p S built from the ranges of its operands down to the values
   /// it is made of, so that LVI's facts about those values reach \p S.
-  /// SCEV's own range of each node bounds the result too.
+  /// Memoized per SCEV DAG node so shared subexpressions are evaluated once.
   ConstantRange getComposedRange(const SCEV *S,
                                  ConstantRange::PreferredRangeType RangePref) {
+    auto &Memo = RangePref == ConstantRange::Signed ? ComposedSignedCache
+                                                    : ComposedUnsignedCache;
+    if (auto It = Memo.find(S); It != Memo.end())
+      return It->second;
+
     ConstantRange Own =
         SE.getUnsignedRange(S).intersectWith(SE.getSignedRange(S), RangePref);
     if (S->getType()->isPointerTy())
-      return Own;
+      return Memo.try_emplace(S, Own).first->second;
     unsigned Width = Own.getBitWidth();
     auto Fold = [&](auto Combine) {
       ArrayRef<const SCEV *> Operands = S->operands();
@@ -143,13 +175,20 @@ class BoundsProver {
     default:
       break;
     }
-    return Composed.intersectWith(Own, RangePref);
+    ConstantRange Final = Composed.intersectWith(Own, RangePref);
+    Memo.try_emplace(S, Final);
+    return Final;
   }
 
 public:
-  BoundsProver(ScalarEvolution &SE, LazyValueInfo &LVI, const DominatorTree *DT,
-               Instruction &Context, const Loop *ContextLoop)
-      : SE(SE), LVI(LVI), DT(DT), Context(Context), ContextLoop(ContextLoop) {}
+  BoundsProver(ScalarEvolution &SE, LazyValueInfo &LVI, AssumptionCache *AC,
+               const DominatorTree *DT, const ProgramPointSite &Site,
+               Instruction &Context, const Loop *ContextLoop,
+               LoopGuardsMap &GuardsCache)
+      : SE(SE), LVI(LVI), AC(AC), DT(DT), Site(Site), Context(Context),
+        ContextLoop(ContextLoop), GuardsCache(GuardsCache) {}
+
+  void resetUsedLVI() { UsedLVI = false; }
 
   /// Whether some bound needed LVI.
   bool usedLVI() const { return UsedLVI; }
@@ -174,7 +213,7 @@ public:
 
     if (Fits(RangeOf(S)))
       return true;
-    if (ContextLoop && Fits(RangeOf(SE.applyLoopGuards(S, ContextLoop))))
+    if (ContextLoop && Fits(RangeOf(applyCachedLoopGuards(S))))
       return true;
     auto Holds = [&](ICmpInst::Predicate P, const APInt &C) {
       return SE.isKnownPredicateAt(P, S, SE.getConstant(C), &Context);
@@ -314,12 +353,18 @@ ObjectBoundsEliminationPass::run(MAIRGraph &G, MAIRGraphAnalysisManager &AM) {
   });
   ScalarEvolution &SE = Loops.getSE();
   LazyValueInfo &LVI = Loops.getLVI();
+  AssumptionCache *AC = &Loops.getAssumptionCache();
   const DominatorTree *DT = Loops.getDominatorTree();
+  LoopGuardsMap GuardsCache;
 
   unsigned NumEliminated = 0;
   for (ProgramPoint &PP : G) {
+    if (PP.empty())
+      continue;
     Instruction &Context = const_cast<Instruction &>(PP.getAnchor());
     const Loop *ContextLoop = G.getLoopInfo().getLoopFor(Context.getParent());
+    BoundsProver Prover(SE, LVI, AC, DT, PP.getSite(), Context, ContextLoop,
+                        GuardsCache);
     for (Observation &Obs : make_early_inc_range(PP)) {
       if (!Obs.isDeletable() || !Obs.getBase())
         continue;
@@ -327,7 +372,7 @@ ObjectBoundsEliminationPass::run(MAIRGraph &G, MAIRGraphAnalysisManager &AM) {
           Config.getTrustedObjectSize(*Obs.getBase());
       if (!ObjectSize)
         continue;
-      BoundsProver Prover(SE, LVI, DT, Context, ContextLoop);
+      Prover.resetUsedLVI();
       if (!isWithinObject(Obs, *ObjectSize, SE, Prover))
         continue;
       MAIRStatScope::add(Prover.usedLVI() ? MAIRStatField::Lvi

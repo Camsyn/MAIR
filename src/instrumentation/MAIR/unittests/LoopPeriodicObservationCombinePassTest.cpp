@@ -1435,4 +1435,64 @@ exit:
   EXPECT_TRUE(Graph.verify());
 }
 
+TEST(LoopPeriodicObservationCombinePass,
+     ConvertsSequentialUMinExactCountAndDeduplicatesEqualDynamicExitRanges) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+define i32 @umin_seq_and_dedup(ptr %a, i64 noundef %n, i64 noundef %m) {
+entry:
+  %n_pos = icmp ugt i64 %n, 0
+  %m_pos = icmp ugt i64 %m, 0
+  %go = and i1 %n_pos, %m_pos
+  br i1 %go, label %header, label %done
+header:
+  %i = phi i64 [ 0, %entry ], [ %next, %header ]
+  %pa = getelementptr inbounds i32, ptr %a, i64 %i
+  %v1 = load i32, ptr %pa, align 4
+  %v2 = load i32, ptr %pa, align 4
+  %next = add nuw i64 %i, 1
+  %c1 = icmp ult i64 %next, %n
+  %c2 = icmp ult i64 %next, %m
+  %more = select i1 %c1, i1 %c2, i1 false
+  br i1 %more, label %header, label %exit
+exit:
+  %sum = add i32 %v1, %v2
+  ret i32 %sum
+done:
+  ret i32 0
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+  llvm::Function &F = *M->getFunction("umin_seq_and_dedup");
+  llvm::PassInstrumentationCallbacks PIC;
+  llvm::FunctionAnalysisManager FAM;
+  registerLoopAnalyses(FAM, PIC);
+  MAIRGraph Graph = createGraphWithFunctionAnalyses(F, FAM);
+  MAIRGraphAnalysisManager AM;
+  registerMAIRGraphAnalyses(AM, &PIC, &FAM);
+
+  EXPECT_FALSE(runPassOnGraphTree(LoopPeriodicObservationCombinePass(
+                                      /*MergeEquivalentObservations=*/true),
+                                  Graph, AM)
+                   .areAllPreserved());
+  EXPECT_EQ(observationCount(Graph, "header"), 0u);
+  // Both %v1 and %v2 summarize to identical [a, 4 * umin(n, m)) at %exit and
+  // should deduplicate to 1 observation without a synthetic backedge counter!
+  ASSERT_EQ(observationCount(Graph, "exit"), 1u);
+  for (const ProgramPoint &PP : testProgramPoints(Graph)) {
+    if (!PP.getBasicBlock() || PP.getBasicBlock()->getName() != "exit" ||
+        PP.empty())
+      continue;
+    const AbstractAccess *Range = PP.begin()->getContiguousRegion();
+    ASSERT_NE(Range, nullptr);
+    ASSERT_TRUE(Range->hasSizeExpr());
+    std::string Printed;
+    llvm::raw_string_ostream OS(Printed);
+    Range->getSizeExpr().print(OS);
+    EXPECT_EQ(Printed.find("backedges("), std::string::npos) << Printed;
+  }
+  EXPECT_TRUE(Graph.verify());
+}
+
 } // namespace

@@ -502,14 +502,36 @@ bool canQueryLVIAt(const MAIRGraph &Graph, const Value &V,
   return false;
 }
 
+using LoopGuardsMap =
+    SmallDenseMap<const Loop *, ScalarEvolution::LoopGuards, 4>;
+
+const SCEV *applyCachedLoopGuards(ScalarEvolution &SE, const SCEV *S,
+                                  const Loop *ContextLoop,
+                                  LoopGuardsMap *GuardsCache) {
+  if (!ContextLoop)
+    return S;
+  if (!GuardsCache)
+    return SE.applyLoopGuards(S, ContextLoop);
+  auto It = GuardsCache->find(ContextLoop);
+  if (It == GuardsCache->end())
+    It =
+        GuardsCache
+            ->try_emplace(ContextLoop,
+                          ScalarEvolution::LoopGuards::collect(ContextLoop, SE))
+            .first;
+  return SE.applyLoopGuards(S, It->second);
+}
+
 /// Try proving S >=s 0 via SCEV range, loop guards, and dominating predicates
 /// (including K * zext(X) >= C constant-division peeling).
 bool proveSCEVNonNegative(ScalarEvolution &SE, const SCEV *S,
-                          const Instruction *Ctx, const Loop *ContextLoop) {
+                          const Instruction *Ctx, const Loop *ContextLoop,
+                          LoopGuardsMap *GuardsCache = nullptr) {
   if (SE.getSignedRangeMin(S).isNonNegative())
     return true;
-  if (ContextLoop &&
-      SE.getSignedRangeMin(SE.applyLoopGuards(S, ContextLoop)).isNonNegative())
+  if (ContextLoop && SE.getSignedRangeMin(applyCachedLoopGuards(
+                                              SE, S, ContextLoop, GuardsCache))
+                         .isNonNegative())
     return true;
   if (!Ctx)
     return false;
@@ -692,36 +714,32 @@ struct DualConstraintContext {
       addTrimmedRow(CS, NumCSVars, std::move(Row));
     };
 
-    // Seed natural bitwidth, KnownBits, and shared LVI bounds for the leaf.
-    KnownBits Known = computeKnownBits(&V, DL, AC, nullptr, DT);
+    // Seed natural bitwidth, local ConstantRange/KnownBits, and shared LVI
+    // bounds for the leaf (with CtxI so AC and DT context are active).
+    SimplifyQuery SQ(DL, DT, AC, CtxI);
+    ConstantRange LocalCR =
+        computeConstantRangeIncludingKnownBits(&V, IsSigned, SQ);
     ConstantRange LVIRange(V.getType()->getIntegerBitWidth(), /*full=*/true);
     if (LVI && CtxI && OwnerGraph && canQueryLVIAt(*OwnerGraph, V, *CtxI))
       LVIRange = LVI->getConstantRange(const_cast<Value *>(&V),
                                        const_cast<Instruction *>(CtxI),
                                        /*UndefAllowed=*/false);
-    const bool HasLVI = !LVIRange.isEmptySet() && !LVIRange.isFullSet();
+    ConstantRange Combined = LocalCR;
+    if (!LVIRange.isEmptySet() && !LVIRange.isFullSet())
+      Combined = Combined.intersectWith(
+          LVIRange, IsSigned ? ConstantRange::Signed : ConstantRange::Unsigned);
     if (!IsSigned) {
       AddVarBound(-1, 0);
-      APInt MaxU = Known.getMaxValue();
-      if (HasLVI && LVIRange.getUnsignedMax().ult(MaxU))
-        MaxU = LVIRange.getUnsignedMax();
+      APInt MaxU = Combined.getUnsignedMax();
       if (MaxU.getActiveBits() <= 62)
         AddVarBound(1, static_cast<int64_t>(MaxU.getZExtValue()));
-      APInt MinU = Known.getMinValue();
-      if (HasLVI && LVIRange.getUnsignedMin().ugt(MinU))
-        MinU = LVIRange.getUnsignedMin();
+      APInt MinU = Combined.getUnsignedMin();
       if (!MinU.isZero() && MinU.getActiveBits() <= 62)
         AddVarBound(-1, -static_cast<int64_t>(MinU.getZExtValue()));
     } else {
-      APInt MaxS = Known.getSignedMaxValue();
-      APInt MinS = Known.getSignedMinValue();
-      if (HasLVI) {
-        if (LVIRange.getSignedMax().slt(MaxS))
-          MaxS = LVIRange.getSignedMax();
-        if (LVIRange.getSignedMin().sgt(MinS))
-          MinS = LVIRange.getSignedMin();
-      }
-      if (Known.isNonNegative() || !MinS.isNegative())
+      APInt MaxS = Combined.getSignedMax();
+      APInt MinS = Combined.getSignedMin();
+      if (!MinS.isNegative())
         AddVarBound(-1, 0);
       if (std::optional<int64_t> Hi = MaxS.trySExtValue();
           Hi && *Hi < INT64_MAX)
@@ -734,7 +752,7 @@ struct DualConstraintContext {
   }
 
   bool isProvenNonNegativeSigned(const Value &V) {
-    if (isKnownNonNegative(&V, SimplifyQuery(DL, DT, AC)))
+    if (isKnownNonNegative(&V, SimplifyQuery(DL, DT, AC, CtxI)))
       return true;
     auto It = SignedVars.find(&V);
     if (It == SignedVars.end())
@@ -1249,6 +1267,7 @@ void setSymbolicSolverEnabled(bool Enable) { ClSymbolicSolver = Enable; }
 
 struct SymbolicRangeOracle::DomConstraintCacheEntry {
   DenseMap<const BasicBlock *, std::unique_ptr<DualConstraintContext>> Blocks;
+  LoopGuardsMap LoopGuards;
 };
 
 SymbolicRangeOracle::SymbolicRangeOracle(MAIRGraph &G, ScalarEvolution *SE,
@@ -1265,17 +1284,52 @@ SymbolicRangeOracle::~SymbolicRangeOracle() = default;
 
 void SymbolicRangeOracle::invalidate(const Observation &Obs) {
   RangeCache.erase(&Obs);
-  for (auto It = LVIBoundsCache.begin(); It != LVIBoundsCache.end();) {
-    auto Next = std::next(It);
-    if (It->first.first == &Obs)
-      LVIBoundsCache.erase(It);
-    It = Next;
+  if (!LVIBoundsCache.empty()) {
+    for (auto It = LVIBoundsCache.begin(); It != LVIBoundsCache.end();) {
+      auto Next = std::next(It);
+      if (It->first.first == &Obs)
+        LVIBoundsCache.erase(It);
+      It = Next;
+    }
   }
-  for (auto It = RelationMemo.begin(); It != RelationMemo.end();) {
-    auto Next = std::next(It);
-    if (It->first.first.first == &Obs || It->first.first.second == &Obs)
-      RelationMemo.erase(It);
-    It = Next;
+  if (!RelationMemo.empty()) {
+    for (auto It = RelationMemo.begin(); It != RelationMemo.end();) {
+      auto Next = std::next(It);
+      if (It->first.first.first == &Obs || It->first.first.second == &Obs)
+        RelationMemo.erase(It);
+      It = Next;
+    }
+  }
+}
+
+void SymbolicRangeOracle::updateMergedConstEnd(const Observation &Obs,
+                                               int64_t NewEndDelta) {
+  auto It = RangeCache.find(&Obs);
+  if (It != RangeCache.end() && It->second.HasConstSize) {
+    It->second.EndDelta = NewEndDelta;
+    It->second.OuterBoundsChecked = false;
+    It->second.HasOuterBounds = false;
+    It->second.Tier2Populated = false;
+    It->second.OffsetSCEV = nullptr;
+    It->second.SizeSCEV = nullptr;
+  } else {
+    RangeCache.erase(&Obs);
+  }
+  if (!LVIBoundsCache.empty()) {
+    for (auto LIt = LVIBoundsCache.begin(); LIt != LVIBoundsCache.end();) {
+      auto Next = std::next(LIt);
+      if (LIt->first.first == &Obs)
+        LVIBoundsCache.erase(LIt);
+      LIt = Next;
+    }
+  }
+  if (!RelationMemo.empty()) {
+    for (auto RIt = RelationMemo.begin(); RIt != RelationMemo.end();) {
+      auto Next = std::next(RIt);
+      if (RIt->first.first.first == &Obs || RIt->first.first.second == &Obs)
+        RelationMemo.erase(RIt);
+      RIt = Next;
+    }
   }
 }
 
@@ -1496,16 +1550,36 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
                                   ? &Graph.getDominatorTree()
                                   : nullptr;
     AssumptionCache *QueryAC = SolverEnabled ? AC : nullptr;
-    KnownBits Known = computeKnownBits(Term->Val, *DL, QueryAC, nullptr, DT);
-    if (Term->ZeroExtended || Known.isNonNegative()) {
-      APInt MinU = Known.getMinValue();
-      APInt MaxU = Known.getMaxValue();
-      if (MaxU.getActiveBits() <= 62) {
+    const Instruction *QueryCtx = (SolverEnabled && Obs.getParent())
+                                      ? &Obs.getParent()->getAnchor()
+                                      : nullptr;
+    SimplifyQuery SQ(*DL, DT, QueryAC, QueryCtx);
+    ConstantRange CR = computeConstantRangeIncludingKnownBits(
+        Term->Val, /*ForSigned=*/!Term->ZeroExtended, SQ);
+    if (!CR.isEmptySet() && !CR.isFullSet()) {
+      int64_t LoIdx = 0, HiIdx = 0;
+      bool RangeOK = false;
+      if (Term->ZeroExtended) {
+        APInt MinU = CR.getUnsignedMin();
+        APInt MaxU = CR.getUnsignedMax();
+        if (MaxU.getActiveBits() <= 62) {
+          LoIdx = static_cast<int64_t>(MinU.getZExtValue());
+          HiIdx = static_cast<int64_t>(MaxU.getZExtValue());
+          RangeOK = true;
+        }
+      } else {
+        std::optional<int64_t> MinS = CR.getSignedMin().trySExtValue();
+        std::optional<int64_t> MaxS = CR.getSignedMax().trySExtValue();
+        if (MinS && MaxS && *MinS <= *MaxS) {
+          LoIdx = *MinS;
+          HiIdx = *MaxS;
+          RangeOK = true;
+        }
+      }
+      if (RangeOK) {
         int64_t MinScaled = 0, MaxScaled = 0, Lo = 0, Mid = 0, Hi = 0;
-        if (!MulOverflow(static_cast<int64_t>(MinU.getZExtValue()), Term->Scale,
-                         MinScaled) &&
-            !MulOverflow(static_cast<int64_t>(MaxU.getZExtValue()), Term->Scale,
-                         MaxScaled) &&
+        if (!MulOverflow(LoIdx, Term->Scale, MinScaled) &&
+            !MulOverflow(HiIdx, Term->Scale, MaxScaled) &&
             !AddOverflow(CachedR.StartDelta, MinScaled, Lo) &&
             !AddOverflow(CachedR.StartDelta, MaxScaled, Mid) &&
             !AddOverflow(Mid, static_cast<int64_t>(CachedR.getConstSize()),
@@ -1540,8 +1614,9 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
       widenOffsetAndSizeSCEV(*SE, *MutR.Base, *MutR.OffsetSCEV, *MutR.SizeSCEV);
   (void)WideTy;
   if (ContextLoop) {
-    OffW = SE->applyLoopGuards(OffW, ContextLoop);
-    SizeW = SE->applyLoopGuards(SizeW, ContextLoop);
+    LoopGuardsMap *Guards = DomCache ? &DomCache->LoopGuards : nullptr;
+    OffW = applyCachedLoopGuards(*SE, OffW, ContextLoop, Guards);
+    SizeW = applyCachedLoopGuards(*SE, SizeW, ContextLoop, Guards);
   }
   const SCEV *EndW = SE->getAddExpr(OffW, SizeW);
   std::optional<int64_t> Lo = SE->getSignedRangeMin(OffW).trySExtValue();
@@ -1554,11 +1629,12 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
 std::optional<std::pair<int64_t, int64_t>>
 SymbolicRangeOracle::getLVIOuterBounds(const Observation &Obs,
                                        const Instruction *Ctx) {
-  const Instruction *QueryCtx =
-      Obs.getParent() ? &Obs.getParent()->getAnchor() : Ctx;
-  if (!LVI || !QueryCtx || !DL)
+  const ProgramPoint *PP = Obs.getParent();
+  const Instruction *AnchorCtx = PP ? &PP->getAnchor() : Ctx;
+  if (!LVI || !AnchorCtx || !DL)
     return std::nullopt;
-  auto CachedIt = LVIBoundsCache.find({&Obs, QueryCtx});
+  const Instruction *CacheCtx = Ctx ? Ctx : AnchorCtx;
+  auto CachedIt = LVIBoundsCache.find({&Obs, CacheCtx});
   if (CachedIt != LVIBoundsCache.end()) {
     if (CachedIt->second.first > CachedIt->second.second)
       return std::nullopt;
@@ -1573,43 +1649,136 @@ SymbolicRangeOracle::getLVIOuterBounds(const Observation &Obs,
   const unsigned IndexBits = DL->getIndexTypeSizeInBits(R.Base->getType());
   if (IndexBits > 64)
     return std::nullopt;
+
+  const AbstractAccess *Access = getObservationBounds(Obs);
+  if (!Access)
+    return std::nullopt;
+
+  int64_t BaseDelta = R.StartDelta;
+  uint64_t ConstWidth = 0;
+  bool VariableSizeQuery = false;
   std::optional<SinglePositiveTerm> Term = extractSinglePositiveTerm(R);
-  if (!Term || !canQueryLVIAt(Graph, *Term->Val, *QueryCtx))
+  if (Term) {
+    ConstWidth = R.getConstSize();
+  } else if (R.HasConstSize &&
+             R.getConstSize() <= static_cast<uint64_t>(INT64_MAX)) {
+    // Fallback for composite indices (such as `%sum = add nuw nsw %a, %b`)
+    // split into >=2 terms by Tier-1 linear decomposition: query LVI directly
+    // on the unsplit byte-offset or single-variable GEP index Value!
+    ConstWidth = R.getConstSize();
+    const AbstractValue &Off = Access->getOffset();
+    if (Off.isSymbol()) {
+      const Value *Sym = Off.getSymbol();
+      if (Sym->getType()->isIntegerTy() &&
+          Sym->getType()->getIntegerBitWidth() <= IndexBits) {
+        Term = SinglePositiveTerm{
+            Sym, 1, Sym->getType()->getIntegerBitWidth() < IndexBits};
+        BaseDelta = 0;
+      } else if (const auto *GEP = dyn_cast<GEPOperator>(Sym)) {
+        if (GEP->getPointerOperand() == R.Base) {
+          SmallMapVector<Value *, APInt, 4> VarOffsets;
+          APInt LocalConst(IndexBits, 0);
+          if (GEP->collectOffset(*DL, IndexBits, VarOffsets, LocalConst) &&
+              VarOffsets.size() == 1) {
+            const Value *IdxV = VarOffsets.front().first;
+            std::optional<int64_t> Scale =
+                VarOffsets.front().second.trySExtValue();
+            std::optional<int64_t> CDelta = LocalConst.trySExtValue();
+            if (IdxV->getType()->isIntegerTy() &&
+                IdxV->getType()->getIntegerBitWidth() <= IndexBits && Scale &&
+                *Scale > 0 && CDelta) {
+              bool ZExt = false;
+              if (const auto *ZE = dyn_cast<ZExtInst>(IdxV)) {
+                IdxV = ZE->getOperand(0);
+                ZExt = true;
+              }
+              Term = SinglePositiveTerm{IdxV, *Scale, ZExt};
+              BaseDelta = *CDelta;
+            }
+          }
+        }
+      }
+    }
+  } else if (R.StartAnchor.isZero() && !Access->hasSizeExpr() &&
+             Access->getSize().isSymbol()) {
+    // Constant start + symbolic unsigned byte size (e.g. [Base + C, + %len)).
+    const Value *SzSym = Access->getSize().getSymbol();
+    if (SzSym->getType()->isIntegerTy() &&
+        SzSym->getType()->getIntegerBitWidth() <= IndexBits) {
+      Term = SinglePositiveTerm{SzSym, 1, /*ZeroExtended=*/true};
+      BaseDelta = R.StartDelta;
+      VariableSizeQuery = true;
+    }
+  }
+
+  if (!Term)
+    return std::nullopt;
+
+  // Prefer Ctx when Term->Val dominates Ctx (capturing branch facts at the
+  // comparison point), falling back to AnchorCtx for post-dominating locals.
+  const Instruction *QueryCtx = nullptr;
+  if (Ctx && canQueryLVIAt(Graph, *Term->Val, *Ctx))
+    QueryCtx = Ctx;
+  else if (canQueryLVIAt(Graph, *Term->Val, *AnchorCtx))
+    QueryCtx = AnchorCtx;
+  else
     return std::nullopt;
 
   ++Budget.LVIQueriesUsed;
-  LVIBoundsCache[{&Obs, QueryCtx}] = {1, 0};
+  LVIBoundsCache[{&Obs, CacheCtx}] = {1, 0};
 
-  ConstantRange CR = LVI->getConstantRange(const_cast<Value *>(Term->Val),
-                                           const_cast<Instruction *>(QueryCtx),
-                                           /*UndefAllowed=*/false);
+  ConstantRange CR(Term->Val->getType()->getIntegerBitWidth(), /*full=*/true);
+  const DominatorTree *DT =
+      Graph.hasLoopInfo() ? &Graph.getDominatorTree() : nullptr;
+  if (PP && PP->getSite().isEdge() && QueryCtx == AnchorCtx &&
+      isGuaranteedNotToBeUndef(Term->Val, AC, AnchorCtx, DT)) {
+    CR = LVI->getConstantRangeOnEdge(
+        const_cast<Value *>(Term->Val),
+        const_cast<BasicBlock *>(PP->getSite().getEdgeFrom()),
+        const_cast<BasicBlock *>(PP->getSite().getEdgeTo()),
+        const_cast<Instruction *>(AnchorCtx));
+  } else {
+    CR = LVI->getConstantRange(const_cast<Value *>(Term->Val),
+                               const_cast<Instruction *>(QueryCtx),
+                               /*UndefAllowed=*/false);
+  }
   if (CR.isEmptySet() || CR.isFullSet())
     return std::nullopt;
 
-  int64_t LoIdx = 0, HiIdx = 0;
-  if (Term->ZeroExtended) {
-    APInt MinU = CR.getUnsignedMin();
+  int64_t Lo = 0, Hi = 0;
+  if (VariableSizeQuery) {
     APInt MaxU = CR.getUnsignedMax();
     if (MaxU.getActiveBits() > 62)
       return std::nullopt;
-    LoIdx = static_cast<int64_t>(MinU.getZExtValue());
-    HiIdx = static_cast<int64_t>(MaxU.getZExtValue());
-  } else {
-    std::optional<int64_t> MinS = CR.getSignedMin().trySExtValue();
-    std::optional<int64_t> MaxS = CR.getSignedMax().trySExtValue();
-    if (!MinS || !MaxS || *MinS > *MaxS)
+    Lo = BaseDelta;
+    if (AddOverflow(BaseDelta, static_cast<int64_t>(MaxU.getZExtValue()), Hi))
       return std::nullopt;
-    LoIdx = *MinS;
-    HiIdx = *MaxS;
-  }
+  } else {
+    int64_t LoIdx = 0, HiIdx = 0;
+    if (Term->ZeroExtended) {
+      APInt MinU = CR.getUnsignedMin();
+      APInt MaxU = CR.getUnsignedMax();
+      if (MaxU.getActiveBits() > 62)
+        return std::nullopt;
+      LoIdx = static_cast<int64_t>(MinU.getZExtValue());
+      HiIdx = static_cast<int64_t>(MaxU.getZExtValue());
+    } else {
+      std::optional<int64_t> MinS = CR.getSignedMin().trySExtValue();
+      std::optional<int64_t> MaxS = CR.getSignedMax().trySExtValue();
+      if (!MinS || !MaxS || *MinS > *MaxS)
+        return std::nullopt;
+      LoIdx = *MinS;
+      HiIdx = *MaxS;
+    }
 
-  int64_t MinScaled = 0, MaxScaled = 0, Lo = 0, Mid = 0, Hi = 0;
-  if (MulOverflow(LoIdx, Term->Scale, MinScaled) ||
-      MulOverflow(HiIdx, Term->Scale, MaxScaled) ||
-      AddOverflow(R.StartDelta, MinScaled, Lo) ||
-      AddOverflow(R.StartDelta, MaxScaled, Mid) ||
-      AddOverflow(Mid, static_cast<int64_t>(R.getConstSize()), Hi))
-    return std::nullopt;
+    int64_t MinScaled = 0, MaxScaled = 0, Mid = 0;
+    if (MulOverflow(LoIdx, Term->Scale, MinScaled) ||
+        MulOverflow(HiIdx, Term->Scale, MaxScaled) ||
+        AddOverflow(BaseDelta, MinScaled, Lo) ||
+        AddOverflow(BaseDelta, MaxScaled, Mid) ||
+        AddOverflow(Mid, static_cast<int64_t>(ConstWidth), Hi))
+      return std::nullopt;
+  }
 
   if (IndexBits < 64) {
     const int64_t MinPtrOff = -(int64_t(1) << (IndexBits - 1));
@@ -1618,7 +1787,7 @@ SymbolicRangeOracle::getLVIOuterBounds(const Observation &Obs,
       return std::nullopt;
   }
 
-  LVIBoundsCache[{&Obs, QueryCtx}] = {Lo, Hi};
+  LVIBoundsCache[{&Obs, CacheCtx}] = {Lo, Hi};
   return std::make_pair(Lo, Hi);
 }
 
@@ -1716,11 +1885,12 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
         widenOffsetAndSizeSCEV(*SE, *R.Base, *R.OffsetSCEV, *R.SizeSCEV);
     const SCEV *BeginS = SE->getConstant(WideTy, Begin);
     const SCEV *EndS = SE->getConstant(WideTy, End);
+    LoopGuardsMap *Guards = DomCache ? &DomCache->LoopGuards : nullptr;
     if (proveSCEVNonNegative(*SE, SE->getMinusSCEV(OffW, BeginS), Ctx,
-                             ContextLoop) &&
+                             ContextLoop, Guards) &&
         proveSCEVNonNegative(
             *SE, SE->getMinusSCEV(EndS, SE->getAddExpr(OffW, SizeW)), Ctx,
-            ContextLoop))
+            ContextLoop, Guards))
       return true;
   }
 
@@ -1862,6 +2032,7 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
       if (SE->getAddExpr(Delta, SizeB)->isZero())
         return Remember(RangeRelation::RightAbutsLeft);
 
+      LoopGuardsMap *Guards = DomCache ? &DomCache->LoopGuards : nullptr;
       auto FitsInUptr = [&](const SCEV *Sz, unsigned OrigBits) {
         if (OrigBits <= IndexBits)
           return true;
@@ -1869,25 +2040,26 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
         if (SE->getUnsignedRangeMax(Sz).ule(MaxUptr))
           return true;
         return ContextLoop &&
-               SE->getUnsignedRangeMax(SE->applyLoopGuards(Sz, ContextLoop))
+               SE->getUnsignedRangeMax(
+                     applyCachedLoopGuards(*SE, Sz, ContextLoop, Guards))
                    .ule(MaxUptr);
       };
 
       // Test AContainsB: 0 <= Delta && Delta + SizeB <= SizeA.
       if (FitsInUptr(SizeA, WA) &&
-          proveSCEVNonNegative(*SE, Delta, Ctx, ContextLoop) &&
+          proveSCEVNonNegative(*SE, Delta, Ctx, ContextLoop, Guards) &&
           proveSCEVNonNegative(
               *SE, SE->getMinusSCEV(SizeA, SE->getAddExpr(Delta, SizeB)), Ctx,
-              ContextLoop))
+              ContextLoop, Guards))
         return Remember(RangeRelation::AContainsB);
 
       // Test BContainsA: 0 <= -Delta && -Delta + SizeA <= SizeB.
       const SCEV *NegDelta = SE->getNegativeSCEV(Delta);
       if (FitsInUptr(SizeB, WB) &&
-          proveSCEVNonNegative(*SE, NegDelta, Ctx, ContextLoop) &&
+          proveSCEVNonNegative(*SE, NegDelta, Ctx, ContextLoop, Guards) &&
           proveSCEVNonNegative(
               *SE, SE->getMinusSCEV(SizeB, SE->getAddExpr(NegDelta, SizeA)),
-              Ctx, ContextLoop))
+              Ctx, ContextLoop, Guards))
         return Remember(RangeRelation::BContainsA);
     }
   }
@@ -1960,20 +2132,17 @@ bool SymbolicRangeOracle::covers(const Observation &Witness,
   if (Witness.isContiguous()) {
     if (!Target.isContiguous() && !Target.isMasked())
       return false;
+    RangeRelation Rel = relate(Witness, Target, Ctx);
+    if (Rel == RangeRelation::Equal || Rel == RangeRelation::AContainsB)
+      return true;
     if (!SolverEnabled) {
-      RangeRelation Rel = relate(Witness, Target, Ctx);
-      if (Rel == RangeRelation::Equal || Rel == RangeRelation::AContainsB)
-        return true;
       if (Rel != RangeRelation::Unknown)
         return false;
       if (Witness.hasConcreteRange() != Target.hasConcreteRange())
         return false;
       return Witness.covers(Target, SE).isFull();
     }
-    if (Witness.covers(Target, SE).isFull())
-      return true;
-    RangeRelation Rel = relate(Witness, Target, Ctx);
-    return Rel == RangeRelation::Equal || Rel == RangeRelation::AContainsB;
+    return Witness.covers(Target, SE).isFull();
   }
   return Witness.covers(Target, SE).isFull();
 }
@@ -1989,12 +2158,9 @@ std::optional<AbstractAccess> SymbolicRangeOracle::tryMergeContiguous(
       !AccA->getBase()->getType()->isPointerTy())
     return std::nullopt;
 
-  // 1. Existing AbstractAccess::merge handles constant & constant-delta pairs
-  // (including negative constant GEP offsets once LocationMerge groups them!).
-  if (auto Direct = AbstractAccess::merge(*AccA, *AccB, DL, SE, &Graph))
-    return Direct;
-
-  // 2. Check full containment proven by SymbolicRangeOracle.
+  // 1. Check Tier-1 / cached SymbolicRangeOracle relation first so shared
+  // constant-sized anchors (e.g. multi-dim GEP struct fields p[i].f0 + p[i].f1)
+  // merge in O(1) without constructing ScalarEvolution expressions.
   RangeRelation Rel = relate(A, B, Ctx);
   if (Rel == RangeRelation::Equal || Rel == RangeRelation::AContainsB) {
     AbstractAccess Out = *AccA;
@@ -2004,6 +2170,48 @@ std::optional<AbstractAccess> SymbolicRangeOracle::tryMergeContiguous(
   }
   if (Rel == RangeRelation::BContainsA)
     return *AccB;
+
+  const SymbolicRange &RA = getRange(A);
+  const SymbolicRange &RB = getRange(B);
+  if ((Rel == RangeRelation::LeftAbutsRight ||
+       Rel == RangeRelation::RightAbutsLeft ||
+       Rel == RangeRelation::OverlapsContiguous) &&
+      !RA.StartAnchor.isOpaque() && RA.StartAnchor == RB.StartAnchor &&
+      RA.HasConstSize && RB.HasConstSize) {
+    const int64_t UnionBegin = std::min(RA.StartDelta, RB.StartDelta);
+    const int64_t UnionEnd = std::max(RA.EndDelta, RB.EndDelta);
+    int64_t UnionWidth = 0;
+    if (!SubOverflow(UnionEnd, UnionBegin, UnionWidth) && UnionWidth >= 0) {
+      if (RA.StartAnchor.isZero() && UnionBegin >= 0) {
+        Align OutAlign = std::max(
+            commonAlignment(AccA->getAlign(),
+                            static_cast<uint64_t>(RA.StartDelta - UnionBegin)),
+            commonAlignment(AccB->getAlign(),
+                            static_cast<uint64_t>(RB.StartDelta - UnionBegin)));
+        return AbstractAccess(
+            AccA->getBase(),
+            AbstractValue::constant(static_cast<uint64_t>(UnionBegin)),
+            AbstractValue::constant(static_cast<uint64_t>(UnionWidth)),
+            OutAlign);
+      }
+      const bool AFirst = RA.StartDelta <= RB.StartDelta;
+      const AbstractAccess &First = AFirst ? *AccA : *AccB;
+      const AbstractAccess &Second = AFirst ? *AccB : *AccA;
+      const uint64_t Dist =
+          static_cast<uint64_t>(AFirst ? (RB.StartDelta - RA.StartDelta)
+                                       : (RA.StartDelta - RB.StartDelta));
+      Align OutAlign =
+          std::max(First.getAlign(), commonAlignment(Second.getAlign(), Dist));
+      return AbstractAccess(
+          First.getBase(), First.getOffset(),
+          AbstractValue::constant(static_cast<uint64_t>(UnionWidth)), OutAlign);
+    }
+  }
+
+  // 2. Fallback to AbstractAccess::merge (e.g. expression-sized same-length
+  // ranges or non-anchored constant SCEV address differences).
+  if (auto Direct = AbstractAccess::merge(*AccA, *AccB, DL, SE, &Graph))
+    return Direct;
 
   // 3. Symbolic-length + constant-length endpoint abutment ([Start, Start+Len)
   // + [Start+Len, Start+Len+ConstBytes) or [Start-ConstBytes, Start) +
@@ -2036,8 +2244,9 @@ std::optional<AbstractAccess> SymbolicRangeOracle::tryMergeContiguous(
                                     ? &Graph.getDominatorTree()
                                     : nullptr;
       AssumptionCache *QueryAC = SolverEnabled ? AC : nullptr;
-      KnownBits Known = computeKnownBits(&Sym, *DL, QueryAC, nullptr, DT);
-      VarRange = ConstantRange::fromKnownBits(Known, /*IsSigned=*/false);
+      SimplifyQuery SQ(*DL, DT, QueryAC, SolverEnabled ? Ctx : nullptr);
+      VarRange =
+          computeConstantRangeIncludingKnownBits(&Sym, /*ForSigned=*/false, SQ);
       if (LVI && Ctx && Budget.canQueryLVI() &&
           canQueryLVIAt(Graph, Sym, *Ctx)) {
         ++Budget.LVIQueriesUsed;

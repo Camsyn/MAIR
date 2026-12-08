@@ -205,6 +205,11 @@ public:
   /// Invalidate cached entry when an Observation is mutated in-place or erased.
   void invalidate(const Observation &Obs);
 
+  /// Fast O(1) update when a constant-sized anchored observation absorbs an
+  /// abutting/overlapping neighbor to a wider EndDelta without changing its
+  /// StartAnchor or StartDelta.
+  void updateMergedConstEnd(const Observation &Obs, int64_t NewEndDelta);
+
   /// Lazy decomposition of a contiguous or masked-bounds observation.
   const SymbolicRange &getRange(const Observation &Obs);
 

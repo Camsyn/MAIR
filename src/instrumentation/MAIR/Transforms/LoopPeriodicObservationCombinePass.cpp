@@ -5,8 +5,11 @@
 #include "MAIR/MAIRStatLog.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CheckedArithmetic.h"
@@ -102,13 +105,25 @@ const Value *findValueForSCEV(const SCEV *Expr, const Observation &Obs,
   auto Matches = [&](const Value *V) {
     return canReuseValue(Expr, V, SE, Loops, Site);
   };
+  if (const auto *Unknown = dyn_cast<SCEVUnknown>(Expr))
+    return Matches(Unknown->getValue()) ? Unknown->getValue() : nullptr;
+
   for (Instruction *I : Obs.getInstructions()) {
-    const Value *Pointer = I ? llvm::getLoadStorePointerOperand(I) : nullptr;
-    if (const auto *GEP = dyn_cast_or_null<GEPOperator>(Pointer))
-      if (canReuseValue(Expr, GEP->getPointerOperand(), SE, Loops, Site, I))
-        return GEP->getPointerOperand();
-    if (Matches(Pointer))
-      return Pointer;
+    const Value *Cur = I ? llvm::getLoadStorePointerOperand(I) : nullptr;
+    for (unsigned Hop = 0; Cur && Hop < 8; ++Hop) {
+      if (const auto *GEP = dyn_cast<GEPOperator>(Cur)) {
+        const Value *PtrOp = GEP->getPointerOperand();
+        if (canReuseValue(Expr, PtrOp, SE, Loops, Site, I))
+          return PtrOp;
+        if (Matches(Cur))
+          return Cur;
+        Cur = PtrOp;
+        continue;
+      }
+      if (Matches(Cur))
+        return Cur;
+      break;
+    }
   }
   const Function *F = Site.getAnchor().getFunction();
   if (!F)
@@ -116,14 +131,27 @@ const Value *findValueForSCEV(const SCEV *Expr, const Observation &Obs,
   for (const Argument &Arg : F->args())
     if (Matches(&Arg))
       return &Arg;
+  if (const auto *AddRec = dyn_cast<SCEVAddRecExpr>(Expr)) {
+    for (const PHINode &PN : AddRec->getLoop()->getHeader()->phis())
+      if (Matches(&PN))
+        return &PN;
+  }
   const BasicBlock *SiteBB = Site.getAnchor().getParent();
   const DominatorTree *DT = Loops.getDominatorTree();
-  for (const BasicBlock &BB : *F) {
-    if (DT && SiteBB && !DT->dominates(&BB, SiteBB))
-      continue;
-    for (const Instruction &Insn : BB)
+  if (!DT || !SiteBB)
+    return nullptr;
+  // Walk only the idom chain of SiteBB (rather than all blocks in F), checking
+  // type-matching instructions within a bounded SCEV query budget.
+  unsigned Probes = 0;
+  for (const DomTreeNode *N = DT->getNode(SiteBB); N; N = N->getIDom()) {
+    for (const Instruction &Insn : *N->getBlock()) {
+      if (Insn.getType() != Expr->getType())
+        continue;
+      if (++Probes > 64)
+        return nullptr;
       if (Matches(&Insn))
         return &Insn;
+    }
   }
   return nullptr;
 }
@@ -293,6 +321,30 @@ public:
       return canConvertNAry(*Mul, false);
     if (const auto *MinMax = dyn_cast<SCEVMinMaxExpr>(Expr))
       return canConvertNAry(*MinMax, false);
+    if (const auto *SeqMin = dyn_cast<SCEVSequentialUMinExpr>(Expr)) {
+      if (!canConvertNAry(*SeqMin, false))
+        return false;
+      AssumptionCache *AC =
+          Loops.isAvailable() ? &Loops.getAssumptionCache() : nullptr;
+      const DominatorTree *DT = Loops.getDominatorTree();
+      auto IsNonPoison = [&](auto &Self, const SCEV *S) -> bool {
+        if (isa<SCEVConstant>(S))
+          return true;
+        if (const auto *U = dyn_cast<SCEVUnknown>(S))
+          return isGuaranteedNotToBeUndefOrPoison(U->getValue(), AC,
+                                                  &Site.getAnchor(), DT);
+        if (const auto *Cast = dyn_cast<SCEVIntegralCastExpr>(S))
+          return Self(Self, Cast->getOperand());
+        if (isa<SCEVAddExpr, SCEVMulExpr, SCEVMinMaxExpr,
+                SCEVSequentialUMinExpr>(S))
+          return llvm::all_of(S->operands(),
+                              [&](const SCEV *Op) { return Self(Self, Op); });
+        return false;
+      };
+      return llvm::all_of(SeqMin->operands().drop_front(), [&](const SCEV *Op) {
+        return IsNonPoison(IsNonPoison, Op);
+      });
+    }
     if (const auto *AddRec = dyn_cast<SCEVAddRecExpr>(Expr))
       return canConvertExitValue(*AddRec);
     if (const auto *UDiv = dyn_cast<SCEVUDivExpr>(Expr)) {
@@ -358,6 +410,8 @@ public:
                                     convert(UDiv->getRHS()));
     if (const auto *AddRec = dyn_cast<SCEVAddRecExpr>(Expr))
       return convertExitValue(*AddRec);
+    if (const auto *SeqMin = dyn_cast<SCEVSequentialUMinExpr>(Expr))
+      return convertNAry(*SeqMin, MAIRScalarExpr::Kind::UMin);
     if (const auto *MinMax = dyn_cast<SCEVMinMaxExpr>(Expr)) {
       MAIRScalarExpr::Kind Kind = MAIRScalarExpr::Kind::SMin;
       if (isa<SCEVUMinExpr>(MinMax))
@@ -452,12 +506,21 @@ void addOrMergeObservation(ProgramPoint &Target, const Observation &Obs,
                              Obs.getProperties());
   Target.getParent()->getOptimizationConfig().initializeObservation(
       NewObservation);
-  if (MergeEquivalentObservations && NewObservation.isMergeable())
-    for (Observation &Existing : Target)
-      if (&Existing.getMemoryObject() == &Obs.getMemoryObject() &&
-          Existing.isMergeable() && Existing.getRegion() == Region &&
-          Existing.mergeWith(NewObservation))
+  if (MergeEquivalentObservations && NewObservation.isMergeable()) {
+    const auto *NewContig = std::get_if<AbstractAccess>(&Region);
+    for (Observation &Existing : Target) {
+      if (&Existing.getMemoryObject() != &Obs.getMemoryObject() ||
+          !Existing.isMergeable())
+        continue;
+      const AbstractAccess *ExistContig = Existing.getContiguousRegion();
+      const bool SameBounds =
+          Existing.getRegion() == Region ||
+          (NewContig && ExistContig &&
+           ExistContig->hasSameExpressionBounds(*NewContig));
+      if (SameBounds && Existing.mergeWith(NewObservation))
         return;
+    }
+  }
   Target.addObservation(NewObservation);
 }
 

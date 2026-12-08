@@ -842,4 +842,97 @@ exit:
   }
 }
 
+TEST(SymbolicRangeOracleTest,
+     FastPathCoversURemUMinCompositeLVIAndMergesMultiDimGEPWithoutSolver) {
+  EXPECT_FALSE(isSymbolicSolverEnabled());
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+%struct.Pair = type { i32, i32 }
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+declare i64 @llvm.umin.i64(i64, i64)
+
+define void @urem_non_pow2_covered(ptr %p, i64 %idx) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %rem = urem i64 %idx, 60
+  %q = getelementptr inbounds i8, ptr %p, i64 %rem
+  store i32 1, ptr %q, align 4
+  ret void
+}
+
+define void @umin_clamped_covered(ptr %p, i64 %idx) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %clamped = call i64 @llvm.umin.i64(i64 %idx, i64 15)
+  %q = getelementptr inbounds i32, ptr %p, i64 %clamped
+  store i32 2, ptr %q, align 4
+  ret void
+}
+
+define void @composite_sum_lvi_covered(ptr %p, i64 %a, i64 %b) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 64, i1 false)
+  %sum = add nuw nsw i64 %a, %b
+  %ok = icmp ult i64 %sum, 16
+  br i1 %ok, label %then, label %exit
+then:
+  %q = getelementptr inbounds i32, ptr %p, i64 %sum
+  store i32 3, ptr %q, align 4
+  br label %exit
+exit:
+  ret void
+}
+
+define void @multidim_gep_fields_merge_without_se(ptr %p, i64 %i) {
+entry:
+  %f0 = getelementptr inbounds %struct.Pair, ptr %p, i64 %i, i32 0
+  %f1 = getelementptr inbounds %struct.Pair, ptr %p, i64 %i, i32 1
+  store i32 10, ptr %f0, align 4
+  store i32 20, ptr %f1, align 4
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+
+  // Verify urem and umin are proven in Tier-1 without FAM/LVI!
+  for (llvm::StringRef Name :
+       {"urem_non_pow2_covered", "umin_clamped_covered"}) {
+    llvm::Function &F = *M->getFunction(Name);
+    MAIRGraph Graph =
+        buildGraph(F, MAIROptimizationConfig::forAddressSanitizer());
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, nullptr);
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    EXPECT_EQ(totalObservations(Graph), 1u)
+        << "Failed Tier-1 on " << Name.str();
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  {
+    llvm::Function &F = *M->getFunction("composite_sum_lvi_covered");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    MAIRGraphAnalysisManager AM;
+    MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    EXPECT_EQ(totalObservations(Graph), 1u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  {
+    llvm::Function &F = *M->getFunction("multidim_gep_fields_merge_without_se");
+    // Build without FAM/ScalarEvolution so SE == nullptr!
+    MAIRGraph Graph =
+        buildGraph(F, MAIROptimizationConfig::forAddressSanitizer());
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, nullptr);
+    runPassOnGraphTree(SimplifyGraphPass(), Graph, AM);
+    EXPECT_FALSE(
+        runPassOnGraphTree(LocationMergePass(), Graph, AM).areAllPreserved());
+    EXPECT_EQ(totalObservations(Graph), 1u);
+    EXPECT_TRUE(Graph.verify());
+  }
+}
+
 } // namespace

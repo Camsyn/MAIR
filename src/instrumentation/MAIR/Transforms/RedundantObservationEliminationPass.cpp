@@ -167,6 +167,7 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
 
   // 1. O(S log S) affine-anchor sweep for constant-sized symbolic accesses when
   // the group is large enough to benefit over direct pairwise checks.
+  SmallDenseMap<const Observation *, uint32_t, 16> SweptAnchorGroup;
   unsigned RunSize = std::distance(Begin, End);
   if (Oracle && RunSize > 4) {
     struct AnchoredItem {
@@ -205,21 +206,47 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
         while (J < Anchored.size() &&
                Anchored[J].GroupId == Anchored[I].GroupId)
           ++J;
-        for (size_t T = I + 1; T < J; ++T) {
-          Observation &Target = *Anchored[T].Obs;
-          if (!Target.isDeletable())
-            continue;
-          for (size_t W = I; W < T; ++W) {
-            if (Anchored[W].End < Anchored[T].End)
+        if (J - I > 1) {
+          for (size_t K = I; K < J; ++K)
+            SweptAnchorGroup[Anchored[K].Obs] = Anchored[I].GroupId + 1;
+
+          // Maintain furthest-End active witness per metadata class in O(1).
+          SmallVector<size_t, 4> ActiveWitnesses;
+          auto WitnessKey = [](const Observation &O) -> uint16_t {
+            return (static_cast<uint16_t>(O.getLevel()) << 3) |
+                   (static_cast<uint16_t>(O.isAtomic()) << 2) |
+                   (static_cast<uint16_t>(O.isMergeable()) << 1) |
+                   static_cast<uint16_t>(O.isVolatile());
+          };
+          for (size_t T = I; T < J; ++T) {
+            Observation &Target = *Anchored[T].Obs;
+            if (!Target.isDeletable())
               continue;
-            Observation &Wit = *Anchored[W].Obs;
-            if (Deleted.contains(&Wit) || !Wit.isDeletable() ||
-                !CoversPair(Wit, Target))
+            bool Covered = false;
+            for (size_t W : ActiveWitnesses) {
+              if (Anchored[W].End >= Anchored[T].End &&
+                  CoversPair(*Anchored[W].Obs, Target)) {
+                Deleted.insert(&Target);
+                Witnesses.insert(Anchored[W].Obs);
+                Redundant.push_back(&Target);
+                Covered = true;
+                break;
+              }
+            }
+            if (Covered)
               continue;
-            Deleted.insert(&Target);
-            Witnesses.insert(&Wit);
-            Redundant.push_back(&Target);
-            break;
+            const uint16_t TKey = WitnessKey(Target);
+            bool Updated = false;
+            for (size_t &W : ActiveWitnesses) {
+              if (WitnessKey(*Anchored[W].Obs) == TKey) {
+                if (Anchored[T].End > Anchored[W].End)
+                  W = T;
+                Updated = true;
+                break;
+              }
+            }
+            if (!Updated)
+              ActiveWitnesses.push_back(T);
           }
         }
         I = J;
@@ -228,7 +255,8 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
   }
 
   // 2. Pairwise coverage on remaining non-concrete observations (capped per
-  // target so large symbolic runs stay strictly linear).
+  // target so large symbolic runs stay strictly linear, skipping pairs in the
+  // same already-swept constant-size anchor group).
   auto Run = make_range(Begin, End);
   const unsigned MaxProbes =
       Oracle ? Oracle->getBudget().MaxCandidatesPerTarget : 32;
@@ -236,10 +264,13 @@ void eliminateNonConcreteRun(ProgramPoint::iterator Begin,
     if (Deleted.contains(&Target) || Witnesses.contains(&Target) ||
         !Target.isDeletable())
       continue;
+    const uint32_t TargetGroup = SweptAnchorGroup.lookup(&Target);
     unsigned Probes = 0;
     for (Observation &Witness : Run) {
       if (&Witness == &Target || Deleted.contains(&Witness) ||
           !Witness.isDeletable())
+        continue;
+      if (TargetGroup != 0 && TargetGroup == SweptAnchorGroup.lookup(&Witness))
         continue;
       if (++Probes > MaxProbes && Oracle)
         break;

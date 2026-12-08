@@ -101,8 +101,11 @@ bool hasSameMergeClass(const Observation &LHS, const Observation &RHS) {
          getMergeClass(LHS) == getMergeClass(RHS);
 }
 
-ObservationIterator eraseMergedObservation(ProgramPoint &PP,
-                                           ObservationIterator Position) {
+ObservationIterator
+eraseMergedObservation(ProgramPoint &PP, ObservationIterator Position,
+                       SymbolicRangeOracle *Oracle = nullptr) {
+  if (Oracle)
+    Oracle->invalidate(*Position);
   ObservationIterator Next = PP.erase(Position);
   ++NumMergedObservations;
   MAIRStatScope::add(MAIRStatField::Merged);
@@ -110,7 +113,8 @@ ObservationIterator eraseMergedObservation(ProgramPoint &PP,
 }
 
 bool mergeConcreteRange(ProgramPoint &PP, ObservationIterator Begin,
-                        ObservationIterator End, ScalarEvolution *SE) {
+                        ObservationIterator End, ScalarEvolution *SE,
+                        SymbolicRangeOracle *Oracle = nullptr) {
   if (Begin == End)
     return false;
 
@@ -121,7 +125,9 @@ bool mergeConcreteRange(ProgramPoint &PP, ObservationIterator Begin,
       Current = Next++;
       continue;
     }
-    Next = eraseMergedObservation(PP, Next);
+    if (Oracle)
+      Oracle->invalidate(*Current);
+    Next = eraseMergedObservation(PP, Next, Oracle);
     Changed = true;
   }
   return Changed;
@@ -140,8 +146,6 @@ bool mergeNonConcretePairwise(ProgramPoint &PP, ObservationIterator Begin,
         if (std::optional<AbstractAccess> Merged =
                 Oracle->tryMergeContiguous(*Current, *Next, Context)) {
           MergedOK = Current->mergeContiguous(*Next, std::move(*Merged));
-          if (MergedOK)
-            Oracle->invalidate(*Current);
         }
       } else {
         MergedOK = Current->mergeWith(*Next, SE);
@@ -151,8 +155,8 @@ bool mergeNonConcretePairwise(ProgramPoint &PP, ObservationIterator Begin,
         continue;
       }
       if (Oracle)
-        Oracle->invalidate(*Next);
-      eraseMergedObservation(PP, Next);
+        Oracle->invalidate(*Current);
+      eraseMergedObservation(PP, Next, Oracle);
       Next = std::next(Current);
       Changed = true;
     }
@@ -175,7 +179,7 @@ bool mergeMixedContiguousRun(ProgramPoint &PP, ObservationIterator Begin,
                              const Instruction *Context) {
   bool Changed = false;
   if (Begin != SymBegin && std::next(Begin) != SymBegin)
-    Changed |= mergeConcreteRange(PP, Begin, SymBegin, SE);
+    Changed |= mergeConcreteRange(PP, Begin, SymBegin, SE, Oracle);
 
   if (!Oracle)
     return Changed |
@@ -279,7 +283,8 @@ SmallVector<int64_t, 4> findInterleavedGroup(ArrayRef<int64_t> Slices,
 /// Merge each group of periodic observations that are the interleaved slices
 /// of one periodic region (PeriodicRegion::mergeInterleaved).
 bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
-                           ObservationIterator End) {
+                           ObservationIterator End,
+                           SymbolicRangeOracle *Oracle = nullptr) {
   bool Changed = false;
   for (ObservationIterator Current = Begin; Current != End;) {
     const PeriodicRegion *Region = Current->getPeriodicRegion();
@@ -321,15 +326,18 @@ bool mergeInterleavedRange(ProgramPoint &PP, ObservationIterator Begin,
       ++Current;
       continue;
     }
+    if (Oracle)
+      Oracle->invalidate(*Current);
     for (ObservationIterator It : Members)
-      eraseMergedObservation(PP, It);
+      eraseMergedObservation(PP, It, Oracle);
     Changed = true;
   }
   return Changed;
 }
 
 bool mergeLocations(ProgramPoint &PP, ScalarEvolution *SE,
-                    SymbolicRangeOracle *Oracle) {
+                    SymbolicRangeOracle *Oracle,
+                    SymbolicRangeOracle *InvalidationOracle) {
   if (PP.size() <= 1)
     return false;
   // 1. Sort observations by memory object, capability, level, and offset.
@@ -357,7 +365,7 @@ bool mergeLocations(ProgramPoint &PP, ScalarEvolution *SE,
         ++SymBegin;
       if (SymBegin == End) {
         // Pure concrete fast path: untouched O(C) linear sweep.
-        Changed |= mergeConcreteRange(PP, Begin, End, SE);
+        Changed |= mergeConcreteRange(PP, Begin, End, SE, InvalidationOracle);
       } else {
         Changed |= mergeMixedContiguousRun(PP, Begin, SymBegin, End, SE, Oracle,
                                            Context);
@@ -366,7 +374,7 @@ bool mergeLocations(ProgramPoint &PP, ScalarEvolution *SE,
       Changed |= mergeNonConcretePairwise(PP, Begin, End, SE,
                                           /*Oracle=*/nullptr, Context);
       if (Class == MergeClass::Periodic)
-        Changed |= mergeInterleavedRange(PP, Begin, End);
+        Changed |= mergeInterleavedRange(PP, Begin, End, InvalidationOracle);
     }
     Begin = End;
   }
@@ -386,17 +394,27 @@ PreservedAnalyses LocationMergePass::run(MAIRGraph &G,
            });
   });
   ScalarEvolution *SE = NeedsOracle ? getOptionalSE(G, AM) : nullptr;
-  AssumptionCache *AC = (NeedsOracle && isSymbolicSolverEnabled())
-                            ? getOptionalAC(G, AM)
-                            : nullptr;
-  LazyValueInfo *LVI = NeedsOracle ? getOptionalLVI(G, AM) : nullptr;
-  std::optional<SymbolicRangeOracle> Oracle;
-  if (NeedsOracle)
-    Oracle.emplace(G, SE, AC, LVI);
+  SymbolicRangeOracle *Oracle = nullptr;
+  SymbolicRangeOracle *InvalidationOracle =
+      AM.isPassRegistered<SymbolicRangeAnalysis>()
+          ? AM.getCachedResult<SymbolicRangeAnalysis>(G)
+          : nullptr;
+  std::optional<SymbolicRangeOracle> FallbackOracle;
+  if (NeedsOracle) {
+    if (AM.isPassRegistered<SymbolicRangeAnalysis>()) {
+      Oracle = &AM.getResult<SymbolicRangeAnalysis>(G);
+    } else {
+      AssumptionCache *AC =
+          isSymbolicSolverEnabled() ? getOptionalAC(G, AM) : nullptr;
+      FallbackOracle.emplace(G, SE, AC, getOptionalLVI(G, AM));
+      Oracle = &*FallbackOracle;
+    }
+    InvalidationOracle = Oracle;
+  }
 
   bool Changed = false;
   for (ProgramPoint &PP : G)
-    Changed |= mergeLocations(PP, SE, Oracle ? &*Oracle : nullptr);
+    Changed |= mergeLocations(PP, SE, Oracle, InvalidationOracle);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 

@@ -4,6 +4,7 @@
 #include "MAIR/Analysis/LoopAnalysis.h"
 #include "MAIR/Analysis/MAIRStatAnalysis.h"
 #include "MAIR/Analysis/RedundantObservationAnalysis.h"
+#include "MAIR/Analysis/SymbolicRangeOracle.h"
 #include "MAIR/Transforms/CommonObservationMotionPass.h"
 #include "MAIR/Transforms/LocationMergePass.h"
 #include "MAIR/Transforms/LoopInvariantObservationMotionPass.h"

@@ -1,5 +1,6 @@
 #include "MAIR/Analysis/SymbolicRangeOracle.h"
 #include "MAIR/Analysis/LoopAnalysis.h"
+#include "MAIR/MAOpt.h"
 #include "MAIR/Transforms/LocationMergePass.h"
 #include "MAIR/Transforms/LoopPeriodicObservationCombinePass.h"
 #include "MAIR/Transforms/RedundantObservationEliminationPass.h"
@@ -932,6 +933,129 @@ entry:
         runPassOnGraphTree(LocationMergePass(), Graph, AM).areAllPreserved());
     EXPECT_EQ(totalObservations(Graph), 1u);
     EXPECT_TRUE(Graph.verify());
+  }
+}
+
+TEST(
+    SymbolicRangeOracleTest,
+    UnsignedBoundAgainstNonNegativeTransfersToSignedInboundsGEPAndMAOptDropsLVI) {
+  llvm::LLVMContext Ctx;
+  auto M = parseModule(R"IR(
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+
+define void @branch_sge_zero_and_ult_transfers_nonneg_to_inbounds_gep(
+    ptr %p, i64 %idx, i64 %n) {
+entry:
+  %nonneg = icmp sge i64 %n, 0
+  br i1 %nonneg, label %check, label %exit
+check:
+  %bytes = shl nuw i64 %n, 2
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 %bytes, i1 false)
+  %ok = icmp ult i64 %idx, %n
+  br i1 %ok, label %inner_guard, label %exit
+inner_guard:
+  ; Inner branch constrains earlier Var 1 (%n) AFTER Var 2 (%idx) entered CS!
+  %cap = icmp ule i64 %n, 1024
+  br i1 %cap, label %then, label %exit
+then:
+  ; `inbounds` (nusw) requires proving `%idx >=s 0` via SignedCS transfer!
+  %q = getelementptr inbounds i32, ptr %p, i64 %idx
+  store i32 7, ptr %q, align 4
+  br label %exit
+exit:
+  ret void
+}
+
+define void @shared_analysis_reuse_and_expr_range(ptr %p, i64 %i, i64 %raw) {
+entry:
+  %masked = and i64 %raw, 15
+  %g0 = getelementptr inbounds [2 x i32], ptr %p, i64 %i, i64 0
+  %g1 = getelementptr inbounds [2 x i32], ptr %p, i64 %i, i64 1
+  store i32 1, ptr %g0, align 4
+  store i32 2, ptr %g1, align 4
+  %v = load i32, ptr %g1, align 4
+  ret void
+}
+)IR",
+                       Ctx);
+  ASSERT_TRUE(M);
+
+  {
+    ScopedSymbolicSolver EnableSolver(true);
+    llvm::Function &F = *M->getFunction(
+        "branch_sge_zero_and_ult_transfers_nonneg_to_inbounds_gep");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    MAIRGraphAnalysisManager AM;
+    MAIRGraph Graph = buildGraphWithFAM(F, FAM, PIC, AM);
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    EXPECT_EQ(totalObservations(Graph), 1u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  {
+    llvm::Function &F = *M->getFunction("shared_analysis_reuse_and_expr_range");
+    const llvm::DataLayout &DL = M->getDataLayout();
+    MAIRGraph Graph =
+        buildGraph(F, MAIROptimizationConfig::forAddressSanitizer());
+    MAIRGraphAnalysisManager AM;
+    registerMAIRGraphAnalyses(AM, nullptr);
+    runPassOnGraphTree(SimplifyGraphPass(), Graph, AM);
+
+    // 1. Verify MAIRScalarExpr::computeConstantRange(&DL) refines LLVMValue,
+    // Add, and UMin nodes without duplicating range helpers.
+    const llvm::Instruction *MaskedInst = nullptr;
+    for (const llvm::Instruction &I : F.getEntryBlock())
+      if (I.getName() == "masked")
+        MaskedInst = &I;
+    ASSERT_NE(MaskedInst, nullptr);
+    auto *I64Ty = llvm::Type::getInt64Ty(Ctx);
+    MAIRScalarExpr MaskedExpr = Graph.createValueExpr(*MaskedInst);
+    MAIRScalarExpr AddExpr = Graph.createBinaryExpr(
+        MAIRScalarExpr::Kind::Add, *I64Ty, MaskedExpr,
+        Graph.createConstantExpr(*I64Ty, llvm::APInt(64, 4)));
+    MAIRScalarExpr UMinExpr = Graph.createBinaryExpr(
+        MAIRScalarExpr::Kind::UMin, *I64Ty, MaskedExpr,
+        Graph.createConstantExpr(*I64Ty, llvm::APInt(64, 8)));
+    llvm::ConstantRange AddCR = AddExpr.computeConstantRange(&DL);
+    llvm::ConstantRange UMinCR = UMinExpr.computeConstantRange(&DL);
+    EXPECT_EQ(AddCR.getUnsignedMin().getZExtValue(), 4u);
+    EXPECT_EQ(AddCR.getUnsignedMax().getZExtValue(), 19u);
+    EXPECT_EQ(UMinCR.getUnsignedMin().getZExtValue(), 0u);
+    EXPECT_EQ(UMinCR.getUnsignedMax().getZExtValue(), 8u);
+
+    // 2. Verify SymbolicRangeAnalysis instance is preserved across ROE#1 ->
+    // LocationMerge -> ROE#2 on the same MAIRGraphAnalysisManager while
+    // retaining warm interned linear anchors across graph mutations.
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    const SymbolicRangeOracle *Oracle1 =
+        &AM.getResult<SymbolicRangeAnalysis>(Graph);
+    EXPECT_GT(Oracle1->getNumInternedLinearAnchors(), 0u);
+    size_t WarmAnchors = Oracle1->getNumInternedLinearAnchors();
+
+    EXPECT_FALSE(
+        runPassOnGraphTree(LocationMergePass(), Graph, AM).areAllPreserved());
+    runPassOnGraphTree(RedundantObservationEliminationPass(), Graph, AM);
+    const SymbolicRangeOracle *Oracle2 =
+        &AM.getResult<SymbolicRangeAnalysis>(Graph);
+    EXPECT_EQ(Oracle1, Oracle2);
+    EXPECT_EQ(Oracle2->getNumInternedLinearAnchors(), WarmAnchors);
+    EXPECT_EQ(totalObservations(Graph), 1u);
+    EXPECT_TRUE(Graph.verify());
+  }
+
+  {
+    llvm::Function &F = *M->getFunction(
+        "branch_sge_zero_and_ult_transfers_nonneg_to_inbounds_gep");
+    llvm::PassInstrumentationCallbacks PIC;
+    llvm::FunctionAnalysisManager FAM;
+    registerLoopAnalyses(FAM, PIC);
+    MAOpt Driver(F, FAM, &PIC, /*KeepFullDebug=*/false,
+                 MAIROptimizationConfig::forAddressSanitizer());
+    Driver.build();
+    llvm::Error Err = Driver.optimize();
+    ASSERT_FALSE(static_cast<bool>(Err));
+    EXPECT_EQ(FAM.getCachedResult<llvm::LazyValueAnalysis>(F), nullptr);
   }
 }
 

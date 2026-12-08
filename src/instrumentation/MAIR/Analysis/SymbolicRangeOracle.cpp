@@ -44,36 +44,13 @@ const AbstractAccess *getObservationBounds(const Observation &Obs) {
   return nullptr;
 }
 
-/// Unsigned range of a MAIRScalarExpr respecting per-node modular bitwidths.
-ConstantRange computeExprConstantRange(const MAIRScalarExpr &Expr) {
-  unsigned Bits = Expr.getType()->getIntegerBitWidth();
-  using Kind = MAIRScalarExpr::Kind;
-  switch (Expr.getKind()) {
-  case Kind::Constant:
-    return ConstantRange(Expr.getConstant());
-  case Kind::ZeroExtend:
-    return computeExprConstantRange(Expr.operands().front()).zeroExtend(Bits);
-  case Kind::SignExtend:
-    return computeExprConstantRange(Expr.operands().front()).signExtend(Bits);
-  case Kind::Truncate:
-    return computeExprConstantRange(Expr.operands().front()).truncate(Bits);
-  case Kind::Add:
-  case Kind::Mul: {
-    ConstantRange Result(APInt(Bits, Expr.getKind() == Kind::Mul ? 1 : 0));
-    for (const MAIRScalarExpr &Op : Expr.operands()) {
-      ConstantRange OpRange = computeExprConstantRange(Op);
-      Result = Expr.getKind() == Kind::Mul ? Result.multiply(OpRange)
-                                           : Result.add(OpRange);
-    }
-    return Result;
-  }
-  default:
-    return ConstantRange::getFull(Bits);
-  }
-}
+using ScalarExprRangeMap = SmallDenseMap<const void *, ConstantRange, 8>;
 
-/// True if an Add/Mul MAIRScalarExpr node never wraps unsigned [0, 2^Bits - 1].
-bool exprNodeNeverUnsignedWraps(const MAIRScalarExpr &Expr) {
+/// True if an Add/Mul MAIRScalarExpr node never wraps unsigned [0, 2^Bits - 1],
+/// looking up pre-memoized operand ranges in O(1).
+bool exprNodeNeverUnsignedWraps(const MAIRScalarExpr &Expr,
+                                const DataLayout *DL,
+                                ScalarExprRangeMap &Memo) {
   unsigned Bits = Expr.getType()->getIntegerBitWidth();
   using Kind = MAIRScalarExpr::Kind;
   if (Expr.getKind() != Kind::Add && Expr.getKind() != Kind::Mul)
@@ -81,7 +58,8 @@ bool exprNodeNeverUnsignedWraps(const MAIRScalarExpr &Expr) {
   unsigned WideBits = Bits * 2 + 2;
   APInt MaxAcc(WideBits, Expr.getKind() == Kind::Mul ? 1 : 0);
   for (const MAIRScalarExpr &Op : Expr.operands()) {
-    APInt OpMax = computeExprConstantRange(Op).getUnsignedMax().zext(WideBits);
+    APInt OpMax =
+        Op.computeConstantRange(DL, &Memo).getUnsignedMax().zext(WideBits);
     if (Expr.getKind() == Kind::Mul)
       MaxAcc *= OpMax;
     else
@@ -304,7 +282,7 @@ bool decomposePointerRelativeToBase(
 
 /// Decompose a non-wrapping unsigned size into linear terms + constant bytes.
 bool decomposeUnsignedSizeTerms(
-    const AbstractAccess &Access, unsigned IndexBits,
+    const AbstractAccess &Access, unsigned IndexBits, const DataLayout *DL,
     SmallVectorImpl<SymbolicRangeOracle::LinearTerm> &Terms,
     int64_t &ConstDelta) {
   auto AppendSymbol = [&](const Value *V, int64_t Scale) {
@@ -333,6 +311,11 @@ bool decomposeUnsignedSizeTerms(
   }
 
   // Decompose a MAIRScalarExpr tree only when proven free of modular wrap.
+  ScalarExprRangeMap RangeMemo;
+  ConstantRange MaxRange =
+      Access.getSizeExpr().computeConstantRange(DL, &RangeMemo);
+  if (MaxRange.getUnsignedMax().getActiveBits() > 62)
+    return false;
   auto Walk = [&](auto &Self, const MAIRScalarExpr &E, int64_t Scale) -> bool {
     using Kind = MAIRScalarExpr::Kind;
     switch (E.getKind()) {
@@ -352,14 +335,15 @@ bool decomposeUnsignedSizeTerms(
     case Kind::LLVMValue:
       return AppendSymbol(E.getLLVMValue(), Scale);
     case Kind::Add:
-      if (!exprNodeNeverUnsignedWraps(E))
+      if (!exprNodeNeverUnsignedWraps(E, DL, RangeMemo))
         return false;
       for (const MAIRScalarExpr &Op : E.operands())
         if (!Self(Self, Op, Scale))
           return false;
       return true;
     case Kind::Mul: {
-      if (!exprNodeNeverUnsignedWraps(E) || E.operands().size() != 2)
+      if (!exprNodeNeverUnsignedWraps(E, DL, RangeMemo) ||
+          E.operands().size() != 2)
         return false;
       for (unsigned Idx = 0; Idx < 2; ++Idx) {
         if (E.operands()[Idx].getKind() == Kind::Constant) {
@@ -379,9 +363,6 @@ bool decomposeUnsignedSizeTerms(
       return false;
     }
   };
-  ConstantRange MaxRange = computeExprConstantRange(Access.getSizeExpr());
-  if (MaxRange.getUnsignedMax().getActiveBits() > 62)
-    return false;
   if (!Walk(Walk, Access.getSizeExpr(), 1))
     return false;
   canonicalizeTerms(Terms);
@@ -633,6 +614,8 @@ struct DualConstraintContext {
   ConstraintSystem SignedCS;
   DenseMap<const Value *, unsigned> UnsignedVars;
   DenseMap<const Value *, unsigned> SignedVars;
+  DenseMap<const Value *, std::pair<ConstantRange, ConstantRange>>
+      LeafBoundsCache;
   unsigned NumCSUnsignedVars = 0;
   unsigned NumCSSignedVars = 0;
   const DataLayout &DL;
@@ -641,13 +624,16 @@ struct DualConstraintContext {
   const MAIRGraph *OwnerGraph = nullptr;
   LazyValueInfo *LVI = nullptr;
   const Instruction *CtxI = nullptr;
+  SymbolicQueryBudget *Budget = nullptr;
 
   DualConstraintContext(const DataLayout &DL, AssumptionCache *AC,
                         const DominatorTree *DT,
                         const MAIRGraph *OwnerGraph = nullptr,
                         LazyValueInfo *LVI = nullptr,
-                        const Instruction *CtxI = nullptr)
-      : DL(DL), AC(AC), DT(DT), OwnerGraph(OwnerGraph), LVI(LVI), CtxI(CtxI) {}
+                        const Instruction *CtxI = nullptr,
+                        SymbolicQueryBudget *Budget = nullptr)
+      : DL(DL), AC(AC), DT(DT), OwnerGraph(OwnerGraph), LVI(LVI), CtxI(CtxI),
+        Budget(Budget) {}
 
   /// Build dense row [RHSConst, c_1, ..., c_N] for sum(c_i * v_i) <= RHSConst,
   /// padded to TotalVars + 1 as required by
@@ -674,9 +660,13 @@ struct DualConstraintContext {
       Row.pop_back();
     if (Row.size() <= 1 || CS.size() >= 250)
       return false;
+    unsigned TargetVars =
+        std::max<unsigned>(NumCSVars, static_cast<unsigned>(Row.size() - 1));
+    if (Row.size() < TargetVars + 1)
+      Row.resize(TargetVars + 1, 0);
     if (!CS.addVariableRowFill(Row))
       return false;
-    NumCSVars = std::max<unsigned>(NumCSVars, Row.size() - 1);
+    NumCSVars = TargetVars;
     return true;
   }
 
@@ -708,26 +698,44 @@ struct DualConstraintContext {
     unsigned &NumCSVars = IsSigned ? NumCSSignedVars : NumCSUnsignedVars;
 
     auto AddVarBound = [&](int64_t Coeff, int64_t Bound) {
+      // Reserve the final 50 rows up to 250 for actual branch inequality facts
+      // so unrelated leaf bounds cannot crowd out innermost branch conditions.
+      if (CS.size() >= 200)
+        return;
       SmallVector<int64_t, 8> Row(Id + 1, 0);
       Row[0] = Bound;
       Row[Id] = Coeff;
       addTrimmedRow(CS, NumCSVars, std::move(Row));
     };
 
-    // Seed natural bitwidth, local ConstantRange/KnownBits, and shared LVI
-    // bounds for the leaf (with CtxI so AC and DT context are active).
-    SimplifyQuery SQ(DL, DT, AC, CtxI);
-    ConstantRange LocalCR =
-        computeConstantRangeIncludingKnownBits(&V, IsSigned, SQ);
-    ConstantRange LVIRange(V.getType()->getIntegerBitWidth(), /*full=*/true);
-    if (LVI && CtxI && OwnerGraph && canQueryLVIAt(*OwnerGraph, V, *CtxI))
-      LVIRange = LVI->getConstantRange(const_cast<Value *>(&V),
-                                       const_cast<Instruction *>(CtxI),
-                                       /*UndefAllowed=*/false);
-    ConstantRange Combined = LocalCR;
-    if (!LVIRange.isEmptySet() && !LVIRange.isFullSet())
-      Combined = Combined.intersectWith(
-          LVIRange, IsSigned ? ConstantRange::Signed : ConstantRange::Unsigned);
+    // Compute and cache (UnsignedCR, SignedCR) at most once per leaf Value,
+    // respecting the shared MaxLVIQueries budget.
+    auto BoundsIt = LeafBoundsCache.find(&V);
+    if (BoundsIt == LeafBoundsCache.end()) {
+      SimplifyQuery SQ(DL, DT, AC, CtxI);
+      WithCache<const Value *> CachedV(&V);
+      ConstantRange ULocal = computeConstantRangeIncludingKnownBits(
+          CachedV, /*ForSigned=*/false, SQ);
+      ConstantRange SLocal = computeConstantRangeIncludingKnownBits(
+          CachedV, /*ForSigned=*/true, SQ);
+      if (LVI && CtxI && OwnerGraph && (!Budget || Budget->canQueryLVI()) &&
+          canQueryLVIAt(*OwnerGraph, V, *CtxI)) {
+        if (Budget)
+          ++Budget->LVIQueriesUsed;
+        ConstantRange LVIRange = LVI->getConstantRange(
+            const_cast<Value *>(&V), const_cast<Instruction *>(CtxI),
+            /*UndefAllowed=*/false);
+        if (!LVIRange.isEmptySet() && !LVIRange.isFullSet()) {
+          ULocal = ULocal.intersectWith(LVIRange, ConstantRange::Unsigned);
+          SLocal = SLocal.intersectWith(LVIRange, ConstantRange::Signed);
+        }
+      }
+      BoundsIt =
+          LeafBoundsCache.try_emplace(&V, std::move(ULocal), std::move(SLocal))
+              .first;
+    }
+    const ConstantRange &Combined =
+        IsSigned ? BoundsIt->second.second : BoundsIt->second.first;
     if (!IsSigned) {
       AddVarBound(-1, 0);
       APInt MaxU = Combined.getUnsignedMax();
@@ -941,6 +949,14 @@ struct DualConstraintContext {
       addLeZeroFact(CS, NumCSVars, NVars, Diff);
     };
 
+    auto EmitNonNegSigned = [&](const Value &A) {
+      if (auto LA = decomposeValue(A, /*IsSigned=*/true)) {
+        LinearMapExpr Neg;
+        if (Neg.addScaled(*LA, -1))
+          addLeZeroFact(SignedCS, NumCSSignedVars, SignedVars.size(), Neg);
+      }
+    };
+
     switch (Pred) {
     case ICmpInst::ICMP_EQ:
       for (bool S : {false, true}) {
@@ -958,6 +974,7 @@ struct DualConstraintContext {
     case ICmpInst::ICMP_ULT:
       EmitIneq(false, LHS, RHS, Pred == ICmpInst::ICMP_ULT);
       if (isProvenNonNegativeSigned(RHS)) {
+        EmitNonNegSigned(LHS);
         EmitIneq(true, LHS, RHS, Pred == ICmpInst::ICMP_ULT);
       }
       break;
@@ -965,6 +982,7 @@ struct DualConstraintContext {
     case ICmpInst::ICMP_UGT:
       EmitIneq(false, RHS, LHS, Pred == ICmpInst::ICMP_UGT);
       if (isProvenNonNegativeSigned(LHS)) {
+        EmitNonNegSigned(RHS);
         EmitIneq(true, RHS, LHS, Pred == ICmpInst::ICMP_UGT);
       }
       break;
@@ -1007,6 +1025,9 @@ struct DualConstraintContext {
       ICmpInst::Predicate Pred =
           IsTrue ? ICmp->getPredicate() : ICmp->getInversePredicate();
       addICmpFact(Pred, *ICmp->getOperand(0), *ICmp->getOperand(1));
+      if (ICmp->hasSameSign() && ICmpInst::isRelational(Pred))
+        addICmpFact(ICmpInst::getFlippedSignednessPredicate(Pred),
+                    *ICmp->getOperand(0), *ICmp->getOperand(1));
     }
   }
 
@@ -1165,9 +1186,10 @@ struct DualConstraintContext {
     }
 
     // MAIRScalarExpr size: check non-truncation to IndexBits and non-wrap per
-    // node before lifting into Z.
+    // node before lifting into Z (memoized in a single bottom-up pass).
     const MAIRScalarExpr &Root = Access.getSizeExpr();
-    ConstantRange RootRange = computeExprConstantRange(Root);
+    ScalarExprRangeMap RangeMemo;
+    ConstantRange RootRange = Root.computeConstantRange(&DL, &RangeMemo);
     if (RootRange.getUnsignedMax().getActiveBits() > 62 ||
         RootRange.getUnsignedMax().getActiveBits() > IndexBits)
       return std::nullopt;
@@ -1195,7 +1217,7 @@ struct DualConstraintContext {
         return decomposeValue(*V, IsSigned);
       }
       case Kind::Add: {
-        if (exprNodeNeverUnsignedWraps(E)) {
+        if (exprNodeNeverUnsignedWraps(E, &DL, RangeMemo)) {
           LinearMapExpr Acc;
           for (const MAIRScalarExpr &Op : E.operands()) {
             auto Sub = Self(Self, Op);
@@ -1234,7 +1256,8 @@ struct DualConstraintContext {
         return std::nullopt;
       }
       case Kind::Mul: {
-        if (!exprNodeNeverUnsignedWraps(E) || E.operands().size() != 2)
+        if (!exprNodeNeverUnsignedWraps(E, &DL, RangeMemo) ||
+            E.operands().size() != 2)
           return std::nullopt;
         for (unsigned Idx = 0; Idx < 2; ++Idx) {
           if (E.operands()[Idx].getKind() == Kind::Constant) {
@@ -1270,17 +1293,53 @@ struct SymbolicRangeOracle::DomConstraintCacheEntry {
   LoopGuardsMap LoopGuards;
 };
 
+AnalysisKey SymbolicRangeAnalysis::Key;
+
+SymbolicRangeOracle SymbolicRangeAnalysis::run(MAIRGraph &G,
+                                               MAIRGraphAnalysisManager &AM) {
+  ScalarEvolution *SE = getOptionalSE(G, AM);
+  AssumptionCache *AC =
+      isSymbolicSolverEnabled() ? getOptionalAC(G, AM) : nullptr;
+  LazyValueInfo *LVI = getOptionalLVI(G, AM);
+  return SymbolicRangeOracle(G, SE, AC, LVI);
+}
+
 SymbolicRangeOracle::SymbolicRangeOracle(MAIRGraph &G, ScalarEvolution *SE,
                                          AssumptionCache *AC,
                                          LazyValueInfo *LVI,
                                          SymbolicQueryBudget B)
-    : Graph(G),
+    : GraphPtr(&G),
       DL(G.getFunction() ? &G.getFunction()->getDataLayout() : nullptr), SE(SE),
       AC(AC), LVI(LVI), Budget(B), SolverEnabled(isSymbolicSolverEnabled()),
       DomCache(SolverEnabled ? std::make_unique<DomConstraintCacheEntry>()
                              : nullptr) {}
 
 SymbolicRangeOracle::~SymbolicRangeOracle() = default;
+SymbolicRangeOracle::SymbolicRangeOracle(SymbolicRangeOracle &&) noexcept =
+    default;
+SymbolicRangeOracle &
+SymbolicRangeOracle::operator=(SymbolicRangeOracle &&) noexcept = default;
+
+bool SymbolicRangeOracle::invalidate(
+    MAIRGraph &G, const PreservedAnalyses &PA,
+    MAIRGraphAnalysisManager::Invalidator &Inv) {
+  (void)G;
+  (void)Inv;
+  if (SolverEnabled != isSymbolicSolverEnabled())
+    return true;
+  auto PAC = PA.getChecker<SymbolicRangeAnalysis>();
+  if (PAC.preserved() || PAC.preservedSet<AllAnalysesOn<MAIRGraph>>())
+    return false;
+  // Drop Observation*-keyed caches across MAIRGraph mutations while retaining
+  // immutable IR-level DomCache, LoopGuards, and interned linear/SCEV anchors.
+  RangeCache.clear();
+  LVIBoundsCache.clear();
+  RelationMemo.clear();
+  Budget.LVIQueriesUsed = 0;
+  Budget.NormalizationsUsed = 0;
+  Budget.PredicateQueriesUsed = 0;
+  return false;
+}
 
 void SymbolicRangeOracle::invalidate(const Observation &Obs) {
   RangeCache.erase(&Obs);
@@ -1368,11 +1427,17 @@ uintptr_t SymbolicRangeOracle::internLinearTerms(ArrayRef<LinearTerm> Terms) {
       InternedLinearAnchors.emplace_back(Terms.begin(), Terms.end());
     return It->second;
   }
-  for (size_t I = 0; I < InternedLinearAnchors.size(); ++I)
-    if (llvm::equal(InternedLinearAnchors[I], Terms))
-      return I + 1;
+  uint64_t H = Terms.size();
+  for (const LinearTerm &T : Terms)
+    H = llvm::hash_combine(H, T.Val, T.Scale, T.ZeroExtended);
+  auto &Bucket = MultiTermAnchorIndex[H];
+  for (uintptr_t Id : Bucket)
+    if (llvm::equal(InternedLinearAnchors[Id - 1], Terms))
+      return Id;
   InternedLinearAnchors.emplace_back(Terms.begin(), Terms.end());
-  return InternedLinearAnchors.size();
+  uintptr_t NewId = InternedLinearAnchors.size();
+  Bucket.push_back(NewId);
+  return NewId;
 }
 
 uintptr_t SymbolicRangeOracle::internSCEVAnchor(const SCEV *S) {
@@ -1469,7 +1534,7 @@ const SymbolicRange &SymbolicRangeOracle::getRange(const Observation &Obs) {
 
   SmallVector<LinearTerm, 2> EndTerms(StartTerms.begin(), StartTerms.end());
   int64_t SizeConst = 0;
-  if (decomposeUnsignedSizeTerms(*Access, IndexBits, EndTerms, SizeConst)) {
+  if (decomposeUnsignedSizeTerms(*Access, IndexBits, DL, EndTerms, SizeConst)) {
     int64_t EndDelta = 0;
     if (!AddOverflow(StartDelta, SizeConst, EndDelta)) {
       canonicalizeTerms(EndTerms);
@@ -1527,6 +1592,7 @@ void SymbolicRangeOracle::populateTier2(const Observation &Obs,
 std::optional<std::pair<int64_t, int64_t>>
 SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
                                         const Loop *ContextLoop) {
+  MAIRGraph &Graph = *GraphPtr;
   const SymbolicRange &R = getRange(Obs);
   if (!R.HasKnownSize || !DL)
     return std::nullopt;
@@ -1629,6 +1695,7 @@ SymbolicRangeOracle::getFastOuterBounds(const Observation &Obs,
 std::optional<std::pair<int64_t, int64_t>>
 SymbolicRangeOracle::getLVIOuterBounds(const Observation &Obs,
                                        const Instruction *Ctx) {
+  MAIRGraph &Graph = *GraphPtr;
   const ProgramPoint *PP = Obs.getParent();
   const Instruction *AnchorCtx = PP ? &PP->getAnchor() : Ctx;
   if (!LVI || !AnchorCtx || !DL)
@@ -1794,7 +1861,7 @@ SymbolicRangeOracle::getLVIOuterBounds(const Observation &Obs,
 namespace {
 DualConstraintContext &getOrBuildDomConstraints(
     MAIRGraph &Graph, const DataLayout &DL, AssumptionCache *AC,
-    LazyValueInfo *LVI, const BasicBlock &CtxBB,
+    LazyValueInfo *LVI, SymbolicQueryBudget *Budget, const BasicBlock &CtxBB,
     DenseMap<const BasicBlock *, std::unique_ptr<DualConstraintContext>> &Map) {
   auto &Slot = Map[&CtxBB];
   if (Slot)
@@ -1806,7 +1873,7 @@ DualConstraintContext &getOrBuildDomConstraints(
   const Instruction *EntryCtx =
       EntryIt != CtxBB.end() ? &*EntryIt : CtxBB.getTerminator();
   Slot = std::make_unique<DualConstraintContext>(DL, AC, DT, &Graph, LVI,
-                                                 EntryCtx);
+                                                 EntryCtx, Budget);
   if (!DT)
     return *Slot;
 
@@ -1848,6 +1915,7 @@ DualConstraintContext &getOrBuildDomConstraints(
 bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
                                                 uint64_t Begin, uint64_t End,
                                                 const Instruction *Ctx) {
+  MAIRGraph &Graph = *GraphPtr;
   if (Begin > End || End > static_cast<uint64_t>(INT64_MAX))
     return false;
   const SymbolicRange &PreR = getRange(Obs);
@@ -1900,7 +1968,7 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
   ++Budget.PredicateQueriesUsed;
   unsigned IndexBits = DL->getIndexTypeSizeInBits(Access->getBase()->getType());
   DualConstraintContext &DCC = getOrBuildDomConstraints(
-      Graph, *DL, AC, LVI, *Ctx->getParent(), DomCache->Blocks);
+      Graph, *DL, AC, LVI, &Budget, *Ctx->getParent(), DomCache->Blocks);
   for (bool IsSigned : {false, true}) {
     auto LStart = DCC.liftAccessStart(Obs, *Access, IsSigned);
     auto LSize = DCC.liftAccessSize(*Access, IndexBits, IsSigned);
@@ -1927,6 +1995,7 @@ bool SymbolicRangeOracle::isContainedInConcrete(const Observation &Obs,
 RangeRelation SymbolicRangeOracle::relate(const Observation &A,
                                           const Observation &B,
                                           const Instruction *Ctx) {
+  MAIRGraph &Graph = *GraphPtr;
   if (A.getBase() != B.getBase() || !A.getBase())
     return RangeRelation::Unknown;
 
@@ -2072,7 +2141,7 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
       ++Budget.PredicateQueriesUsed;
       unsigned IndexBits = DL->getIndexTypeSizeInBits(A.getBase()->getType());
       DualConstraintContext &DCC = getOrBuildDomConstraints(
-          Graph, *DL, AC, LVI, *CtxBB, DomCache->Blocks);
+          Graph, *DL, AC, LVI, &Budget, *CtxBB, DomCache->Blocks);
       for (bool IsSigned : {false, true}) {
         auto LA = DCC.liftAccessStart(A, *AccA, IsSigned);
         auto LB = DCC.liftAccessStart(B, *AccB, IsSigned);
@@ -2093,21 +2162,33 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
           return Diff.addScaled(R, -1) &&
                  DualConstraintContext::impliesLeZero(CS, NVars, Diff);
         };
-        auto ImpliesEq = [&](const LinearMapExpr &L, const LinearMapExpr &R) {
-          return ImpliesLe(L, R) && ImpliesLe(R, L);
+
+        std::optional<bool> LA_le_LB, LB_le_LA, EndA_le_EndB, EndB_le_EndA;
+        auto GetLA_le_LB = [&] {
+          return LA_le_LB ? *LA_le_LB : *(LA_le_LB = ImpliesLe(*LA, *LB));
+        };
+        auto GetLB_le_LA = [&] {
+          return LB_le_LA ? *LB_le_LA : *(LB_le_LA = ImpliesLe(*LB, *LA));
+        };
+        auto GetEndA_le_EndB = [&] {
+          return EndA_le_EndB ? *EndA_le_EndB
+                              : *(EndA_le_EndB = ImpliesLe(EndA, EndB));
+        };
+        auto GetEndB_le_EndA = [&] {
+          return EndB_le_EndA ? *EndB_le_EndA
+                              : *(EndB_le_EndA = ImpliesLe(EndB, EndA));
         };
 
-        bool StartEq = ImpliesEq(*LA, *LB);
-        bool EndEq = ImpliesEq(EndA, EndB);
-        if (StartEq && EndEq)
+        if (GetLA_le_LB() && GetLB_le_LA() && GetEndA_le_EndB() &&
+            GetEndB_le_EndA())
           return Remember(RangeRelation::Equal);
-        if (ImpliesLe(*LA, *LB) && ImpliesLe(EndB, EndA))
+        if (GetLA_le_LB() && GetEndB_le_EndA())
           return Remember(RangeRelation::AContainsB);
-        if (ImpliesLe(*LB, *LA) && ImpliesLe(EndA, EndB))
+        if (GetLB_le_LA() && GetEndA_le_EndB())
           return Remember(RangeRelation::BContainsA);
-        if (ImpliesEq(EndA, *LB))
+        if (ImpliesLe(EndA, *LB) && ImpliesLe(*LB, EndA))
           return Remember(RangeRelation::LeftAbutsRight);
-        if (ImpliesEq(EndB, *LA))
+        if (ImpliesLe(EndB, *LA) && ImpliesLe(*LA, EndB))
           return Remember(RangeRelation::RightAbutsLeft);
       }
     }
@@ -2119,6 +2200,7 @@ RangeRelation SymbolicRangeOracle::relate(const Observation &A,
 bool SymbolicRangeOracle::covers(const Observation &Witness,
                                  const Observation &Target,
                                  const Instruction *Ctx) {
+  MAIRGraph &Graph = *GraphPtr;
   if (Witness.getBase() != Target.getBase() || !Target.isDeletable() ||
       Witness.getLevel() < Target.getLevel())
     return false;
@@ -2149,6 +2231,7 @@ bool SymbolicRangeOracle::covers(const Observation &Witness,
 
 std::optional<AbstractAccess> SymbolicRangeOracle::tryMergeContiguous(
     const Observation &A, const Observation &B, const Instruction *Ctx) {
+  MAIRGraph &Graph = *GraphPtr;
   if (!A.isMergeable() || !B.isMergeable() || A.getBase() != B.getBase() ||
       A.getLevel() != B.getLevel() || !DL)
     return std::nullopt;
@@ -2235,7 +2318,7 @@ std::optional<AbstractAccess> SymbolicRangeOracle::tryMergeContiguous(
     ConstantRange VarRange(IndexBits, /*full=*/true);
     if (VarAcc.hasSizeExpr()) {
       BaseSizeExpr = VarAcc.getSizeExpr();
-      VarRange = computeExprConstantRange(BaseSizeExpr);
+      VarRange = BaseSizeExpr.computeConstantRange(DL);
     } else if (VarAcc.getSize().isSymbol() &&
                VarAcc.getSize().getSymbol()->getType()->isIntegerTy()) {
       const Value &Sym = *VarAcc.getSize().getSymbol();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MAIR/MAIR.h"
+#include "MAIR/MAIRPasses.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseMapInfo.h"
@@ -150,7 +151,7 @@ public:
   };
 
 private:
-  MAIRGraph &Graph;
+  MAIRGraph *GraphPtr = nullptr;
   const llvm::DataLayout *DL = nullptr;
   llvm::ScalarEvolution *SE = nullptr;
   llvm::AssumptionCache *AC = nullptr;
@@ -165,6 +166,8 @@ private:
   llvm::SmallVector<llvm::SmallVector<LinearTerm, 2>, 16> InternedLinearAnchors;
   llvm::SmallDenseMap<std::pair<const llvm::Value *, uint64_t>, uintptr_t, 32>
       SingleTermAnchorIndex;
+  llvm::DenseMap<uint64_t, llvm::SmallVector<uintptr_t, 1>>
+      MultiTermAnchorIndex;
   llvm::DenseMap<const llvm::SCEV *, uintptr_t> InternedSCEVAnchors;
   uintptr_t NextInternId = 1;
 
@@ -197,6 +200,19 @@ public:
 
   SymbolicRangeOracle(const SymbolicRangeOracle &) = delete;
   SymbolicRangeOracle &operator=(const SymbolicRangeOracle &) = delete;
+  SymbolicRangeOracle(SymbolicRangeOracle &&) noexcept;
+  SymbolicRangeOracle &operator=(SymbolicRangeOracle &&) noexcept;
+
+  /// AnalysisManager invalidation hook: drops Observation*-keyed caches when a
+  /// pass mutates MAIRGraph while retaining immutable IR-level DomConstraint,
+  /// LoopGuards, and interned anchor tables across ROE#1 / LocationMerge /
+  /// ROE#2.
+  bool invalidate(MAIRGraph &G, const llvm::PreservedAnalyses &PA,
+                  MAIRGraphAnalysisManager::Invalidator &Inv);
+
+  size_t getNumInternedLinearAnchors() const {
+    return InternedLinearAnchors.size();
+  }
 
   SymbolicQueryBudget &getBudget() { return Budget; }
   llvm::ScalarEvolution *getSE() const { return SE; }
@@ -246,6 +262,16 @@ public:
   std::optional<AbstractAccess>
   tryMergeContiguous(const Observation &A, const Observation &B,
                      const llvm::Instruction *Ctx = nullptr);
+};
+
+class SymbolicRangeAnalysis
+    : public llvm::AnalysisInfoMixin<SymbolicRangeAnalysis> {
+  friend llvm::AnalysisInfoMixin<SymbolicRangeAnalysis>;
+  static llvm::AnalysisKey Key;
+
+public:
+  using Result = SymbolicRangeOracle;
+  Result run(MAIRGraph &G, MAIRGraphAnalysisManager &AM);
 };
 
 } // namespace mair

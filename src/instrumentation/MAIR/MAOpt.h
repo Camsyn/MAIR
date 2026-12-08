@@ -6,6 +6,7 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/Support/Error.h"
 
@@ -97,6 +98,12 @@ public:
 #endif
     for (MAIRGraph *Scope : Graph->graphs())
       GAM.clear(*Scope, F.getName());
+    // Abandon LazyValueAnalysis immediately (as LLVM's
+    // CorrelatedValuePropagation does) so LVI's CallbackVH handles do not stay
+    // live across edge/guard block splitting or sanitizer instrumentation.
+    llvm::PreservedAnalyses PA = llvm::PreservedAnalyses::all();
+    PA.abandon<llvm::LazyValueAnalysis>();
+    FAM.invalidate(F, PA);
     Optimized = true;
     return llvm::Error::success();
   }

@@ -21,6 +21,7 @@
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/CycleInfo.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugLoc.h"
@@ -313,6 +314,14 @@ public:
   bool operator!=(const MAIRScalarExpr &Other) const {
     return !(*this == Other);
   }
+
+  /// Conservative unsigned/modular ConstantRange of an integer scalar
+  /// expression, memoized per DAG node and refined with local LLVM
+  /// ValueTracking bounds when \p DL is provided.
+  llvm::ConstantRange computeConstantRange(
+      const llvm::DataLayout *DL = nullptr,
+      llvm::SmallDenseMap<const void *, llvm::ConstantRange, 8> *Memo =
+          nullptr) const;
 
   void print(raw_ostream &OS, bool Signed = false) const;
 

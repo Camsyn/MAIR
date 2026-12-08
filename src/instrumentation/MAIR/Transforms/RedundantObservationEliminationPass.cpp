@@ -103,9 +103,13 @@ void updateWitness(WitnessesByLevel &Witnesses,
     Witness = Candidate;
 }
 
-unsigned eraseObservations(SmallVectorImpl<Observation *> &Observations) {
-  for (Observation *Obs : Observations)
+unsigned eraseObservations(SmallVectorImpl<Observation *> &Observations,
+                           SymbolicRangeOracle *Oracle = nullptr) {
+  for (Observation *Obs : Observations) {
+    if (Oracle)
+      Oracle->invalidate(*Obs);
     Obs->eraseFromParent();
+  }
   return Observations.size();
 }
 
@@ -401,7 +405,8 @@ void eliminateCrossGroupIntra(
 }
 
 unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE,
-                    SymbolicRangeOracle *Oracle) {
+                    SymbolicRangeOracle *Oracle,
+                    SymbolicRangeOracle *InvalidationOracle = nullptr) {
   SmallVector<Observation *, 16> Redundant;
 
   for (ProgramPoint &PP : G) {
@@ -461,7 +466,8 @@ unsigned doIntraROE(MAIRGraph &G, ScalarEvolution *SE,
 
   // 3. Erase all collected redundant observations in one batch before the
   // inter-program-point analysis.
-  return eraseObservations(Redundant);
+  return eraseObservations(Redundant,
+                           InvalidationOracle ? InvalidationOracle : Oracle);
 }
 
 /// The program points of \p G, each after every program point it reaches
@@ -492,7 +498,8 @@ SmallVector<ProgramPoint *, 32> dominatedFirst(MAIRGraph &G) {
 }
 
 unsigned doInterROE(MAIRGraph &G, const RedundantObservationInfo &Info,
-                    ScalarEvolution *SE, SymbolicRangeOracle *Oracle) {
+                    ScalarEvolution *SE, SymbolicRangeOracle *Oracle,
+                    SymbolicRangeOracle *InvalidationOracle = nullptr) {
   if (Info.getNumRelations() == 0)
     return 0;
   SmallPtrSet<const Observation *, 16> ExcludedSources;
@@ -507,7 +514,8 @@ unsigned doInterROE(MAIRGraph &G, const RedundantObservationInfo &Info,
     }
   }
 
-  return eraseObservations(Redundant);
+  return eraseObservations(Redundant,
+                           InvalidationOracle ? InvalidationOracle : Oracle);
 }
 
 Observation *originalAlignedLoad(ProgramPoint &PP) {
@@ -529,7 +537,8 @@ Observation *originalAlignedLoad(ProgramPoint &PP) {
   return Access == *Original.getContiguousRegion() ? &Obs : nullptr;
 }
 
-unsigned narrowPartialOverlaps(MAIRGraph &G) {
+unsigned narrowPartialOverlaps(MAIRGraph &G,
+                               SymbolicRangeOracle *Oracle = nullptr) {
   if (!G.hasLoopInfo())
     return 0;
   const DominatorTree &DT = G.getDominatorTree();
@@ -594,6 +603,8 @@ unsigned narrowPartialOverlaps(MAIRGraph &G) {
     Target->retainResidual(*Witness,
                            {Access.getBase(), Start + Delta, 8,
                             commonAlignment(Access.getAlign(), Delta)});
+    if (Oracle)
+      Oracle->invalidate(*Target);
     Out.erase(PP);
     ++Narrowed;
   }
@@ -616,26 +627,37 @@ RedundantObservationEliminationPass::run(MAIRGraph &G,
     });
   });
   ScalarEvolution *SE = NeedsOracle ? getOptionalSE(G, AM) : nullptr;
-  AssumptionCache *AC = (NeedsOracle && isSymbolicSolverEnabled())
-                            ? getOptionalAC(G, AM)
-                            : nullptr;
-  LazyValueInfo *LVI = NeedsOracle ? getOptionalLVI(G, AM) : nullptr;
-  std::optional<SymbolicRangeOracle> Oracle;
-  if (NeedsOracle)
-    Oracle.emplace(G, SE, AC, LVI);
+  SymbolicRangeOracle *Oracle = nullptr;
+  SymbolicRangeOracle *InvalidationOracle =
+      AM.isPassRegistered<SymbolicRangeAnalysis>()
+          ? AM.getCachedResult<SymbolicRangeAnalysis>(G)
+          : nullptr;
+  std::optional<SymbolicRangeOracle> FallbackOracle;
+  if (NeedsOracle) {
+    if (AM.isPassRegistered<SymbolicRangeAnalysis>()) {
+      Oracle = &AM.getResult<SymbolicRangeAnalysis>(G);
+    } else {
+      AssumptionCache *AC =
+          isSymbolicSolverEnabled() ? getOptionalAC(G, AM) : nullptr;
+      FallbackOracle.emplace(G, SE, AC, getOptionalLVI(G, AM));
+      Oracle = &*FallbackOracle;
+    }
+    InvalidationOracle = Oracle;
+  }
 
   const unsigned NumEliminatedIntra =
-      doIntraROE(G, SE, Oracle ? &*Oracle : nullptr);
+      doIntraROE(G, SE, Oracle, InvalidationOracle);
 
   // 2. Recompute cross-block reachability on the post-intra graph and
   // eliminate inter-program-point redundancies.
   RedundantObservationInfo Info = RedundantObservationAnalysis().run(G, AM);
   const unsigned NumEliminatedInter =
-      doInterROE(G, Info, SE, Oracle ? &*Oracle : nullptr);
+      doInterROE(G, Info, SE, Oracle, InvalidationOracle);
 
   // 3. Optionally narrow partially covered aligned loads and record
   // statistics.
-  const unsigned NumNarrowed = PartialCoverage ? narrowPartialOverlaps(G) : 0;
+  const unsigned NumNarrowed =
+      PartialCoverage ? narrowPartialOverlaps(G, InvalidationOracle) : 0;
   NumNarrowedObservations += NumNarrowed;
 
   const unsigned NumEliminated = NumEliminatedIntra + NumEliminatedInter;

@@ -14,6 +14,7 @@
 
 MAIR_GRAPH_ANALYSIS("stat", MAIRStatAnalysis())
 MAIR_GRAPH_ANALYSIS("redundant-observation", RedundantObservationAnalysis())
+MAIR_GRAPH_ANALYSIS("symbolic-range", SymbolicRangeAnalysis())
 // CREATE_PASS may use `Ordinal`, the N of a `NAME#N` pipeline entry (0 if
 // absent), which only names the visit in `-mair-stats`.
 MAIR_GRAPH_PASS("com", CommonObservationMotionPass(Ordinal))

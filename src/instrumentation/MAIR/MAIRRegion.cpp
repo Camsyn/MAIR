@@ -341,34 +341,82 @@ const SCEV *AbstractAccess::getAddressSCEV(ScalarEvolution &SE,
   return SE.getGEPExpr(SE.getUnknown(BaseValue), SE.getSCEV(Symbol), ByteTy);
 }
 
-namespace {
+ConstantRange MAIRScalarExpr::computeConstantRange(
+    const DataLayout *DL,
+    SmallDenseMap<const void *, ConstantRange, 8> *Memo) const {
+  SmallDenseMap<const void *, ConstantRange, 8> LocalMemo;
+  auto &Cache = Memo ? *Memo : LocalMemo;
+  if (auto It = Cache.find(getOpaqueNode()); It != Cache.end())
+    return It->second;
 
-ConstantRange expressionRange(const MAIRScalarExpr &Expr) {
-  unsigned Bits = Expr.getType()->getIntegerBitWidth();
-  using Kind = MAIRScalarExpr::Kind;
-  switch (Expr.getKind()) {
+  unsigned Bits = getType()->getIntegerBitWidth();
+  ConstantRange Result = ConstantRange::getFull(Bits);
+  switch (getKind()) {
   case Kind::Constant:
-    return ConstantRange(Expr.getConstant());
+    Result = ConstantRange(getConstant());
+    break;
+  case Kind::LLVMValue:
+    if (DL) {
+      if (const Value *V = getLLVMValue(); V && V->getType()->isIntegerTy(Bits))
+        Result = computeConstantRangeIncludingKnownBits(V, /*ForSigned=*/false,
+                                                        SimplifyQuery(*DL));
+    }
+    break;
   case Kind::ZeroExtend:
-    return expressionRange(Expr.operands().front()).zeroExtend(Bits);
+    Result =
+        operands().front().computeConstantRange(DL, &Cache).zeroExtend(Bits);
+    break;
   case Kind::SignExtend:
-    return expressionRange(Expr.operands().front()).signExtend(Bits);
+    Result =
+        operands().front().computeConstantRange(DL, &Cache).signExtend(Bits);
+    break;
   case Kind::Truncate:
-    return expressionRange(Expr.operands().front()).truncate(Bits);
+    Result = operands().front().computeConstantRange(DL, &Cache).truncate(Bits);
+    break;
   case Kind::Add:
   case Kind::Mul: {
-    ConstantRange Result(APInt(Bits, Expr.getKind() == Kind::Mul ? 1 : 0));
-    for (const MAIRScalarExpr &Operand : Expr.operands()) {
-      ConstantRange OperandRange = expressionRange(Operand);
-      Result = Expr.getKind() == Kind::Mul ? Result.multiply(OperandRange)
-                                           : Result.add(OperandRange);
+    Result = ConstantRange(APInt(Bits, getKind() == Kind::Mul ? 1 : 0));
+    for (const MAIRScalarExpr &Operand : operands()) {
+      ConstantRange OpRange = Operand.computeConstantRange(DL, &Cache);
+      Result = getKind() == Kind::Mul ? Result.multiply(OpRange)
+                                      : Result.add(OpRange);
     }
-    return Result;
+    break;
+  }
+  case Kind::UDiv:
+    if (operands().size() == 2)
+      Result = operands()[0]
+                   .computeConstantRange(DL, &Cache)
+                   .udiv(operands()[1].computeConstantRange(DL, &Cache));
+    break;
+  case Kind::SMin:
+  case Kind::UMin:
+  case Kind::SMax:
+  case Kind::UMax: {
+    if (!operands().empty()) {
+      Result = operands().front().computeConstantRange(DL, &Cache);
+      for (const MAIRScalarExpr &Operand : operands().drop_front()) {
+        ConstantRange OpRange = Operand.computeConstantRange(DL, &Cache);
+        if (getKind() == Kind::SMin)
+          Result = Result.smin(OpRange);
+        else if (getKind() == Kind::UMin)
+          Result = Result.umin(OpRange);
+        else if (getKind() == Kind::SMax)
+          Result = Result.smax(OpRange);
+        else
+          Result = Result.umax(OpRange);
+      }
+    }
+    break;
   }
   default:
-    return ConstantRange::getFull(Bits);
+    break;
   }
+  Cache.try_emplace(getOpaqueNode(), Result);
+  return Result;
 }
+
+namespace {
 
 std::optional<int64_t> constantAddressDelta(const AbstractAccess &A,
                                             const AbstractAccess &B,
@@ -416,7 +464,7 @@ std::optional<int64_t> constantAddressDelta(const AbstractAccess &A,
 
 std::optional<AbstractAccess>
 mergeExpressionSizedRanges(const AbstractAccess &A, const AbstractAccess &B,
-                           MAIRGraph *ExprGraph) {
+                           const DataLayout *DL, MAIRGraph *ExprGraph) {
   if (!ExprGraph || !A.hasSizeExpr() || !B.hasSizeExpr() ||
       A.getSizeExpr() != B.getSizeExpr() || !A.getOffset().isConstant() ||
       !B.getOffset().isConstant())
@@ -434,7 +482,7 @@ mergeExpressionSizedRanges(const AbstractAccess &A, const AbstractAccess &B,
     return std::nullopt;
   unsigned Bits = SizeTy->getIntegerBitWidth();
   unsigned ScratchBits = std::max(Bits, 64u) + 1;
-  ConstantRange SizeRange = expressionRange(SizeExpr);
+  ConstantRange SizeRange = SizeExpr.computeConstantRange(DL);
   APInt ExtraSize(ScratchBits, Delta);
   if (SizeRange.getUnsignedMin().zext(ScratchBits).ult(ExtraSize))
     return std::nullopt;
@@ -704,13 +752,13 @@ std::optional<AbstractAccess> AbstractAccess::merge(const AbstractAccess &A,
   };
   if (A.Base != B.Base)
     return std::nullopt;
-  if (A.contains(B))
+  if (A.contains(B, SE))
     return WithStartAlign(A);
-  if (B.contains(A))
+  if (B.contains(A, SE))
     return WithStartAlign(B);
   if (A.hasSizeExpr() || B.hasSizeExpr()) {
     std::optional<AbstractAccess> Merged =
-        mergeExpressionSizedRanges(A, B, ExprGraph);
+        mergeExpressionSizedRanges(A, B, DL, ExprGraph);
     if (!Merged)
       return std::nullopt;
     return WithStartAlign(*Merged);
